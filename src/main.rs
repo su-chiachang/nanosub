@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position as CursorPosition};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::*;
 
@@ -434,6 +434,29 @@ impl Nanosub {
                 })
                 .ok();
                 report("after saving every buffer without edits", &this, cx);
+            }
+            if std::env::var_os("NANOSUB_SELFTEST_EDIT_ALL").is_some() {
+                // Inserts "X" after the first column of line 0 and "Y" at the start of line 1
+                // (right after the first line break), then saves, so edits next to CRLF and
+                // other line endings can be compared byte for byte with the originals.
+                this.update_in(cx, |this, window, cx| {
+                    let targets: Vec<(Entity<EditorState>, PathBuf)> = this
+                        .buffers
+                        .iter()
+                        .filter_map(|buffer| Some((buffer.editor.clone(), buffer.path.clone()?)))
+                        .collect();
+                    for (editor, path) in targets {
+                        editor.update(cx, |editor, cx| {
+                            editor.set_cursor_position(CursorPosition::new(0, 1), window, cx);
+                            editor.insert("X", window, cx);
+                            editor.set_cursor_position(CursorPosition::new(1, 0), window, cx);
+                            editor.insert("Y", window, cx);
+                        });
+                        this.write_buffer(editor, path, window, cx);
+                    }
+                })
+                .ok();
+                report("after editing and saving every buffer", &this, cx);
             }
             this.update_in(cx, |this, window, cx| this.new_file(&NewFile, window, cx))
                 .ok();

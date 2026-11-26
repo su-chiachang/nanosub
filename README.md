@@ -14,7 +14,7 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | ctrl-shift-tab, cmd-shift-[ | Previous tab |
 | cmd-q | Quit (asks if any tab has unsaved changes) |
 
-A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Not there yet: a tab close button, drag to reorder, file tree, project search, command palette, settings, session restore, encoding and line-ending handling, re-highlighting after Save As changes the extension.
+A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Not there yet: a tab close button, drag to reorder, file tree, project search, command palette, settings, session restore, encoding and line-ending handling. Saving under a new extension re-applies syntax highlighting (compiles; not exercised, no input automation).
 
 ```
 cargo build --release

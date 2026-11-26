@@ -289,6 +289,12 @@ impl Nanosub {
             return;
         }
         if let Some(index) = self.buffers.iter().position(|buffer| buffer.editor == editor) {
+            let language = language_for(&path);
+            editor.update(cx, |editor, cx| {
+                if editor.language_name().as_ref() != language {
+                    editor.set_highlighter(language, cx);
+                }
+            });
             self.buffers[index].path = Some(std::fs::canonicalize(&path).unwrap_or(path));
             self.buffers[index].dirty = false;
             if index == self.active {

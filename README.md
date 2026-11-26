@@ -12,9 +12,10 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | cmd-w | Close tab (asks before discarding unsaved changes) |
 | ctrl-tab, cmd-shift-] | Next tab |
 | ctrl-shift-tab, cmd-shift-[ | Previous tab |
+| ctrl-shift-pageup, ctrl-shift-pagedown | Move the active tab left, right |
 | cmd-q | Quit (asks if any tab has unsaved changes) |
 
-A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Not there yet: a tab close button, drag to reorder, file tree, project search, command palette, settings, session restore, encoding and line-ending handling. Saving under a new extension re-applies syntax highlighting (compiles; not exercised, no input automation).
+A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, session restore, encoding and line-ending handling. Saving under a new extension re-applies syntax highlighting (compiles; not exercised, no input automation).
 
 ```
 cargo build --release
@@ -57,3 +58,7 @@ Not verified, because there is no input automation on the test machine: real key
 `bench/startup.swift` (build with `swiftc -O bench/startup.swift -o bench/startup`) runs a program, reports the time until its window is on screen and the memory of the process tree 4 seconds later: `bench/startup target/release/nanosub file`.
 
 Closing the window with the red button runs the same unsaved-changes prompt as cmd-q, and closing the last window quits. That path is written but not exercised, because there is no input automation on the test machine.
+
+## Real-input verification
+
+Computer use is available on the test machine now, so these ran with real clicks and key presses against a local `.app` wrapper of the release binary (a bare binary cannot be targeted): clicking a tab's close button closes that tab and keeps the active one; closing an edited tab shows the discard prompt (Cancel keeps it); typing marks the tab and the window title as unsaved; cmd-s clears the marker and writes the bytes to disk; ctrl-shift-pagedown and ctrl-shift-pageup reorder tabs and the active tab follows. Still not run with real input: the open and save dialogs, Discard, cmd-q and the red close button.

@@ -15,6 +15,8 @@ actions!(
         CloseTab,
         NextTab,
         PreviousTab,
+        MoveTabLeft,
+        MoveTabRight,
         Quit
     ]
 );
@@ -134,18 +136,22 @@ impl Nanosub {
             state.set_value(text, window, cx);
             state
         });
-        let subscription = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let Some(buffer) = this
-                    .buffers
-                    .iter_mut()
-                    .find(|buffer| buffer.editor == editor)
-                && !buffer.dirty
-            {
-                buffer.dirty = true;
-                cx.notify();
-            }
-        });
+        let subscription = cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(index) = this.buffers.iter().position(|buffer| buffer.editor == *editor)
+                    && !this.buffers[index].dirty
+                {
+                    this.buffers[index].dirty = true;
+                    if index == this.active {
+                        window.set_window_title(&this.buffers[index].title());
+                    }
+                    cx.notify();
+                }
+            },
+        );
         let untitled_number = if path.is_none() {
             let number = self.next_untitled_number;
             self.next_untitled_number += 1;
@@ -305,11 +311,15 @@ impl Nanosub {
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        self.close_index(self.active, window, cx);
+    }
+
+    fn close_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(index) else {
             return;
         };
         if !buffer.dirty {
-            self.remove_buffer(self.active, window, cx);
+            self.remove_buffer(index, window, cx);
             return;
         }
         let editor = buffer.editor.clone();
@@ -361,6 +371,20 @@ impl Nanosub {
         let count = self.buffers.len();
         if count > 1 {
             self.activate((self.active + count - 1) % count, window, cx);
+        }
+    }
+
+    fn move_tab_left(&mut self, _: &MoveTabLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active > 0 {
+            self.buffers.swap(self.active, self.active - 1);
+            self.activate(self.active - 1, window, cx);
+        }
+    }
+
+    fn move_tab_right(&mut self, _: &MoveTabRight, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active + 1 < self.buffers.len() {
+            self.buffers.swap(self.active, self.active + 1);
+            self.activate(self.active + 1, window, cx);
         }
     }
 
@@ -516,10 +540,25 @@ impl Render for Nanosub {
         }
 
         let this = cx.entity();
-        let tabs = self
-            .buffers
-            .iter()
-            .map(|buffer| Tab::new().label(buffer.title()));
+        let tabs = self.buffers.iter().enumerate().map(|(index, buffer)| {
+            let this = this.clone();
+            let close_button = div()
+                .id(("close-tab", index))
+                .size(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .opacity(0.5)
+                .hover(|style| style.opacity(1.0))
+                .child("\u{00d7}")
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    this.update(cx, |this, cx| this.close_index(index, window, cx));
+                });
+            Tab::new().label(buffer.title()).suffix(close_button)
+        });
         let tab_bar = TabBar::new("tabs")
             .selected_index(self.active)
             .children(tabs)
@@ -544,6 +583,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::close_tab))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::previous_tab))
+            .on_action(cx.listener(Self::move_tab_left))
+            .on_action(cx.listener(Self::move_tab_right))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(div().flex_1().min_h_0().children(editor))
@@ -571,6 +612,8 @@ fn main() {
             KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
             KeyBinding::new("cmd-shift-]", NextTab, None),
             KeyBinding::new("cmd-shift-[", PreviousTab, None),
+            KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, None),
+            KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

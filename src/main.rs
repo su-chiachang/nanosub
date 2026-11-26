@@ -48,15 +48,79 @@ impl ScrollBench {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Encoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Encoding {
+    fn label(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// UTF-16 is recognised by its byte order mark only, and the mark is written back on save.
+/// A UTF-8 byte order mark stays in the text as U+FEFF so it round-trips untouched.
+fn decode(bytes: Vec<u8>) -> Result<(String, Encoding), String> {
+    let (encoding, body) = match bytes.as_slice() {
+        [0xff, 0xfe, rest @ ..] => (Encoding::Utf16Le, rest),
+        [0xfe, 0xff, rest @ ..] => (Encoding::Utf16Be, rest),
+        _ => {
+            return String::from_utf8(bytes)
+                .map(|text| (text, Encoding::Utf8))
+                .map_err(|error| format!("{error}. Only UTF-8 and UTF-16 with a byte order mark can be opened."));
+        }
+    };
+    if body.len() % 2 != 0 {
+        return Err("The file has a UTF-16 byte order mark but an odd number of bytes.".to_owned());
+    }
+    let units = body.chunks_exact(2).map(|pair| match encoding {
+        Encoding::Utf16Le => u16::from_le_bytes([pair[0], pair[1]]),
+        _ => u16::from_be_bytes([pair[0], pair[1]]),
+    });
+    let text = char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|error| format!("Invalid UTF-16: {error}"))?;
+    Ok((text, encoding))
+}
+
+fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
+    match encoding {
+        Encoding::Utf8 => text.as_bytes().to_vec(),
+        Encoding::Utf16Le => [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect(),
+        Encoding::Utf16Be => [0xfe, 0xff]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect(),
+    }
+}
+
 struct Buffer {
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
+    encoding: Encoding,
     untitled_number: usize,
     dirty: bool,
     _subscription: Subscription,
 }
 
 impl Buffer {
+    fn window_title(&self) -> String {
+        match self.encoding {
+            Encoding::Utf8 => self.title(),
+            other => format!("{} \u{2014} {}", self.title(), other.label()),
+        }
+    }
+
     fn title(&self) -> String {
         let name = match &self.path {
             Some(path) => path
@@ -112,7 +176,7 @@ impl Nanosub {
         });
         this.open_paths(paths, window, cx);
         if this.buffers.is_empty() {
-            this.new_buffer(None, String::new(), window, cx);
+            this.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
         }
         if std::env::var_os("NANOSUB_SELFTEST").is_some() {
             this.start_self_test(window, cx);
@@ -124,6 +188,7 @@ impl Nanosub {
         &mut self,
         path: Option<PathBuf>,
         text: String,
+        encoding: Encoding,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -146,7 +211,7 @@ impl Nanosub {
                 {
                     this.buffers[index].dirty = true;
                     if index == this.active {
-                        window.set_window_title(&this.buffers[index].title());
+                        window.set_window_title(&this.buffers[index].window_title());
                     }
                     cx.notify();
                 }
@@ -162,6 +227,7 @@ impl Nanosub {
         self.buffers.push(Buffer {
             editor,
             path,
+            encoding,
             untitled_number,
             dirty: false,
             _subscription: subscription,
@@ -176,7 +242,7 @@ impl Nanosub {
         self.active = index;
         let editor = self.buffers[index].editor.clone();
         editor.update(cx, |editor, cx| editor.focus(window, cx));
-        window.set_window_title(&self.buffers[index].title());
+        window.set_window_title(&self.buffers[index].window_title());
         cx.notify();
     }
 
@@ -191,11 +257,13 @@ impl Nanosub {
                 self.activate(index, window, cx);
                 continue;
             }
-            match std::fs::read_to_string(&path) {
-                Ok(text) => self.new_buffer(Some(path), text, window, cx),
-                Err(error) => {
+            match std::fs::read(&path)
+                .map_err(|error| error.to_string())
+                .and_then(decode)
+            {
+                Ok((text, encoding)) => self.new_buffer(Some(path), text, encoding, window, cx),
+                Err(detail) => {
                     let message = format!("Could not open {}", path.display());
-                    let detail = error.to_string();
                     show_error(window, &message, &detail, cx);
                 }
             }
@@ -220,7 +288,7 @@ impl Nanosub {
     }
 
     fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_buffer(None, String::new(), window, cx);
+        self.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
@@ -287,8 +355,13 @@ impl Nanosub {
             show_error(window, &message, "Close that tab first, or save under a different name.", cx);
             return;
         }
+        let encoding = self
+            .buffers
+            .iter()
+            .find(|buffer| buffer.editor == editor)
+            .map_or(Encoding::Utf8, |buffer| buffer.encoding);
         let text = editor.read(cx).value();
-        if let Err(error) = std::fs::write(&path, text.as_bytes()) {
+        if let Err(error) = std::fs::write(&path, encode(&text, encoding)) {
             let message = format!("Could not save {}", path.display());
             let detail = error.to_string();
             show_error(window, &message, &detail, cx);
@@ -304,7 +377,7 @@ impl Nanosub {
             self.buffers[index].path = Some(std::fs::canonicalize(&path).unwrap_or(path));
             self.buffers[index].dirty = false;
             if index == self.active {
-                window.set_window_title(&self.buffers[index].title());
+                window.set_window_title(&self.buffers[index].window_title());
             }
             cx.notify();
         }
@@ -349,7 +422,7 @@ impl Nanosub {
     fn remove_buffer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.buffers.remove(index);
         if self.buffers.is_empty() {
-            self.new_buffer(None, String::new(), window, cx);
+            self.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
             return;
         }
         let next_active = if index < self.active || self.active >= self.buffers.len() {

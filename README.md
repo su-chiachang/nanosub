@@ -15,7 +15,7 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | ctrl-shift-pageup, ctrl-shift-pagedown | Move the active tab left, right |
 | cmd-q | Quit (asks if any tab has unsaved changes) |
 
-A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, session restore, encoding and line-ending handling. Saving under a new extension re-applies syntax highlighting (compiles; not exercised, no input automation).
+A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, session restore, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
 
 ```
 cargo build --release
@@ -62,3 +62,7 @@ Closing the window with the red button runs the same unsaved-changes prompt as c
 ## Real-input verification
 
 Computer use is available on the test machine now, so these ran with real clicks and key presses against a local `.app` wrapper of the release binary (a bare binary cannot be targeted): clicking a tab's close button closes that tab and keeps the active one; closing an edited tab shows the discard prompt (Cancel keeps it); typing marks the tab and the window title as unsaved; cmd-s clears the marker and writes the bytes to disk; ctrl-shift-pagedown and ctrl-shift-pageup reorder tabs and the active tab follows. Still not run with real input: the open and save dialogs, Discard, cmd-q and the red close button.
+
+## Encodings
+
+Files open as UTF-8, or as UTF-16 LE or BE when they start with a byte order mark; the window title shows a non-UTF-8 encoding, and saving writes the same encoding and mark back. A UTF-8 byte order mark stays in the text and is written back. Anything else (invalid UTF-8, a UTF-16 file without a mark, an odd byte count) is refused with an error dialog instead of being decoded lossily, so a save can never replace bytes the editor could not read. Checked with `bench/make-fixtures.sh` (`utf16le.txt` and `utf16be.txt` include an emoji surrogate pair and CRLF; `invalid_utf8.txt` is refused): unedited saves are byte-identical, and after the `X`/`Y` edit test the saved bytes equal what an independent Python re-encode of the expected text gives.

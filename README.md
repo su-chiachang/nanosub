@@ -19,3 +19,9 @@ target/release/nanosub path/to/file.rs
 | RSS | about 81 MB 4 s after start (about 102 MB with a 40k-line, 1.2 MB file) | 77 MB for the whole process tree of an instance that has run 5 days with the owner's own session (not a fresh start) | about 170 MB 20 s after start |
 
 Not verified: that highlighting renders correctly (screen capture is blocked on the test machine, so it needs a visual check), Sublime's fresh-start memory and startup (measuring them means quitting the owner's running instance), and behavior beyond the gpui-kit documented limit of about 50,000 lines.
+
+## Scroll benchmark
+
+`NANOSUB_BENCH_SCROLL=1 target/release/nanosub big-file.rs` scrolls 40 px per frame for 600 frames, prints the frame interval median, p95, p99, max and the count of frames slower than 1.5x the median, then quits.
+
+Not run yet: the test machine's screen was locked (`CGSSessionScreenIsLocked` true), so macOS delivered no frames to the window and the run stalled. This also means the startup and memory numbers above were taken without any frame having been drawn; they are window-on-screen times, not first-frame times. Rerun everything with the screen unlocked.

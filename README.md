@@ -15,10 +15,10 @@ target/release/nanosub path/to/file.rs
 |---|---|---|---|
 | Main binary | 8 MB | 27.8 MB (`sublime_text`) | 126 MB |
 | Whole app | 8 MB (bare binary) | 140 MB (includes Python hosts and libs) | 129 MB |
-| Window on screen | about 370 ms with the screen unlocked (earlier 310 ms was taken while locked) | not measured | about 260 ms to first frame (different measurement) |
-| RSS | about 93 MB 4 s after start, screen unlocked | 77 MB for the whole process tree of an instance that has run 5 days with the owner's own session (not a fresh start) | about 170 MB 20 s after start |
+| Window on screen | about 370 ms with the screen unlocked (earlier 310 ms was taken while locked) | 430 to 570 ms (3 runs, first run slowest) | about 260 ms to first frame (different measurement) |
+| RSS | about 93 MB 4 s after start, screen unlocked | 215 to 240 MB for the process tree 4 s after start (main process 164 to 177 MB, plus the Python plugin host). The same app had used 77 MB after 5 days of running, so the fresh-start figure is not a steady state | about 170 MB 20 s after start |
 
-Not verified: that highlighting renders correctly (screen capture is blocked on the test machine, so it needs a visual check), Sublime's fresh-start memory and startup (measuring them means quitting the owner's running instance), and behavior beyond the gpui-kit documented limit of about 50,000 lines.
+Caveat on the Sublime column: it was launched with the sample file but restores the owner's previous session and loads its Python plugin host, so its workload is larger than nanosub's single file. Not verified: Sublime's scrolling and typing latency, and behavior beyond the gpui-kit documented limit of about 50,000 lines.
 
 ## Scroll benchmark
 

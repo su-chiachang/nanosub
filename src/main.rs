@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{
-    Editor, EditorState, Escape, Input, InputEvent, InputState, Position as CursorPosition,
+    Editor, EditorState, Input, InputEvent, InputState, Position as CursorPosition,
 };
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 actions!(
@@ -21,6 +22,11 @@ actions!(
         MoveTabLeft,
         MoveTabRight,
         GotoLine,
+        GotoAnything,
+        CommandPalette,
+        PromptUp,
+        PromptDown,
+        PromptCancel,
         Quit
     ]
 );
@@ -177,8 +183,150 @@ struct Nanosub {
     next_untitled_number: usize,
     bench: Option<ScrollBench>,
     goto: Option<GotoPrompt>,
+    palette: Option<Palette>,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteMode {
+    Files,
+    Commands,
+}
+
+#[derive(Clone, Copy)]
+enum PaletteCommand {
+    Open,
+    NewFile,
+    Save,
+    SaveAs,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    MoveTabLeft,
+    MoveTabRight,
+    GotoLine,
+    GotoAnything,
+    Quit,
+}
+
+const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
+    ("File: Open...", "cmd-o", PaletteCommand::Open),
+    ("File: New", "cmd-n", PaletteCommand::NewFile),
+    ("File: Save", "cmd-s", PaletteCommand::Save),
+    ("File: Save As...", "cmd-shift-s", PaletteCommand::SaveAs),
+    ("File: Close Tab", "cmd-w", PaletteCommand::CloseTab),
+    ("View: Next Tab", "ctrl-tab", PaletteCommand::NextTab),
+    ("View: Previous Tab", "ctrl-shift-tab", PaletteCommand::PreviousTab),
+    ("View: Move Tab Left", "ctrl-shift-pageup", PaletteCommand::MoveTabLeft),
+    ("View: Move Tab Right", "ctrl-shift-pagedown", PaletteCommand::MoveTabRight),
+    ("Goto: Line...", "ctrl-g", PaletteCommand::GotoLine),
+    ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
+    ("Quit", "cmd-q", PaletteCommand::Quit),
+];
+
+enum PaletteTarget {
+    File(PathBuf),
+    Command(PaletteCommand),
+}
+
+struct PaletteItem {
+    label: String,
+    hint: String,
+    target: PaletteTarget,
+}
+
+struct Palette {
+    mode: PaletteMode,
+    query: String,
+    items: Vec<PaletteItem>,
+    matches: Vec<usize>,
+    selected: usize,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+const PALETTE_ROWS: usize = 10;
+const MAX_LISTED_FILES: usize = 20_000;
+const MAX_WALK_DEPTH: usize = 10;
+
+/// Subsequence match, case-insensitive. Consecutive letters and letters that start a path
+/// segment score higher, and shorter paths win ties. Returns None when the query is not a
+/// subsequence of the text.
+fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let text: Vec<char> = text.chars().collect();
+    let mut score = 0i64;
+    let mut position = 0usize;
+    let mut previous_match: Option<usize> = None;
+    for wanted in query.chars().flat_map(char::to_lowercase) {
+        let found = (position..text.len()).find(|&index| {
+            text[index].to_lowercase().next() == Some(wanted)
+        })?;
+        score += 10;
+        if previous_match.is_some_and(|previous| previous + 1 == found) {
+            score += 15;
+        }
+        if found == 0 || matches!(text[found - 1], '/' | '_' | '-' | '.' | ' ') {
+            score += 12;
+        }
+        previous_match = Some(found);
+        position = found + 1;
+    }
+    Some(score * 100 - text.len() as i64)
+}
+
+/// Project root for Goto Anything: the nearest ancestor with a `.git` directory, otherwise
+/// the directory of the active file, otherwise the working directory.
+fn project_root(active_file: Option<&Path>) -> Option<PathBuf> {
+    let start = match active_file.and_then(Path::parent) {
+        Some(directory) => directory.to_path_buf(),
+        None => std::env::current_dir().ok()?,
+    };
+    let root = start
+        .ancestors()
+        .take(8)
+        .find(|candidate| candidate.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(start);
+    (root.parent().is_some()).then_some(root)
+}
+
+fn list_files(root: &Path) -> Vec<PathBuf> {
+    const SKIPPED: &[&str] = &["target", "node_modules", "build", "dist", ".git"];
+    let mut files = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    while let Some((directory, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if depth < MAX_WALK_DEPTH && !SKIPPED.contains(&name.as_str()) {
+                    pending.push((entry.path(), depth + 1));
+                }
+            } else if kind.is_file() {
+                if let Ok(relative) = entry.path().strip_prefix(root) {
+                    files.push(relative.to_path_buf());
+                }
+                if files.len() >= MAX_LISTED_FILES {
+                    return files;
+                }
+            }
+        }
+    }
+    files
 }
 
 struct GotoPrompt {
@@ -248,6 +396,7 @@ impl Nanosub {
             next_untitled_number: 1,
             bench,
             goto: None,
+            palette: None,
             session_enabled: false,
         };
         let weak_this = cx.weak_entity();
@@ -681,6 +830,175 @@ impl Nanosub {
         self.confirm_unsaved(window, cx)
     }
 
+    fn goto_anything(&mut self, _: &GotoAnything, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Files, window, cx);
+    }
+
+    fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Commands, window, cx);
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.as_ref().is_some_and(|palette| palette.mode == mode) {
+            self.close_palette(window, cx);
+            return;
+        }
+        self.goto = None;
+        let items = match mode {
+            PaletteMode::Commands => COMMANDS
+                .iter()
+                .map(|(label, hint, command)| PaletteItem {
+                    label: (*label).to_owned(),
+                    hint: (*hint).to_owned(),
+                    target: PaletteTarget::Command(*command),
+                })
+                .collect(),
+            PaletteMode::Files => {
+                let active_file = self
+                    .buffers
+                    .get(self.active)
+                    .and_then(|buffer| buffer.path.as_deref());
+                match project_root(active_file) {
+                    Some(root) => list_files(&root)
+                        .into_iter()
+                        .map(|relative| PaletteItem {
+                            label: relative.to_string_lossy().into_owned(),
+                            hint: String::new(),
+                            target: PaletteTarget::File(root.join(&relative)),
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                }
+            }
+        };
+        let placeholder = match mode {
+            PaletteMode::Files => "Go to file (name or name:line)",
+            PaletteMode::Commands => "Run command",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    if let Some(palette) = this.palette.as_mut() {
+                        palette.query = query;
+                        Self::refilter(palette);
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => this.accept_palette(window, cx),
+                InputEvent::Blur => this.close_palette(window, cx),
+                _ => {}
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        let mut palette = Palette {
+            mode,
+            query: String::new(),
+            items,
+            matches: Vec::new(),
+            selected: 0,
+            input,
+            _subscription: subscription,
+        };
+        Self::refilter(&mut palette);
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.activate(self.active, window, cx);
+    }
+
+    fn refilter(palette: &mut Palette) {
+        // "name:12" filters by "name"; the line number is used on accept.
+        let query = match palette.query.rsplit_once(':') {
+            Some((name, line)) if line.chars().all(|c| c.is_ascii_digit()) => name,
+            _ => palette.query.as_str(),
+        };
+        let mut scored: Vec<(i64, usize)> = palette
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| Some((fuzzy_score(query, &item.label)?, index)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        palette.matches = scored.into_iter().map(|(_, index)| index).collect();
+        palette.selected = 0;
+    }
+
+    fn prompt_up(&mut self, _: &PromptUp, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.selected = palette.selected.saturating_sub(1);
+            cx.notify();
+        }
+    }
+
+    fn prompt_down(&mut self, _: &PromptDown, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = self.palette.as_mut()
+            && palette.selected + 1 < palette.matches.len()
+        {
+            palette.selected += 1;
+            cx.notify();
+        }
+    }
+
+    fn prompt_cancel(&mut self, _: &PromptCancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+        } else if self.goto.is_some() {
+            self.close_goto(window, cx);
+        }
+    }
+
+    fn accept_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else {
+            return;
+        };
+        let line = palette
+            .query
+            .rsplit_once(':')
+            .map(|(_, line)| line.to_owned())
+            .filter(|line| !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()));
+        let chosen = palette
+            .matches
+            .get(palette.selected)
+            .map(|index| &palette.items[*index].target);
+        match chosen {
+            Some(PaletteTarget::File(path)) => {
+                self.open_paths(vec![path.clone()], window, cx);
+                if let Some(line) = line {
+                    self.jump_to(&line, window, cx);
+                }
+            }
+            Some(PaletteTarget::Command(command)) => {
+                self.activate(self.active, window, cx);
+                match command {
+                    PaletteCommand::Open => self.open(&Open, window, cx),
+                    PaletteCommand::NewFile => self.new_file(&NewFile, window, cx),
+                    PaletteCommand::Save => self.save(&Save, window, cx),
+                    PaletteCommand::SaveAs => self.save_as(&SaveAs, window, cx),
+                    PaletteCommand::CloseTab => self.close_tab(&CloseTab, window, cx),
+                    PaletteCommand::NextTab => self.next_tab(&NextTab, window, cx),
+                    PaletteCommand::PreviousTab => self.previous_tab(&PreviousTab, window, cx),
+                    PaletteCommand::MoveTabLeft => self.move_tab_left(&MoveTabLeft, window, cx),
+                    PaletteCommand::MoveTabRight => self.move_tab_right(&MoveTabRight, window, cx),
+                    PaletteCommand::GotoLine => self.goto_line(&GotoLine, window, cx),
+                    PaletteCommand::GotoAnything => self.goto_anything(&GotoAnything, window, cx),
+                    PaletteCommand::Quit => self.quit(&Quit, window, cx),
+                }
+            }
+            None => {
+                // Nothing matched; a bare ":12" still means go to line 12 here.
+                self.activate(self.active, window, cx);
+                if let Some(line) = line {
+                    self.jump_to(&line, window, cx);
+                }
+            }
+        }
+    }
+
     fn goto_line(&mut self, _: &GotoLine, window: &mut Window, cx: &mut Context<Self>) {
         if self.goto.is_some() {
             self.close_goto(window, cx);
@@ -959,10 +1277,74 @@ impl Render for Nanosub {
                 .border_color(cx.theme().border)
                 .bg(cx.theme().background)
                 .shadow_md()
-                .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                    this.close_goto(window, cx);
-                }))
+                .key_context("Prompt")
+                .on_action(cx.listener(Self::prompt_cancel))
                 .child(Input::new(&goto.input))
+        });
+
+        let palette_overlay = self.palette.as_ref().map(|palette| {
+            let first = palette
+                .selected
+                .saturating_sub(PALETTE_ROWS - 1);
+            let rows = palette
+                .matches
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(PALETTE_ROWS)
+                .map(|(row, index)| {
+                    let item = &palette.items[*index];
+                    let selected = row == palette.selected;
+                    div()
+                        .flex()
+                        .justify_between()
+                        .px(px(10.0))
+                        .h(px(24.0))
+                        .items_center()
+                        .when(selected, |row| row.bg(cx.theme().accent).text_color(cx.theme().accent_foreground))
+                        .child(item.label.clone())
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(item.hint.clone()),
+                        )
+                });
+            let empty = palette.matches.is_empty().then(|| {
+                div()
+                    .px(px(10.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No matches")
+            });
+            div()
+                .absolute()
+                .top(px(40.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("palette")
+                        .key_context("Prompt")
+                        .on_action(cx.listener(Self::prompt_up))
+                        .on_action(cx.listener(Self::prompt_down))
+                        .on_action(cx.listener(Self::prompt_cancel))
+                        .w(px(560.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .shadow_lg()
+                        .text_size(px(13.0))
+                        .child(div().px(px(6.0)).pb(px(6.0)).child(Input::new(&palette.input)))
+                        .children(rows)
+                        .children(empty),
+                )
         });
 
         div()
@@ -980,11 +1362,14 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::move_tab_left))
             .on_action(cx.listener(Self::move_tab_right))
             .on_action(cx.listener(Self::goto_line))
+            .on_action(cx.listener(Self::goto_anything))
+            .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(div().flex_1().min_h_0().children(editor))
             .children(status_bar)
             .children(goto_overlay)
+            .children(palette_overlay)
     }
 }
 
@@ -1013,6 +1398,13 @@ fn main() {
             KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, None),
             KeyBinding::new("ctrl-g", GotoLine, None),
             KeyBinding::new("cmd-alt-g", GotoLine, None),
+            KeyBinding::new("up", PromptUp, Some("Prompt > Input")),
+            KeyBinding::new("down", PromptDown, Some("Prompt > Input")),
+            KeyBinding::new("ctrl-p", PromptUp, Some("Prompt > Input")),
+            KeyBinding::new("ctrl-n", PromptDown, Some("Prompt > Input")),
+            KeyBinding::new("escape", PromptCancel, Some("Prompt > Input")),
+            KeyBinding::new("cmd-p", GotoAnything, None),
+            KeyBinding::new("cmd-shift-p", CommandPalette, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

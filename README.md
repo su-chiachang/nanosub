@@ -21,7 +21,7 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | cmd-, | Open the settings file |
 | cmd-q | Quit (the session is saved, so it does not ask) |
 
-A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), themes, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
+A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), themes, other encodings (Latin-1, GBK, Shift-JIS...), line-ending conversion, regex or replace in project search, multiple windows, plugins. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
 
 ```
 cargo build --release
@@ -32,7 +32,7 @@ target/release/nanosub [file ...]
 
 | | nanosub | Sublime Text 4 build 4215 | nanozed 0.1.0 |
 |---|---|---|---|
-| Main binary | 8 MB | 27.8 MB (`sublime_text`) | 126 MB |
+| Main binary | 8.7 MB | 27.8 MB (`sublime_text`) | 126 MB |
 | Whole app | 8 MB (bare binary) | 140 MB (includes Python hosts and libs) | 129 MB |
 | Window on screen | about 370 ms with the screen unlocked (earlier 310 ms was taken while locked) | 430 to 570 ms (3 runs, first run slowest) | about 260 ms to first frame (different measurement) |
 | RSS | about 93 MB 4 s after start, screen unlocked | 215 to 240 MB for the process tree 4 s after start (main process 164 to 177 MB, plus the Python plugin host). The same app had used 77 MB after 5 days of running, so the fresh-start figure is not a steady state | about 170 MB 20 s after start |
@@ -98,3 +98,11 @@ Same palette, same project root as Goto Anything. Verified with real input: `LIN
 ## Settings
 
 `cmd-,` (or Preferences: Open Settings) opens `~/Library/Application Support/nanosub/settings.json`, creating it with the defaults if it is missing; `NANOSUB_SETTINGS_FILE` overrides the path. Keys: `font_size` (6 to 72, null keeps the theme size), `font_family`, `tab_size` (1 to 16, default 4), `translate_tabs_to_spaces` (default true), `word_wrap`, `line_numbers`, `show_whitespace`. Unknown keys and wrong types are ignored. Saving the settings file inside nanosub re-applies it to every open tab at once. Verified with real input: a file with `font_size` 22 and `show_whitespace` true started with the larger font and `·` marks for spaces; opening the file with cmd-, and saving `{"font_size": 12, "show_whitespace": false}` made every tab smaller immediately. Not checked: `font_family`, `word_wrap`, `tab_size` and `translate_tabs_to_spaces` by eye (they go through the same apply path); editing the file outside nanosub does not reload it until the next start. There is no theme setting yet.
+
+## Measurements after the feature work
+
+Same machine, screen unlocked, release build with tabs, status bar, session restore, palettes, sidebar and settings: binary 8.66 MB; window on screen 351 and 357 ms on warm runs (the first run after a build took 864 ms with a cold cache); RSS 94 to 95 MB 4 s after start; scroll benchmark on the 40,000-line file, 3 runs, median 8.33 ms every time, p95 8.37 ms, p99 8.4 to 9.2 ms, 3 to 4 frames over 1.5x the median, worst frame 60 to 65 ms (earlier runs: 75 to 77 ms; I did not look at which frame it is). Save fidelity re-run on all ten fixtures including both UTF-16 files: byte-identical after an unedited save. Sublime Text numbers in the first table were not re-measured.
+
+## What is still missing compared with Sublime Text
+
+Multiple selections and column select, block and per-language folding controls beyond what gpui-kit's editor offers, a minimap, split panes and multiple windows, snippets and completion, regex find and replace across files, build systems, a plugin API and themes. This prototype only claims the features listed in the sections above, and several of those were checked only partly (see each section's "not verified" notes).

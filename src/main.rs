@@ -24,6 +24,7 @@ actions!(
         GotoLine,
         GotoAnything,
         CommandPalette,
+        FindInProject,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -192,6 +193,7 @@ struct Nanosub {
 enum PaletteMode {
     Files,
     Commands,
+    Search,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +209,7 @@ enum PaletteCommand {
     MoveTabRight,
     GotoLine,
     GotoAnything,
+    FindInProject,
     Quit,
 }
 
@@ -222,11 +225,12 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("View: Move Tab Right", "ctrl-shift-pagedown", PaletteCommand::MoveTabRight),
     ("Goto: Line...", "ctrl-g", PaletteCommand::GotoLine),
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
+    ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
     ("Quit", "cmd-q", PaletteCommand::Quit),
 ];
 
 enum PaletteTarget {
-    File(PathBuf),
+    File(PathBuf, Option<u32>),
     Command(PaletteCommand),
 }
 
@@ -242,6 +246,8 @@ struct Palette {
     items: Vec<PaletteItem>,
     matches: Vec<usize>,
     selected: usize,
+    root: Option<PathBuf>,
+    files: Vec<PathBuf>,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -327,6 +333,48 @@ fn list_files(root: &Path) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+const MAX_SEARCH_RESULTS: usize = 200;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SEARCH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Case-insensitive substring search over the project's files. Files over 2 MB or that are not
+/// valid UTF-8 are skipped, and the scan stops after 64 MB or 200 hits.
+fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteItem> {
+    let needle = query.to_lowercase();
+    let mut results = Vec::new();
+    let mut scanned = 0u64;
+    'files: for relative in files {
+        let path = root.join(relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        scanned += metadata.len();
+        if scanned > MAX_SEARCH_TOTAL_BYTES {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                let snippet: String = line.trim().chars().take(70).collect();
+                results.push(PaletteItem {
+                    label: format!("{}:{}", relative.display(), index + 1),
+                    hint: snippet,
+                    target: PaletteTarget::File(path.clone(), Some(index as u32 + 1)),
+                });
+                if results.len() >= MAX_SEARCH_RESULTS {
+                    break 'files;
+                }
+            }
+        }
+    }
+    results
 }
 
 struct GotoPrompt {
@@ -834,6 +882,10 @@ impl Nanosub {
         self.open_palette(PaletteMode::Files, window, cx);
     }
 
+    fn find_in_project(&mut self, _: &FindInProject, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Search, window, cx);
+    }
+
     fn command_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
         self.open_palette(PaletteMode::Commands, window, cx);
     }
@@ -844,6 +896,20 @@ impl Nanosub {
             return;
         }
         self.goto = None;
+        let active_file = self
+            .buffers
+            .get(self.active)
+            .and_then(|buffer| buffer.path.as_deref());
+        let (root, files) = match mode {
+            PaletteMode::Commands => (None, Vec::new()),
+            _ => match project_root(active_file) {
+                Some(root) => {
+                    let files = list_files(&root);
+                    (Some(root), files)
+                }
+                None => (None, Vec::new()),
+            },
+        };
         let items = match mode {
             PaletteMode::Commands => COMMANDS
                 .iter()
@@ -853,27 +919,22 @@ impl Nanosub {
                     target: PaletteTarget::Command(*command),
                 })
                 .collect(),
-            PaletteMode::Files => {
-                let active_file = self
-                    .buffers
-                    .get(self.active)
-                    .and_then(|buffer| buffer.path.as_deref());
-                match project_root(active_file) {
-                    Some(root) => list_files(&root)
-                        .into_iter()
-                        .map(|relative| PaletteItem {
-                            label: relative.to_string_lossy().into_owned(),
-                            hint: String::new(),
-                            target: PaletteTarget::File(root.join(&relative)),
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                }
-            }
+            PaletteMode::Files => root
+                .iter()
+                .flat_map(|root| {
+                    files.iter().map(|relative| PaletteItem {
+                        label: relative.to_string_lossy().into_owned(),
+                        hint: String::new(),
+                        target: PaletteTarget::File(root.join(relative), None),
+                    })
+                })
+                .collect(),
+            PaletteMode::Search => Vec::new(),
         };
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
             PaletteMode::Commands => "Run command",
+            PaletteMode::Search => "Find in project (case-insensitive text)",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
@@ -898,6 +959,8 @@ impl Nanosub {
             items,
             matches: Vec::new(),
             selected: 0,
+            root,
+            files,
             input,
             _subscription: subscription,
         };
@@ -912,6 +975,17 @@ impl Nanosub {
     }
 
     fn refilter(palette: &mut Palette) {
+        if palette.mode == PaletteMode::Search {
+            palette.items = match (&palette.root, palette.query.trim()) {
+                (Some(root), query) if query.chars().count() >= 2 => {
+                    search_project(root, &palette.files, query)
+                }
+                _ => Vec::new(),
+            };
+            palette.matches = (0..palette.items.len()).collect();
+            palette.selected = 0;
+            return;
+        }
         // "name:12" filters by "name"; the line number is used on accept.
         let query = match palette.query.rsplit_once(':') {
             Some((name, line)) if line.chars().all(|c| c.is_ascii_digit()) => name,
@@ -956,9 +1030,9 @@ impl Nanosub {
         let Some(palette) = self.palette.take() else {
             return;
         };
-        let line = palette
-            .query
-            .rsplit_once(':')
+        let line = (palette.mode == PaletteMode::Files)
+            .then_some(&palette.query)
+            .and_then(|query| query.rsplit_once(':'))
             .map(|(_, line)| line.to_owned())
             .filter(|line| !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()));
         let chosen = palette
@@ -966,8 +1040,9 @@ impl Nanosub {
             .get(palette.selected)
             .map(|index| &palette.items[*index].target);
         match chosen {
-            Some(PaletteTarget::File(path)) => {
+            Some(PaletteTarget::File(path, known_line)) => {
                 self.open_paths(vec![path.clone()], window, cx);
+                let line = known_line.map(|line| line.to_string()).or(line);
                 if let Some(line) = line {
                     self.jump_to(&line, window, cx);
                 }
@@ -986,6 +1061,7 @@ impl Nanosub {
                     PaletteCommand::MoveTabRight => self.move_tab_right(&MoveTabRight, window, cx),
                     PaletteCommand::GotoLine => self.goto_line(&GotoLine, window, cx),
                     PaletteCommand::GotoAnything => self.goto_anything(&GotoAnything, window, cx),
+                    PaletteCommand::FindInProject => self.find_in_project(&FindInProject, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }
@@ -1364,6 +1440,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::goto_anything))
             .on_action(cx.listener(Self::command_palette))
+            .on_action(cx.listener(Self::find_in_project))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(div().flex_1().min_h_0().children(editor))
@@ -1405,6 +1482,7 @@ fn main() {
             KeyBinding::new("escape", PromptCancel, Some("Prompt > Input")),
             KeyBinding::new("cmd-p", GotoAnything, None),
             KeyBinding::new("cmd-shift-p", CommandPalette, None),
+            KeyBinding::new("cmd-shift-f", FindInProject, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

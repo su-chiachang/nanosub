@@ -2,11 +2,23 @@
 
 A small prototype of a Sublime Text style editor built on [gpui-kit](https://gpui-kit.com/component/editor/)'s `Editor` component with the `syntect` highlighter (the engine that reads Sublime's `.sublime-syntax` grammars).
 
-Current scope: open one file given on the command line, highlight it by file extension, edit, `cmd-s` saves, `cmd-q` quits. No tabs, file tree, project search, command palette or settings yet.
+Current scope: tabs and a native open-file dialog on top of the single-file prototype.
+
+| Key | Action |
+|---|---|
+| cmd-o | Open files (native dialog, multiple selection; an already open file just gets focus) |
+| cmd-n, cmd-t | New untitled tab |
+| cmd-s, cmd-shift-s | Save, Save As (untitled tabs always ask for a path) |
+| cmd-w | Close tab (asks before discarding unsaved changes) |
+| ctrl-tab, cmd-shift-] | Next tab |
+| ctrl-shift-tab, cmd-shift-[ | Previous tab |
+| cmd-q | Quit (asks if any tab has unsaved changes) |
+
+A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Not there yet: a tab close button, drag to reorder, file tree, project search, command palette, settings, session restore, encoding and line-ending handling, re-highlighting after Save As changes the extension.
 
 ```
 cargo build --release
-target/release/nanosub path/to/file.rs
+target/release/nanosub [file ...]
 ```
 
 ## Measurements (Apple Silicon, one machine, release build)
@@ -29,3 +41,11 @@ Result (screen unlocked, 120 Hz display, 40,000-line 1.2 MB Rust file, release b
 Verified by screenshot: Rust syntax highlighting renders (keywords, strings, comments, numbers, format placeholders, line numbers, indent guides).
 
 Not measured: scrolling with long lines, soft wrap, typing latency while editing a large file, and the same test in Sublime Text.
+
+## Tests
+
+`NANOSUB_SELFTEST=1` runs a scripted sequence (open extra files from `NANOSUB_SELFTEST_FILES`, new tab, insert text, previous and next tab, close) through the same methods the key bindings call and prints the tab state after each step. `NANOSUB_SELFTEST_DIALOG=1` finishes by opening the file dialog.
+
+Verified on the unlocked test machine: the self-test sequence gives the expected tab state at every step, including de-duplicating an already open file and a dirty marker after an edit; screenshots show the tab bar, the dirty marker, the missing-file error dialog and the native open dialog. Release binary 8.2 MB, window on screen about 370 ms, 94 to 95 MB resident, scroll benchmark unchanged (median 8.33 ms).
+
+Not verified, because there is no input automation on the test machine: real key presses and mouse clicks reaching the bindings and the tab bar, choosing a file in the open dialog, the save dialog, and the discard and quit confirmations.

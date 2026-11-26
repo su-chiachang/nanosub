@@ -1,10 +1,23 @@
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::*;
 
-actions!(nanosub, [Save, Quit]);
+actions!(
+    nanosub,
+    [
+        Save,
+        SaveAs,
+        Open,
+        NewFile,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        Quit
+    ]
+);
 
 const BENCH_FRAMES: usize = 600;
 const BENCH_SCROLL_PIXELS: f64 = 40.0;
@@ -33,48 +46,387 @@ impl ScrollBench {
     }
 }
 
-struct Document {
+struct Buffer {
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
+    untitled_number: usize,
+    dirty: bool,
+    _subscription: Subscription,
+}
+
+impl Buffer {
+    fn title(&self) -> String {
+        let name = match &self.path {
+            Some(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            None => format!("untitled {}", self.untitled_number),
+        };
+        if self.dirty {
+            format!("{name} \u{25cf}")
+        } else {
+            name
+        }
+    }
+}
+
+struct Nanosub {
+    buffers: Vec<Buffer>,
+    active: usize,
+    next_untitled_number: usize,
     bench: Option<ScrollBench>,
 }
 
-impl Document {
-    fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+fn show_error(window: &mut Window, message: &str, detail: &str, cx: &mut App) {
+    // The only answer is "OK", so the selected index carries no information.
+    drop(window.prompt(PromptLevel::Critical, message, Some(detail), &["OK"], cx));
+}
+
+fn language_for(path: &Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("plaintext")
+        .to_owned()
+}
+
+impl Nanosub {
+    fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let bench = std::env::var_os("NANOSUB_BENCH_SCROLL").map(|_| ScrollBench {
+            last_frame: None,
+            frame_milliseconds: Vec::new(),
+        });
+        let mut this = Self {
+            buffers: Vec::new(),
+            active: 0,
+            next_untitled_number: 1,
+            bench,
+        };
+        this.open_paths(paths, window, cx);
+        if this.buffers.is_empty() {
+            this.new_buffer(None, String::new(), window, cx);
+        }
+        if std::env::var_os("NANOSUB_SELFTEST").is_some() {
+            this.start_self_test(window, cx);
+        }
+        this
+    }
+
+    fn new_buffer(
+        &mut self,
+        path: Option<PathBuf>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let language = path
-            .as_ref()
-            .and_then(|path| path.extension())
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("plaintext")
-            .to_owned();
-        let text = path
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
+            .as_deref()
+            .map(language_for)
+            .unwrap_or_else(|| "plaintext".to_owned());
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(language);
             state.set_value(text, window, cx);
             state
         });
-        let bench = std::env::var_os("NANOSUB_BENCH_SCROLL").map(|_| ScrollBench {
-            last_frame: None,
-            frame_milliseconds: Vec::new(),
+        let subscription = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(buffer) = this
+                    .buffers
+                    .iter_mut()
+                    .find(|buffer| buffer.editor == editor)
+                && !buffer.dirty
+            {
+                buffer.dirty = true;
+                cx.notify();
+            }
         });
-        Self { editor, path, bench }
+        let untitled_number = if path.is_none() {
+            let number = self.next_untitled_number;
+            self.next_untitled_number += 1;
+            number
+        } else {
+            0
+        };
+        self.buffers.push(Buffer {
+            editor,
+            path,
+            untitled_number,
+            dirty: false,
+            _subscription: subscription,
+        });
+        self.activate(self.buffers.len() - 1, window, cx);
     }
 
-    fn save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = &self.path else {
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.buffers.len() {
+            return;
+        }
+        self.active = index;
+        let editor = self.buffers[index].editor.clone();
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        window.set_window_title(&self.buffers[index].title());
+        cx.notify();
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths {
+            if let Some(index) = self
+                .buffers
+                .iter()
+                .position(|buffer| buffer.path.as_deref() == Some(path.as_path()))
+            {
+                self.activate(index, window, cx);
+                continue;
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => self.new_buffer(Some(path), text, window, cx),
+                Err(error) => {
+                    let message = format!("Could not open {}", path.display());
+                    let detail = error.to_string();
+                    show_error(window, &message, &detail, cx);
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.open_paths(paths, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_buffer(None, String::new(), window, cx);
+    }
+
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active(false, window, cx);
+    }
+
+    fn save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active(true, window, cx);
+    }
+
+    fn save_active(&mut self, force_prompt: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
             return;
         };
-        let text = self.editor.read(cx).value();
-        if let Err(error) = std::fs::write(path, text.as_bytes()) {
-            eprintln!("failed to save {}: {error}", path.display());
+        let editor = buffer.editor.clone();
+        match (&buffer.path, force_prompt) {
+            (Some(path), false) => {
+                let path = path.clone();
+                self.write_buffer(editor, path, window, cx);
+            }
+            _ => {
+                let directory = buffer
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                let suggested_name = buffer
+                    .path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "untitled.txt".to_owned());
+                let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(Ok(Some(path))) = receiver.await else {
+                        return;
+                    };
+                    this.update_in(cx, |this, window, cx| {
+                        this.write_buffer(editor, path, window, cx)
+                    })
+                    .ok();
+                })
+                .detach();
+            }
         }
+    }
+
+    fn write_buffer(
+        &mut self,
+        editor: Entity<EditorState>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = editor.read(cx).value();
+        if let Err(error) = std::fs::write(&path, text.as_bytes()) {
+            let message = format!("Could not save {}", path.display());
+            let detail = error.to_string();
+            show_error(window, &message, &detail, cx);
+            return;
+        }
+        if let Some(index) = self.buffers.iter().position(|buffer| buffer.editor == editor) {
+            self.buffers[index].path = Some(path);
+            self.buffers[index].dirty = false;
+            if index == self.active {
+                window.set_window_title(&self.buffers[index].title());
+            }
+            cx.notify();
+        }
+    }
+
+    fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        if !buffer.dirty {
+            self.remove_buffer(self.active, window, cx);
+            return;
+        }
+        let editor = buffer.editor.clone();
+        let message = format!("Discard changes to {}?", buffer.title().trim_end_matches(" \u{25cf}"));
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("Your changes will be lost if you close this tab."),
+            &["Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if receiver.await != Ok(0) {
+                return;
+            }
+            this.update_in(cx, |this, window, cx| {
+                if let Some(index) = this.buffers.iter().position(|buffer| buffer.editor == editor)
+                {
+                    this.remove_buffer(index, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_buffer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffers.remove(index);
+        if self.buffers.is_empty() {
+            self.new_buffer(None, String::new(), window, cx);
+            return;
+        }
+        let next_active = if index < self.active || self.active >= self.buffers.len() {
+            self.active.saturating_sub(1)
+        } else {
+            self.active
+        };
+        self.activate(next_active, window, cx);
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.buffers.len();
+        if count > 1 {
+            self.activate((self.active + 1) % count, window, cx);
+        }
+    }
+
+    fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.buffers.len();
+        if count > 1 {
+            self.activate((self.active + count - 1) % count, window, cx);
+        }
+    }
+
+    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty_count = self.buffers.iter().filter(|buffer| buffer.dirty).count();
+        if dirty_count == 0 {
+            cx.quit();
+            return;
+        }
+        let message = format!("Quit with {dirty_count} unsaved tab(s)?");
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("Unsaved changes will be lost."),
+            &["Quit", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, cx| {
+            if receiver.await == Ok(0) {
+                cx.update(|_, cx| cx.quit()).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn summary(&self) -> String {
+        let titles: Vec<String> = self.buffers.iter().map(Buffer::title).collect();
+        format!("tabs={} active={} titles={titles:?}", titles.len(), self.active)
+    }
+
+    /// Drives the same code paths as the menu and key bindings so the tab logic can be
+    /// exercised without synthetic input events. Enabled by `NANOSUB_SELFTEST`; extra files
+    /// to open come from `NANOSUB_SELFTEST_FILES` (separated by `:`).
+    fn start_self_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let extra_files: Vec<PathBuf> = std::env::var("NANOSUB_SELFTEST_FILES")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            let step = Duration::from_millis(1500);
+            let report = |label: &'static str, this: &WeakEntity<Self>, cx: &mut AsyncWindowContext| {
+                this.update(cx, |this, _| println!("selftest {label}: {}", this.summary()))
+                    .ok();
+            };
+            cx.background_executor().timer(step).await;
+            report("start", &this, cx);
+            this.update_in(cx, |this, window, cx| this.open_paths(extra_files, window, cx))
+                .ok();
+            cx.background_executor().timer(step).await;
+            report("after open", &this, cx);
+            this.update_in(cx, |this, window, cx| this.new_file(&NewFile, window, cx))
+                .ok();
+            cx.background_executor().timer(step).await;
+            report("after new file", &this, cx);
+            this.update_in(cx, |this, window, cx| {
+                let editor = this.buffers[this.active].editor.clone();
+                editor.update(cx, |editor, cx| editor.insert("typed text", window, cx));
+            })
+            .ok();
+            cx.background_executor().timer(step).await;
+            report("after typing", &this, cx);
+            this.update_in(cx, |this, window, cx| this.previous_tab(&PreviousTab, window, cx))
+                .ok();
+            cx.background_executor().timer(step).await;
+            report("after previous tab", &this, cx);
+            this.update_in(cx, |this, window, cx| this.next_tab(&NextTab, window, cx))
+                .ok();
+            cx.background_executor().timer(step).await;
+            report("after next tab", &this, cx);
+            this.update_in(cx, |this, window, cx| {
+                this.remove_buffer(this.active, window, cx)
+            })
+            .ok();
+            cx.background_executor().timer(step).await;
+            report("after closing the active tab", &this, cx);
+            if std::env::var_os("NANOSUB_SELFTEST_DIALOG").is_some() {
+                this.update_in(cx, |this, window, cx| this.open(&Open, window, cx))
+                    .ok();
+                return;
+            }
+            cx.update(|_, cx| cx.quit()).ok();
+        })
+        .detach();
     }
 }
 
-impl Render for Document {
+impl Render for Nanosub {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(bench) = &mut self.bench {
             let now = Instant::now();
@@ -87,30 +439,68 @@ impl Render for Document {
             if bench.frame_milliseconds.len() >= BENCH_FRAMES {
                 bench.report();
                 cx.quit();
-            } else {
-                self.editor
+            } else if let Some(buffer) = self.buffers.get(self.active) {
+                buffer
+                    .editor
                     .update(cx, |editor, cx| editor.scroll_by_y_f64(-BENCH_SCROLL_PIXELS, cx));
                 window.request_animation_frame();
             }
         }
+
+        let this = cx.entity();
+        let tabs = self
+            .buffers
+            .iter()
+            .map(|buffer| Tab::new().label(buffer.title()));
+        let tab_bar = TabBar::new("tabs")
+            .selected_index(self.active)
+            .children(tabs)
+            .on_click(move |index, window, cx| {
+                let index = *index;
+                this.update(cx, |this, cx| this.activate(index, window, cx));
+            });
+
+        let editor = self
+            .buffers
+            .get(self.active)
+            .map(|buffer| Editor::new(&buffer.editor).h(relative(1.0)).bordered(false));
+
         div()
             .size_full()
+            .flex()
+            .flex_col()
             .on_action(cx.listener(Self::save))
-            .child(Editor::new(&self.editor).h(relative(1.0)).bordered(false))
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(Self::open))
+            .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::close_tab))
+            .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::previous_tab))
+            .on_action(cx.listener(Self::quit))
+            .child(tab_bar)
+            .child(div().flex_1().min_h_0().children(editor))
     }
 }
 
 fn main() {
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-s", Save, None),
+            KeyBinding::new("cmd-shift-s", SaveAs, None),
+            KeyBinding::new("cmd-o", Open, None),
+            KeyBinding::new("cmd-n", NewFile, None),
+            KeyBinding::new("cmd-t", NewFile, None),
+            KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+            KeyBinding::new("cmd-shift-]", NextTab, None),
+            KeyBinding::new("cmd-shift-[", PreviousTab, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-            cx.new(|cx| Document::new(path.clone(), window, cx))
+            cx.new(|cx| Nanosub::new(paths.clone(), window, cx))
         })
         .expect("failed to open window");
         cx.activate(true);

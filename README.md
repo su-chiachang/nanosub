@@ -49,3 +49,11 @@ Not measured: scrolling with long lines, soft wrap, typing latency while editing
 Verified on the unlocked test machine: the self-test sequence gives the expected tab state at every step, including de-duplicating an already open file and a dirty marker after an edit; screenshots show the tab bar, the dirty marker, the missing-file error dialog and the native open dialog. Release binary 8.2 MB, window on screen about 370 ms, 94 to 95 MB resident, scroll benchmark unchanged (median 8.33 ms).
 
 Not verified, because there is no input automation on the test machine: real key presses and mouse clicks reaching the bindings and the tab bar, choosing a file in the open dialog, the save dialog, and the discard and quit confirmations.
+
+## Save fidelity and bench tools
+
+`bench/make-fixtures.sh DIR` writes files with CRLF, mixed line endings, no trailing newline, tabs, a UTF-8 BOM, non-ASCII text and an empty file, plus `sample.rs` and a 40,000-line `big.rs`. Copy the fixtures, open the copies with `NANOSUB_SELFTEST=1 NANOSUB_SELFTEST_SAVE_ALL=1 NANOSUB_SELFTEST_FILES=a:b:c nanosub first`, and `cmp` them with the originals. Result: all seven fixtures came back byte-identical after an unedited save. Edits next to CRLF lines were not tested. Opening `./file` and its absolute path gives one tab, not two.
+
+`bench/startup.swift` (build with `swiftc -O bench/startup.swift -o bench/startup`) runs a program, reports the time until its window is on screen and the memory of the process tree 4 seconds later: `bench/startup target/release/nanosub file`.
+
+Closing the window with the red button runs the same unsaved-changes prompt as cmd-q, and closing the last window quits. That path is written but not exercised, because there is no input automation on the test machine.

@@ -102,6 +102,12 @@ impl Nanosub {
             next_untitled_number: 1,
             bench,
         };
+        let weak_this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_this
+                .update(cx, |this, cx| this.confirm_unsaved(window, cx))
+                .unwrap_or(true)
+        });
         this.open_paths(paths, window, cx);
         if this.buffers.is_empty() {
             this.new_buffer(None, String::new(), window, cx);
@@ -170,6 +176,7 @@ impl Nanosub {
 
     fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         for path in paths {
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
             if let Some(index) = self
                 .buffers
                 .iter()
@@ -264,6 +271,16 @@ impl Nanosub {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let open_elsewhere = self
+            .buffers
+            .iter()
+            .any(|buffer| buffer.editor != editor && buffer.path.as_deref() == Some(canonical.as_path()));
+        if open_elsewhere {
+            let message = format!("{} is already open in another tab", path.display());
+            show_error(window, &message, "Close that tab first, or save under a different name.", cx);
+            return;
+        }
         let text = editor.read(cx).value();
         if let Err(error) = std::fs::write(&path, text.as_bytes()) {
             let message = format!("Could not save {}", path.display());
@@ -272,7 +289,7 @@ impl Nanosub {
             return;
         }
         if let Some(index) = self.buffers.iter().position(|buffer| buffer.editor == editor) {
-            self.buffers[index].path = Some(path);
+            self.buffers[index].path = Some(std::fs::canonicalize(&path).unwrap_or(path));
             self.buffers[index].dirty = false;
             if index == self.active {
                 window.set_window_title(&self.buffers[index].title());
@@ -342,10 +359,17 @@ impl Nanosub {
     }
 
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_unsaved(window, cx) {
+            cx.quit();
+        }
+    }
+
+    /// Returns true when nothing is unsaved. Otherwise asks the user, quits the app if they
+    /// choose to discard, and returns false so the caller does not proceed on its own.
+    fn confirm_unsaved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let dirty_count = self.buffers.iter().filter(|buffer| buffer.dirty).count();
         if dirty_count == 0 {
-            cx.quit();
-            return;
+            return true;
         }
         let message = format!("Quit with {dirty_count} unsaved tab(s)?");
         let receiver = window.prompt(
@@ -361,6 +385,7 @@ impl Nanosub {
             }
         })
         .detach();
+        false
     }
 
     fn summary(&self) -> String {
@@ -390,6 +415,20 @@ impl Nanosub {
                 .ok();
             cx.background_executor().timer(step).await;
             report("after open", &this, cx);
+            if std::env::var_os("NANOSUB_SELFTEST_SAVE_ALL").is_some() {
+                this.update_in(cx, |this, window, cx| {
+                    let targets: Vec<(Entity<EditorState>, PathBuf)> = this
+                        .buffers
+                        .iter()
+                        .filter_map(|buffer| Some((buffer.editor.clone(), buffer.path.clone()?)))
+                        .collect();
+                    for (editor, path) in targets {
+                        this.write_buffer(editor, path, window, cx);
+                    }
+                })
+                .ok();
+                report("after saving every buffer without edits", &this, cx);
+            }
             this.update_in(cx, |this, window, cx| this.new_file(&NewFile, window, cx))
                 .ok();
             cx.background_executor().timer(step).await;
@@ -486,6 +525,12 @@ fn main() {
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.bind_keys([
             KeyBinding::new("cmd-s", Save, None),
             KeyBinding::new("cmd-shift-s", SaveAs, None),

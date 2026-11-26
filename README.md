@@ -16,6 +16,6 @@ target/release/nanosub path/to/file.rs
 | Main binary | 8 MB | 27.8 MB (`sublime_text`) | 126 MB |
 | Whole app | 8 MB (bare binary) | 140 MB (includes Python hosts and libs) | 129 MB |
 | Window on screen | about 310 ms (about 270 ms with a 40k-line file) | not measured | about 260 ms to first frame (different measurement) |
-| RSS after 4 s | about 81 MB (about 102 MB with a 40k-line, 1.2 MB file) | not measured | about 170 MB |
+| RSS | about 81 MB 4 s after start (about 102 MB with a 40k-line, 1.2 MB file) | 77 MB for the whole process tree of an instance that has run 5 days with the owner's own session (not a fresh start) | about 170 MB 20 s after start |
 
-Not verified: that highlighting renders correctly (screen capture is blocked on the test machine, so it needs a visual check), Sublime's runtime memory and startup, and behavior beyond the gpui-kit documented limit of about 50,000 lines.
+Not verified: that highlighting renders correctly (screen capture is blocked on the test machine, so it needs a visual check), Sublime's fresh-start memory and startup (measuring them means quitting the owner's running instance), and behavior beyond the gpui-kit documented limit of about 50,000 lines.

@@ -25,6 +25,7 @@ actions!(
         GotoAnything,
         CommandPalette,
         FindInProject,
+        ToggleSidebar,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -185,6 +186,7 @@ struct Nanosub {
     bench: Option<ScrollBench>,
     goto: Option<GotoPrompt>,
     palette: Option<Palette>,
+    sidebar: Option<Sidebar>,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
 }
@@ -210,6 +212,7 @@ enum PaletteCommand {
     GotoLine,
     GotoAnything,
     FindInProject,
+    ToggleSidebar,
     Quit,
 }
 
@@ -226,6 +229,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Line...", "ctrl-g", PaletteCommand::GotoLine),
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
+    ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Quit", "cmd-q", PaletteCommand::Quit),
 ];
 
@@ -377,6 +381,75 @@ fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteIte
     results
 }
 
+struct Sidebar {
+    root: PathBuf,
+    /// Relative file paths, ordered so that at every level folders come before files.
+    files: Vec<PathBuf>,
+    expanded: std::collections::HashSet<PathBuf>,
+}
+
+struct SidebarRow {
+    depth: usize,
+    relative: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
+impl Sidebar {
+    fn new(root: PathBuf, mut files: Vec<PathBuf>, active: Option<&Path>) -> Self {
+        files.sort_by_cached_key(|path| {
+            let count = path.components().count();
+            path.components()
+                .enumerate()
+                .map(|(index, part)| (index + 1 == count, part.as_os_str().to_string_lossy().to_lowercase()))
+                .collect::<Vec<_>>()
+        });
+        let mut expanded = std::collections::HashSet::new();
+        if let Some(relative) = active.and_then(|path| path.strip_prefix(&root).ok()) {
+            expanded.extend(relative.ancestors().skip(1).map(Path::to_path_buf));
+        }
+        Self { root, files, expanded }
+    }
+
+    fn rows(&self) -> Vec<SidebarRow> {
+        let mut rows = Vec::new();
+        let mut seen_dirs = std::collections::HashSet::new();
+        for file in &self.files {
+            let mut visible = true;
+            let ancestors: Vec<&Path> = file.ancestors().skip(1).collect();
+            for directory in ancestors.iter().rev().filter(|directory| !directory.as_os_str().is_empty()) {
+                if !visible {
+                    break;
+                }
+                if seen_dirs.insert(directory.to_path_buf()) {
+                    rows.push(SidebarRow {
+                        depth: directory.components().count() - 1,
+                        relative: directory.to_path_buf(),
+                        name: directory
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        is_dir: true,
+                    });
+                }
+                visible = self.expanded.contains(*directory);
+            }
+            if visible {
+                rows.push(SidebarRow {
+                    depth: file.components().count() - 1,
+                    relative: file.clone(),
+                    name: file
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    is_dir: false,
+                });
+            }
+        }
+        rows
+    }
+}
+
 struct GotoPrompt {
     input: Entity<InputState>,
     _subscription: Subscription,
@@ -445,6 +518,7 @@ impl Nanosub {
             bench,
             goto: None,
             palette: None,
+            sidebar: None,
             session_enabled: false,
         };
         let weak_this = cx.weak_entity();
@@ -882,6 +956,20 @@ impl Nanosub {
         self.open_palette(PaletteMode::Files, window, cx);
     }
 
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar.take().is_none() {
+            let active_file = self
+                .buffers
+                .get(self.active)
+                .and_then(|buffer| buffer.path.clone());
+            if let Some(root) = project_root(active_file.as_deref()) {
+                let files = list_files(&root);
+                self.sidebar = Some(Sidebar::new(root, files, active_file.as_deref()));
+            }
+        }
+        cx.notify();
+    }
+
     fn find_in_project(&mut self, _: &FindInProject, window: &mut Window, cx: &mut Context<Self>) {
         self.open_palette(PaletteMode::Search, window, cx);
     }
@@ -1062,6 +1150,7 @@ impl Nanosub {
                     PaletteCommand::GotoLine => self.goto_line(&GotoLine, window, cx),
                     PaletteCommand::GotoAnything => self.goto_anything(&GotoAnything, window, cx),
                     PaletteCommand::FindInProject => self.find_in_project(&FindInProject, window, cx),
+                    PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }
@@ -1299,9 +1388,12 @@ impl Render for Nanosub {
         let tab_bar = TabBar::new("tabs")
             .selected_index(self.active)
             .children(tabs)
-            .on_click(move |index, window, cx| {
-                let index = *index;
-                this.update(cx, |this, cx| this.activate(index, window, cx));
+            .on_click({
+                let this = this.clone();
+                move |index, window, cx| {
+                    let index = *index;
+                    this.update(cx, |this, cx| this.activate(index, window, cx));
+                }
             });
 
         let editor = self
@@ -1356,6 +1448,64 @@ impl Render for Nanosub {
                 .key_context("Prompt")
                 .on_action(cx.listener(Self::prompt_cancel))
                 .child(Input::new(&goto.input))
+        });
+
+        let active_path = self
+            .buffers
+            .get(self.active)
+            .and_then(|buffer| buffer.path.clone());
+        let sidebar_panel = self.sidebar.as_ref().map(|sidebar| {
+            let rows = sidebar.rows().into_iter().enumerate().map(|(index, row)| {
+                let this = this.clone();
+                let full_path = sidebar.root.join(&row.relative);
+                let is_active = !row.is_dir && active_path.as_deref() == std::fs::canonicalize(&full_path).ok().as_deref();
+                let marker = if row.is_dir {
+                    if sidebar.expanded.contains(&row.relative) { "\u{25be} " } else { "\u{25b8} " }
+                } else {
+                    "  "
+                };
+                let relative = row.relative.clone();
+                let is_dir = row.is_dir;
+                div()
+                    .id(("sidebar-row", index))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .pl(px(8.0 + 12.0 * row.depth as f32))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .when(is_active, |row| row.bg(cx.theme().border))
+                    .hover(|style| style.bg(cx.theme().border))
+                    .child(format!("{marker}{}", row.name))
+                    .on_click(move |_, window, cx| {
+                        let relative = relative.clone();
+                        let full_path = full_path.clone();
+                        this.update(cx, |this, cx| {
+                            if is_dir {
+                                if let Some(sidebar) = this.sidebar.as_mut()
+                                    && !sidebar.expanded.remove(&relative)
+                                {
+                                    sidebar.expanded.insert(relative);
+                                }
+                                cx.notify();
+                            } else {
+                                this.open_paths(vec![full_path], window, cx);
+                            }
+                        });
+                    })
+            });
+            div()
+                .id("sidebar")
+                .w(px(240.0))
+                .h_full()
+                .flex_none()
+                .overflow_y_scroll()
+                .py(px(4.0))
+                .bg(cx.theme().tab_bar)
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .children(rows)
         });
 
         let palette_overlay = self.palette.as_ref().map(|palette| {
@@ -1441,9 +1591,17 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::goto_anything))
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::find_in_project))
+            .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
-            .child(div().flex_1().min_h_0().children(editor))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .children(sidebar_panel)
+                    .child(div().flex_1().min_w_0().h_full().children(editor)),
+            )
             .children(status_bar)
             .children(goto_overlay)
             .children(palette_overlay)
@@ -1483,6 +1641,7 @@ fn main() {
             KeyBinding::new("cmd-p", GotoAnything, None),
             KeyBinding::new("cmd-shift-p", CommandPalette, None),
             KeyBinding::new("cmd-shift-f", FindInProject, None),
+            KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

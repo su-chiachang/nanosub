@@ -17,9 +17,10 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | cmd-p | Goto Anything: fuzzy file open in the project (`name` or `name:line`) |
 | cmd-shift-p | Command palette |
 | cmd-shift-f | Find in project (case-insensitive text, up to 200 matches; Enter opens the match at its line) |
+| cmd-k cmd-b | Toggle the sidebar file tree |
 | cmd-q | Quit (the session is saved, so it does not ask) |
 
-A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
+A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), project search, command palette, settings, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
 
 ```
 cargo build --release
@@ -88,3 +89,7 @@ Goto Anything lists the files under the nearest ancestor of the active file that
 ## Find in project
 
 Same palette, same project root as Goto Anything. Verified with real input: `LINE` matched `second line` and `third line` in `notes/todo.txt` (case-insensitive), down selected the second hit and Enter opened the file at Line 3. Limits: plain substring only (no regex, whole-word or replace), files over 2 MB and non-UTF-8 files are skipped, the scan stops after 64 MB or 200 hits, and it runs synchronously on every keystroke once the query has two characters, so a very large project would stutter; I did not measure that.
+
+## Sidebar
+
+`cmd-k cmd-b` (or View: Toggle Sidebar in the command palette) shows a 240 px tree of the same project files as Goto Anything: folders before files at every level, the folders that contain the active file open, click a folder to expand or collapse it, click a file to open it, the active file is highlighted. Verified with real input on the test project (the chord opens it, expanding `deep` and opening `inner.txt` work, the highlight shows). The file list is read when the sidebar is opened and is not refreshed when files change on disk; there is no rename, create or delete, no drag, and no resizing.

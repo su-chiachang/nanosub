@@ -5,7 +5,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, Input, TabSize, InputEvent, InputState, Position as CursorPosition,
 };
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -465,6 +465,7 @@ struct Settings {
     word_wrap: bool,
     line_numbers: bool,
     show_whitespace: bool,
+    theme: String,
 }
 
 impl Default for Settings {
@@ -477,11 +478,12 @@ impl Default for Settings {
             word_wrap: false,
             line_numbers: true,
             show_whitespace: false,
+            theme: "light".to_owned(),
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\"\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -521,7 +523,18 @@ impl Settings {
         if let Some(flag) = value["show_whitespace"].as_bool() {
             settings.show_whitespace = flag;
         }
+        if let Some(theme) = value["theme"].as_str().filter(|theme| matches!(*theme, "light" | "dark" | "system")) {
+            settings.theme = theme.to_owned();
+        }
         settings
+    }
+
+    fn apply_theme(&self, window: &mut Window, cx: &mut App) {
+        match self.theme.as_str() {
+            "dark" => Theme::change(ThemeMode::Dark, Some(window), cx),
+            "system" => Theme::sync_system_appearance(Some(window), cx),
+            _ => Theme::change(ThemeMode::Light, Some(window), cx),
+        }
     }
 
     fn apply(&self, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
@@ -618,6 +631,7 @@ impl Nanosub {
                 .update(cx, |this, cx| this.ready_to_exit(window, cx))
                 .unwrap_or(true)
         });
+        this.settings.apply_theme(window, cx);
         this.session_enabled = std::env::var_os("NANOSUB_SELFTEST").is_none()
             && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none();
         if this.session_enabled {
@@ -837,6 +851,7 @@ impl Nanosub {
         }
         if settings_path().and_then(|path| std::fs::canonicalize(path).ok()).as_deref() == Some(canonical.as_path()) {
             self.settings = Settings::load();
+            self.settings.apply_theme(window, cx);
             let editors: Vec<_> = self.buffers.iter().map(|buffer| buffer.editor.clone()).collect();
             for editor in editors {
                 self.settings.apply(&editor, window, cx);

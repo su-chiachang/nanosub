@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Position as CursorPosition,
+    Editor, EditorState, Input, TabSize, InputEvent, InputState, Position as CursorPosition,
 };
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::ActiveTheme as _;
@@ -26,6 +26,7 @@ actions!(
         CommandPalette,
         FindInProject,
         ToggleSidebar,
+        OpenSettings,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -187,6 +188,7 @@ struct Nanosub {
     goto: Option<GotoPrompt>,
     palette: Option<Palette>,
     sidebar: Option<Sidebar>,
+    settings: Settings,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
 }
@@ -213,6 +215,7 @@ enum PaletteCommand {
     GotoAnything,
     FindInProject,
     ToggleSidebar,
+    OpenSettings,
     Quit,
 }
 
@@ -230,6 +233,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
+    ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
 ];
 
@@ -450,6 +454,92 @@ impl Sidebar {
     }
 }
 
+/// User settings from `settings.json` next to the session file. Unknown keys and values of the
+/// wrong type are ignored, so a half-edited file never stops the editor from starting.
+#[derive(Clone)]
+struct Settings {
+    font_size: Option<f32>,
+    font_family: Option<String>,
+    tab_size: usize,
+    translate_tabs_to_spaces: bool,
+    word_wrap: bool,
+    line_numbers: bool,
+    show_whitespace: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_size: None,
+            font_family: None,
+            tab_size: 4,
+            translate_tabs_to_spaces: true,
+            word_wrap: false,
+            line_numbers: true,
+            show_whitespace: false,
+        }
+    }
+}
+
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false\n}\n";
+
+fn settings_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
+        return Some(PathBuf::from(path));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/nanosub/settings.json"))
+}
+
+impl Settings {
+    fn load() -> Self {
+        let mut settings = Self::default();
+        let Some(value) = settings_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            return settings;
+        };
+        if let Some(size) = value["font_size"].as_f64().filter(|size| (6.0..=72.0).contains(size)) {
+            settings.font_size = Some(size as f32);
+        }
+        if let Some(family) = value["font_family"].as_str().filter(|family| !family.is_empty()) {
+            settings.font_family = Some(family.to_owned());
+        }
+        if let Some(size) = value["tab_size"].as_u64().filter(|size| (1..=16).contains(size)) {
+            settings.tab_size = size as usize;
+        }
+        if let Some(flag) = value["translate_tabs_to_spaces"].as_bool() {
+            settings.translate_tabs_to_spaces = flag;
+        }
+        if let Some(flag) = value["word_wrap"].as_bool() {
+            settings.word_wrap = flag;
+        }
+        if let Some(flag) = value["line_numbers"].as_bool() {
+            settings.line_numbers = flag;
+        }
+        if let Some(flag) = value["show_whitespace"].as_bool() {
+            settings.show_whitespace = flag;
+        }
+        settings
+    }
+
+    fn apply(&self, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+        editor.update(cx, |editor, cx| {
+            editor.set_tab_size(
+                TabSize {
+                    tab_size: self.tab_size,
+                    hard_tabs: !self.translate_tabs_to_spaces,
+                },
+                cx,
+            );
+            editor.set_soft_wrap(self.word_wrap, window, cx);
+            editor.set_line_number(self.line_numbers, window, cx);
+            editor.set_show_whitespaces(self.show_whitespace, window, cx);
+        });
+    }
+}
+
 struct GotoPrompt {
     input: Entity<InputState>,
     _subscription: Subscription,
@@ -519,6 +609,7 @@ impl Nanosub {
             goto: None,
             palette: None,
             sidebar: None,
+            settings: Settings::load(),
             session_enabled: false,
         };
         let weak_this = cx.weak_entity();
@@ -590,6 +681,7 @@ impl Nanosub {
                 }
             },
         );
+        self.settings.apply(&editor, window, cx);
         let observation = cx.observe(&editor, |_, _, cx| cx.notify());
         let untitled_number = if path.is_none() {
             let number = self.next_untitled_number;
@@ -742,6 +834,14 @@ impl Nanosub {
             let detail = error.to_string();
             show_error(window, &message, &detail, cx);
             return;
+        }
+        if settings_path().and_then(|path| std::fs::canonicalize(path).ok()).as_deref() == Some(canonical.as_path()) {
+            self.settings = Settings::load();
+            let editors: Vec<_> = self.buffers.iter().map(|buffer| buffer.editor.clone()).collect();
+            for editor in editors {
+                self.settings.apply(&editor, window, cx);
+            }
+            cx.notify();
         }
         if let Some(index) = self.buffers.iter().position(|buffer| buffer.editor == editor) {
             let language = language_for(&path);
@@ -970,6 +1070,25 @@ impl Nanosub {
         cx.notify();
     }
 
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = settings_path() else {
+            return;
+        };
+        if !path.exists() {
+            let created = path
+                .parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .and_then(|_| std::fs::write(&path, DEFAULT_SETTINGS_JSON));
+            if let Err(error) = created {
+                let message = format!("Could not create {}", path.display());
+                show_error(window, &message, &error.to_string(), cx);
+                return;
+            }
+        }
+        self.open_paths(vec![path], window, cx);
+    }
+
     fn find_in_project(&mut self, _: &FindInProject, window: &mut Window, cx: &mut Context<Self>) {
         self.open_palette(PaletteMode::Search, window, cx);
     }
@@ -1151,6 +1270,7 @@ impl Nanosub {
                     PaletteCommand::GotoAnything => self.goto_anything(&GotoAnything, window, cx),
                     PaletteCommand::FindInProject => self.find_in_project(&FindInProject, window, cx),
                     PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
+                    PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }
@@ -1399,7 +1519,16 @@ impl Render for Nanosub {
         let editor = self
             .buffers
             .get(self.active)
-            .map(|buffer| Editor::new(&buffer.editor).h(relative(1.0)).bordered(false));
+            .map(|buffer| {
+                let mut editor = Editor::new(&buffer.editor).h(relative(1.0)).bordered(false);
+                if let Some(size) = self.settings.font_size {
+                    editor = editor.text_size(px(size));
+                }
+                if let Some(family) = &self.settings.font_family {
+                    editor = editor.font_family(family.clone());
+                }
+                editor
+            });
 
         let status_bar = self.buffers.get(self.active).map(|buffer| {
             let state = buffer.editor.read(cx);
@@ -1592,6 +1721,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::find_in_project))
             .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(
@@ -1642,6 +1772,7 @@ fn main() {
             KeyBinding::new("cmd-shift-p", CommandPalette, None),
             KeyBinding::new("cmd-shift-f", FindInProject, None),
             KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

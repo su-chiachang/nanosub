@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position as CursorPosition};
+use gpui_kit::component::input::{
+    Editor, EditorState, Escape, Input, InputEvent, InputState, Position as CursorPosition,
+};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 actions!(
@@ -17,6 +20,7 @@ actions!(
         PreviousTab,
         MoveTabLeft,
         MoveTabRight,
+        GotoLine,
         Quit
     ]
 );
@@ -65,6 +69,18 @@ impl Encoding {
     }
 }
 
+fn line_ending_label(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    let cr = text.matches('\r').count() - crlf;
+    match (crlf > 0, lf > 0, cr > 0) {
+        (false, _, false) => "LF",
+        (true, false, false) => "CRLF",
+        (false, false, true) => "CR",
+        _ => "Mixed",
+    }
+}
+
 /// UTF-16 is recognised by its byte order mark only, and the mark is written back on save.
 /// A UTF-8 byte order mark stays in the text as U+FEFF so it round-trips untouched.
 fn decode(bytes: Vec<u8>) -> Result<(String, Encoding), String> {
@@ -108,9 +124,11 @@ struct Buffer {
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
     encoding: Encoding,
+    line_ending: &'static str,
     untitled_number: usize,
     dirty: bool,
     _subscription: Subscription,
+    _observation: Subscription,
 }
 
 impl Buffer {
@@ -142,11 +160,46 @@ struct Nanosub {
     active: usize,
     next_untitled_number: usize,
     bench: Option<ScrollBench>,
+    goto: Option<GotoPrompt>,
+}
+
+struct GotoPrompt {
+    input: Entity<InputState>,
+    _subscription: Subscription,
 }
 
 fn show_error(window: &mut Window, message: &str, detail: &str, cx: &mut App) {
     // The only answer is "OK", so the selected index carries no information.
     drop(window.prompt(PromptLevel::Critical, message, Some(detail), &["OK"], cx));
+}
+
+fn language_display_name(language: &str) -> String {
+    let name = match language {
+        "plaintext" | "txt" | "text" => "Plain Text",
+        "rs" => "Rust",
+        "py" => "Python",
+        "js" | "mjs" | "cjs" => "JavaScript",
+        "ts" => "TypeScript",
+        "tsx" => "TSX",
+        "jsx" => "JSX",
+        "json" => "JSON",
+        "toml" => "TOML",
+        "yml" | "yaml" => "YAML",
+        "md" | "markdown" => "Markdown",
+        "html" | "htm" => "HTML",
+        "css" => "CSS",
+        "c" | "h" => "C",
+        "cc" | "cpp" | "cxx" | "hpp" => "C++",
+        "go" => "Go",
+        "java" => "Java",
+        "rb" => "Ruby",
+        "sh" | "bash" | "zsh" => "Shell",
+        "swift" => "Swift",
+        "xml" => "XML",
+        "sql" => "SQL",
+        other => return other.to_owned(),
+    };
+    name.to_owned()
 }
 
 fn language_for(path: &Path) -> String {
@@ -167,6 +220,7 @@ impl Nanosub {
             active: 0,
             next_untitled_number: 1,
             bench,
+            goto: None,
         };
         let weak_this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -196,6 +250,7 @@ impl Nanosub {
             .as_deref()
             .map(language_for)
             .unwrap_or_else(|| "plaintext".to_owned());
+        let line_ending = line_ending_label(&text);
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(language);
             state.set_value(text, window, cx);
@@ -217,6 +272,7 @@ impl Nanosub {
                 }
             },
         );
+        let observation = cx.observe(&editor, |_, _, cx| cx.notify());
         let untitled_number = if path.is_none() {
             let number = self.next_untitled_number;
             self.next_untitled_number += 1;
@@ -228,9 +284,11 @@ impl Nanosub {
             editor,
             path,
             encoding,
+            line_ending,
             untitled_number,
             dirty: false,
             _subscription: subscription,
+            _observation: observation,
         });
         self.activate(self.buffers.len() - 1, window, cx);
     }
@@ -461,6 +519,56 @@ impl Nanosub {
         }
     }
 
+    fn goto_line(&mut self, _: &GotoLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.goto.is_some() {
+            self.close_goto(window, cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Go to line (line or line:column)"));
+        let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    let text = input.read(cx).value();
+                    this.close_goto(window, cx);
+                    this.jump_to(text.as_ref(), window, cx);
+                }
+                // Escape and clicking elsewhere both take focus away from the prompt.
+                InputEvent::Blur => this.close_goto(window, cx),
+                _ => {}
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.goto = Some(GotoPrompt {
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn close_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto = None;
+        self.activate(self.active, window, cx);
+    }
+
+    /// Accepts "line" or "line:column", both 1-based; values past the end clamp.
+    fn jump_to(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut parts = text.trim().splitn(2, ':');
+        let Some(line) = parts.next().and_then(|part| part.trim().parse::<u32>().ok()) else {
+            return;
+        };
+        let column = parts
+            .next()
+            .and_then(|part| part.trim().parse::<u32>().ok())
+            .unwrap_or(1);
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        buffer.editor.update(cx, |editor, cx| {
+            let position = CursorPosition::new(line.saturating_sub(1), column.saturating_sub(1));
+            editor.set_cursor_position(position, window, cx);
+        });
+    }
+
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_unsaved(window, cx) {
             cx.quit();
@@ -645,8 +753,59 @@ impl Render for Nanosub {
             .get(self.active)
             .map(|buffer| Editor::new(&buffer.editor).h(relative(1.0)).bordered(false));
 
+        let status_bar = self.buffers.get(self.active).map(|buffer| {
+            let state = buffer.editor.read(cx);
+            let position = state.cursor_position();
+            let selected = state.selected_text().len_chars();
+            let left = if selected > 0 {
+                format!("Line {}, Column {} ({selected} selected)", position.line + 1, position.character + 1)
+            } else {
+                format!("Line {}, Column {}", position.line + 1, position.character + 1)
+            };
+            let language = state.language_name();
+            let right = format!(
+                "{}    {}    {}",
+                buffer.line_ending,
+                buffer.encoding.label(),
+                language_display_name(&language)
+            );
+            div()
+                .flex()
+                .flex_none()
+                .justify_between()
+                .px(px(10.0))
+                .h(px(22.0))
+                .items_center()
+                .text_size(px(12.0))
+                .text_color(cx.theme().muted_foreground)
+                .bg(cx.theme().tab_bar)
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(left)
+                .child(right)
+        });
+
+        let goto_overlay = self.goto.as_ref().map(|goto| {
+            div()
+                .absolute()
+                .top(px(34.0))
+                .right(px(12.0))
+                .w(px(280.0))
+                .p(px(6.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .shadow_md()
+                .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                    this.close_goto(window, cx);
+                }))
+                .child(Input::new(&goto.input))
+        });
+
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .on_action(cx.listener(Self::save))
@@ -658,9 +817,12 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::previous_tab))
             .on_action(cx.listener(Self::move_tab_left))
             .on_action(cx.listener(Self::move_tab_right))
+            .on_action(cx.listener(Self::goto_line))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(div().flex_1().min_h_0().children(editor))
+            .children(status_bar)
+            .children(goto_overlay)
     }
 }
 
@@ -687,6 +849,8 @@ fn main() {
             KeyBinding::new("cmd-shift-[", PreviousTab, None),
             KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, None),
             KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, None),
+            KeyBinding::new("ctrl-g", GotoLine, None),
+            KeyBinding::new("cmd-alt-g", GotoLine, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

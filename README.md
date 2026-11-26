@@ -13,9 +13,10 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | ctrl-tab, cmd-shift-] | Next tab |
 | ctrl-shift-tab, cmd-shift-[ | Previous tab |
 | ctrl-shift-pageup, ctrl-shift-pagedown | Move the active tab left, right |
+| ctrl-g, cmd-alt-g | Go to line (`line` or `line:column`) |
 | cmd-q | Quit (asks if any tab has unsaved changes) |
 
-A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, session restore, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
+A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, session restore, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
 
 ```
 cargo build --release
@@ -66,3 +67,7 @@ Computer use is available on the test machine now, so these ran with real clicks
 ## Encodings
 
 Files open as UTF-8, or as UTF-16 LE or BE when they start with a byte order mark; the window title shows a non-UTF-8 encoding, and saving writes the same encoding and mark back. A UTF-8 byte order mark stays in the text and is written back. Anything else (invalid UTF-8, a UTF-16 file without a mark, an odd byte count) is refused with an error dialog instead of being decoded lossily, so a save can never replace bytes the editor could not read. Checked with `bench/make-fixtures.sh` (`utf16le.txt` and `utf16be.txt` include an emoji surrogate pair and CRLF; `invalid_utf8.txt` is refused): unedited saves are byte-identical, and after the `X`/`Y` edit test the saved bytes equal what an independent Python re-encode of the expected text gives.
+
+## Status bar and go to line
+
+Verified with real input: the status bar follows clicks and shift-arrow selection and switches per tab (`LF / UTF-8 / Rust`, `CRLF / UTF-16 LE / Plain Text`); go to line with `7:5` moves the cursor to Line 7, Column 5 and closes the prompt; clicking back in the editor closes the prompt and typing goes to the editor. Line ending is detected when the file is opened (it does not change if you type a newline). Two things I could not verify: on this machine `ctrl-g` never reaches nanosub, probably because another app has registered it globally (Ghostty came to the front during one attempt), so `cmd-alt-g` is bound as well; and Escape closing the prompt, because the synthetic Escape key did not do anything in the app at all (the same key did nothing to the input either), so the Escape handler is written but untested.

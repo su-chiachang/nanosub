@@ -60,6 +60,22 @@ enum Encoding {
 }
 
 impl Encoding {
+    fn key(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "utf8",
+            Encoding::Utf16Le => "utf16le",
+            Encoding::Utf16Be => "utf16be",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "utf16le" => Encoding::Utf16Le,
+            "utf16be" => Encoding::Utf16Be,
+            _ => Encoding::Utf8,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Encoding::Utf8 => "UTF-8",
@@ -161,6 +177,8 @@ struct Nanosub {
     next_untitled_number: usize,
     bench: Option<ScrollBench>,
     goto: Option<GotoPrompt>,
+    /// False under the self-test and the scroll benchmark, which must not read or write the real session.
+    session_enabled: bool,
 }
 
 struct GotoPrompt {
@@ -171,6 +189,15 @@ struct GotoPrompt {
 fn show_error(window: &mut Window, message: &str, detail: &str, cx: &mut App) {
     // The only answer is "OK", so the selected index carries no information.
     drop(window.prompt(PromptLevel::Critical, message, Some(detail), &["OK"], cx));
+}
+
+/// Where the session is kept. `NANOSUB_SESSION_FILE` overrides it so tests do not touch the real one.
+fn session_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("NANOSUB_SESSION_FILE") {
+        return Some(PathBuf::from(path));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/nanosub/session.json"))
 }
 
 fn language_display_name(language: &str) -> String {
@@ -221,13 +248,33 @@ impl Nanosub {
             next_untitled_number: 1,
             bench,
             goto: None,
+            session_enabled: false,
         };
         let weak_this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak_this
-                .update(cx, |this, cx| this.confirm_unsaved(window, cx))
+                .update(cx, |this, cx| this.ready_to_exit(window, cx))
                 .unwrap_or(true)
         });
+        this.session_enabled = std::env::var_os("NANOSUB_SELFTEST").is_none()
+            && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none();
+        if this.session_enabled {
+            this.restore_session(window, cx);
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(30)).await;
+                    if this
+                        .update(cx, |this, cx| {
+                            this.save_session(cx).ok();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         this.open_paths(paths, window, cx);
         if this.buffers.is_empty() {
             this.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
@@ -519,6 +566,121 @@ impl Nanosub {
         }
     }
 
+    /// Writes every tab to the session file. Unsaved and untitled text is stored in full so
+    /// quitting never loses it; clean files are stored by path and read from disk again.
+    fn save_session(&self, cx: &App) -> Result<(), String> {
+        let path = session_path().ok_or("no home directory")?;
+        let buffers: Vec<serde_json::Value> = self
+            .buffers
+            .iter()
+            .filter_map(|buffer| {
+                let state = buffer.editor.read(cx);
+                let text = state.value();
+                if buffer.path.is_none() && !buffer.dirty && text.is_empty() {
+                    return None;
+                }
+                let cursor = state.cursor_position();
+                let mut entry = serde_json::json!({
+                    "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                    "encoding": buffer.encoding.key(),
+                    "untitled_number": buffer.untitled_number,
+                    "dirty": buffer.dirty,
+                    "cursor": [cursor.line, cursor.character],
+                });
+                if buffer.dirty || buffer.path.is_none() {
+                    entry["text"] = serde_json::Value::String(text.to_string());
+                }
+                Some(entry)
+            })
+            .collect();
+        let active = self.buffers.get(self.active).and_then(|active| {
+            self.buffers
+                .iter()
+                .filter(|buffer| {
+                    buffer.path.is_some()
+                        || buffer.dirty
+                        || !buffer.editor.read(cx).value().is_empty()
+                })
+                .position(|buffer| buffer.editor == active.editor)
+        });
+        let session = serde_json::json!({ "active": active, "buffers": buffers });
+        let directory = path.parent().ok_or("bad session path")?;
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let temporary = path.with_extension("json.tmp");
+        std::fs::write(&temporary, session.to_string()).map_err(|error| error.to_string())?;
+        std::fs::rename(&temporary, &path).map_err(|error| error.to_string())
+    }
+
+    fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = session_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            return;
+        };
+        let Some(entries) = session["buffers"].as_array() else {
+            return;
+        };
+        let mut restored_indexes = Vec::new();
+        for (position, entry) in entries.iter().enumerate() {
+            let path = entry["path"].as_str().map(PathBuf::from);
+            let dirty = entry["dirty"].as_bool().unwrap_or(false);
+            let (text, encoding) = match (entry["text"].as_str(), &path) {
+                (Some(text), _) => (
+                    text.to_owned(),
+                    Encoding::from_key(entry["encoding"].as_str().unwrap_or("utf8")),
+                ),
+                (None, Some(path)) => match std::fs::read(path).map_err(|e| e.to_string()).and_then(decode) {
+                    Ok(decoded) => decoded,
+                    Err(_) => continue,
+                },
+                (None, None) => continue,
+            };
+            let before = self.buffers.len();
+            self.new_buffer(path, text, encoding, window, cx);
+            if self.buffers.len() == before {
+                continue;
+            }
+            let buffer = &mut self.buffers[before];
+            buffer.dirty = dirty;
+            if buffer.untitled_number != 0 {
+                let saved = entry["untitled_number"].as_u64().unwrap_or(0) as usize;
+                if saved > 0 {
+                    buffer.untitled_number = saved;
+                    self.next_untitled_number = self.next_untitled_number.max(saved + 1);
+                }
+            }
+            if let Some([line, column]) = entry["cursor"].as_array().map(Vec::as_slice) {
+                let position = CursorPosition::new(
+                    line.as_u64().unwrap_or(0) as u32,
+                    column.as_u64().unwrap_or(0) as u32,
+                );
+                self.buffers[before]
+                    .editor
+                    .update(cx, |editor, cx| editor.set_cursor_position(position, window, cx));
+            }
+            restored_indexes.push((position, before));
+        }
+        let wanted = session["active"].as_u64().map(|index| index as usize);
+        let target = restored_indexes
+            .iter()
+            .find(|(position, _)| Some(*position) == wanted)
+            .map(|(_, index)| *index)
+            .or_else(|| self.buffers.len().checked_sub(1));
+        if let Some(index) = target {
+            self.activate(index, window, cx);
+        }
+    }
+
+    /// Whether the app may exit now. The session is saved first; only if that fails do we fall
+    /// back to asking about unsaved tabs.
+    fn ready_to_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.session_enabled && self.save_session(cx).is_ok() {
+            return true;
+        }
+        self.confirm_unsaved(window, cx)
+    }
+
     fn goto_line(&mut self, _: &GotoLine, window: &mut Window, cx: &mut Context<Self>) {
         if self.goto.is_some() {
             self.close_goto(window, cx);
@@ -570,7 +732,7 @@ impl Nanosub {
     }
 
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_unsaved(window, cx) {
+        if self.ready_to_exit(window, cx) {
             cx.quit();
         }
     }

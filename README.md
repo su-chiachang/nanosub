@@ -14,9 +14,9 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | ctrl-shift-tab, cmd-shift-[ | Previous tab |
 | ctrl-shift-pageup, ctrl-shift-pagedown | Move the active tab left, right |
 | ctrl-g, cmd-alt-g | Go to line (`line` or `line:column`) |
-| cmd-q | Quit (asks if any tab has unsaved changes) |
+| cmd-q | Quit (the session is saved, so it does not ask) |
 
-A dot after a tab title means unsaved changes. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, session restore, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
+A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), file tree, project search, command palette, settings, other encodings (Latin-1, GBK, Shift-JIS...) and a line-ending indicator or conversion. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
 
 ```
 cargo build --release
@@ -71,3 +71,9 @@ Files open as UTF-8, or as UTF-16 LE or BE when they start with a byte order mar
 ## Status bar and go to line
 
 Verified with real input: the status bar follows clicks and shift-arrow selection and switches per tab (`LF / UTF-8 / Rust`, `CRLF / UTF-16 LE / Plain Text`); go to line with `7:5` moves the cursor to Line 7, Column 5 and closes the prompt; clicking back in the editor closes the prompt and typing goes to the editor. Line ending is detected when the file is opened (it does not change if you type a newline). Two things I could not verify: on this machine `ctrl-g` never reaches nanosub, probably because another app has registered it globally (Ghostty came to the front during one attempt), so `cmd-alt-g` is bound as well; and Escape closing the prompt, because the synthetic Escape key did not do anything in the app at all (the same key did nothing to the input either), so the Escape handler is written but untested.
+
+## Session restore
+
+Verified with real input: with two files open, one edited and one untitled tab with text, closing the window with the red button exited with no prompt, the session file held the three tabs (clean file by path only, edited file and untitled with full text, cursors, active tab), and a start with no arguments brought back the same three tabs with unsaved markers, `untitled 1`, the text and the cursor (Line 1, Column 14). `NANOSUB_SESSION_FILE` points the session elsewhere; the self-test and the scroll benchmark never read or write it. Not run: cmd-q itself (the input tool needs a system-shortcut grant I did not request; it calls the same code as the red button), the 30-second autosave, a restored file that changed or vanished on disk (a vanished clean file is skipped, an edited one keeps its saved text), and two nanosub processes sharing one session file (the last one to quit wins).
+
+A crash report from a `nanosub` run started from a shell at 07:22 on 2026-11-27 (SIGABRT about six seconds after launch, `~/Library/Logs/DiagnosticReports/nanosub-2026-11-27-072302.ips`) is unexplained: it matches a self-test run from this session but I could not reproduce it, and another project's binary on this machine is also named `nanosub`.

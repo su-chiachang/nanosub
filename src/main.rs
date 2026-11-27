@@ -28,6 +28,7 @@ actions!(
         ToggleSidebar,
         OpenSettings,
         ReplaceInProject,
+        ReopenClosedTab,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -189,6 +190,7 @@ struct Nanosub {
     goto: Option<GotoPrompt>,
     palette: Option<Palette>,
     sidebar: Option<Sidebar>,
+    closed_paths: Vec<PathBuf>,
     settings: Settings,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
@@ -219,6 +221,7 @@ enum PaletteCommand {
     ToggleSidebar,
     OpenSettings,
     ReplaceInProject,
+    ReopenClosedTab,
     Quit,
 }
 
@@ -236,6 +239,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
     ("Find: Replace in Project...", "cmd-shift-h", PaletteCommand::ReplaceInProject),
+    ("File: Reopen Closed Tab", "cmd-shift-t", PaletteCommand::ReopenClosedTab),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
@@ -612,6 +616,10 @@ struct Settings {
     line_numbers: bool,
     show_whitespace: bool,
     theme: String,
+    trim_trailing_white_space_on_save: bool,
+    ensure_newline_at_eof_on_save: bool,
+    hot_exit: bool,
+    sidebar_on_right: bool,
 }
 
 impl Default for Settings {
@@ -625,11 +633,15 @@ impl Default for Settings {
             line_numbers: true,
             show_whitespace: false,
             theme: "light".to_owned(),
+            trim_trailing_white_space_on_save: false,
+            ensure_newline_at_eof_on_save: false,
+            hot_exit: true,
+            sidebar_on_right: false,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\"\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -668,6 +680,16 @@ impl Settings {
         }
         if let Some(flag) = value["show_whitespace"].as_bool() {
             settings.show_whitespace = flag;
+        }
+        for (key, field) in [
+            ("trim_trailing_white_space_on_save", &mut settings.trim_trailing_white_space_on_save),
+            ("ensure_newline_at_eof_on_save", &mut settings.ensure_newline_at_eof_on_save),
+            ("hot_exit", &mut settings.hot_exit),
+            ("sidebar_on_right", &mut settings.sidebar_on_right),
+        ] {
+            if let Some(flag) = value[key].as_bool() {
+                *field = flag;
+            }
         }
         if let Some(theme) = value["theme"].as_str().filter(|theme| matches!(*theme, "light" | "dark" | "system")) {
             settings.theme = theme.to_owned();
@@ -716,6 +738,23 @@ fn session_path() -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Library/Application Support/nanosub/session.json"))
+}
+
+/// Removes spaces and tabs at the end of every line, keeping each line's own ending.
+fn trim_trailing_white_space(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw in text.split_inclusive('\n') {
+        let (content, ending) = match raw.strip_suffix("\r\n") {
+            Some(content) => (content, "\r\n"),
+            None => match raw.strip_suffix('\n') {
+                Some(content) => (content, "\n"),
+                None => (raw, ""),
+            },
+        };
+        out.push_str(content.trim_end_matches([' ', '\t']));
+        out.push_str(ending);
+    }
+    out
 }
 
 fn language_display_name(language: &str) -> String {
@@ -768,6 +807,7 @@ impl Nanosub {
             goto: None,
             palette: None,
             sidebar: None,
+            closed_paths: Vec::new(),
             settings: Settings::load(),
             session_enabled: false,
         };
@@ -780,7 +820,7 @@ impl Nanosub {
         this.settings.apply_theme(window, cx);
         this.session_enabled = std::env::var_os("NANOSUB_SELFTEST").is_none()
             && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none();
-        if this.session_enabled {
+        if this.session_enabled && this.settings.hot_exit {
             this.restore_session(window, cx);
             cx.spawn(async move |this, cx| {
                 loop {
@@ -988,7 +1028,27 @@ impl Nanosub {
             .iter()
             .find(|buffer| buffer.editor == editor)
             .map_or(Encoding::Utf8, |buffer| buffer.encoding);
-        let text = editor.read(cx).value();
+        let mut text = editor.read(cx).value().to_string();
+        let original = text.clone();
+        if self.settings.trim_trailing_white_space_on_save {
+            text = trim_trailing_white_space(&text);
+        }
+        if self.settings.ensure_newline_at_eof_on_save && !text.is_empty() && !text.ends_with(['\n', '\r']) {
+            let crlf = self
+                .buffers
+                .iter()
+                .find(|buffer| buffer.editor == editor)
+                .is_some_and(|buffer| buffer.line_ending == "CRLF");
+            text.push_str(if crlf { "\r\n" } else { "\n" });
+        }
+        if text != original {
+            // set_value does not emit a Change event, so this does not mark the tab dirty.
+            let cursor = editor.read(cx).cursor_position();
+            editor.update(cx, |editor, cx| {
+                editor.set_value(text.clone(), window, cx);
+                editor.set_cursor_position(cursor, window, cx);
+            });
+        }
         if let Err(error) = std::fs::write(&path, encode(&text, encoding)) {
             let message = format!("Could not save {}", path.display());
             let detail = error.to_string();
@@ -1057,7 +1117,10 @@ impl Nanosub {
     }
 
     fn remove_buffer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.buffers.remove(index);
+        let removed = self.buffers.remove(index);
+        if let Some(path) = removed.path {
+            self.closed_paths.push(path);
+        }
         if self.buffers.is_empty() {
             self.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
             return;
@@ -1207,7 +1270,7 @@ impl Nanosub {
     /// Whether the app may exit now. The session is saved first; only if that fails do we fall
     /// back to asking about unsaved tabs.
     fn ready_to_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.session_enabled && self.save_session(cx).is_ok() {
+        if self.session_enabled && self.settings.hot_exit && self.save_session(cx).is_ok() {
             return true;
         }
         self.confirm_unsaved(window, cx)
@@ -1278,6 +1341,19 @@ impl Nanosub {
         }
         let message = format!("Replaced in {} file(s)", written.len());
         drop(window.prompt(PromptLevel::Info, &message, Some(detail.as_str()), &["OK"], cx));
+    }
+
+    fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(path) = self.closed_paths.pop() {
+            let already_open = self
+                .buffers
+                .iter()
+                .any(|buffer| buffer.path.as_deref() == Some(path.as_path()));
+            if !already_open && path.exists() {
+                self.open_paths(vec![path], window, cx);
+                return;
+            }
+        }
     }
 
     fn replace_in_project(&mut self, _: &ReplaceInProject, window: &mut Window, cx: &mut Context<Self>) {
@@ -1493,6 +1569,7 @@ impl Nanosub {
                     PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
                     PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
                     PaletteCommand::ReplaceInProject => self.replace_in_project(&ReplaceInProject, window, cx),
+                    PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(&ReopenClosedTab, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }
@@ -1859,6 +1936,20 @@ impl Render for Nanosub {
                 .children(rows)
         });
 
+        let on_right = self.settings.sidebar_on_right;
+        let sidebar_panel = sidebar_panel.map(|panel| {
+            if on_right {
+                panel.border_r_0().border_l_1()
+            } else {
+                panel
+            }
+        });
+        let (sidebar_left, sidebar_right) = if on_right {
+            (None, sidebar_panel)
+        } else {
+            (sidebar_panel, None)
+        };
+
         let palette_overlay = self.palette.as_ref().map(|palette| {
             let first = palette
                 .selected
@@ -1945,6 +2036,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::replace_in_project))
+            .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(
@@ -1952,8 +2044,9 @@ impl Render for Nanosub {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .children(sidebar_panel)
-                    .child(div().flex_1().min_w_0().h_full().children(editor)),
+                    .children(sidebar_left)
+                    .child(div().flex_1().min_w_0().h_full().children(editor))
+                    .children(sidebar_right),
             )
             .children(status_bar)
             .children(goto_overlay)
@@ -1997,6 +2090,7 @@ fn main() {
             KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
+            KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

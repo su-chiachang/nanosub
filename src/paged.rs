@@ -1035,7 +1035,7 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn empty_and_short_files_have_rows() {
-        let scratch = Scratch::new("short");
+        let scratch = Scratch::new("empty-and-short");
         let empty = PagedText::open(&scratch.file("e", b"")).unwrap();
         assert_eq!(empty.lines_from(0, 10), vec![0..0]);
         assert_eq!(empty.next_line(0), None);

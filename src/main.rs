@@ -196,6 +196,8 @@ struct Nanosub {
     palette: Option<Palette>,
     sidebar: Option<Sidebar>,
     closed_paths: Vec<PathBuf>,
+    /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
+    recent_paths: Vec<PathBuf>,
     settings: Settings,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
@@ -333,7 +335,45 @@ fn project_root(active_file: Option<&Path>) -> Option<PathBuf> {
     (root.parent().is_some()).then_some(root)
 }
 
+/// Files git would show (tracked plus untracked, minus everything ignored), so `.gitignore`
+/// is respected including nested ones. None when the folder is not a git work tree or the
+/// `git` binary is missing, and the caller falls back to walking the directory.
+fn list_git_files(root: &Path) -> Option<Vec<PathBuf>> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut files: Vec<PathBuf> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .map(PathBuf::from)
+        .filter(|path| {
+            !path
+                .components()
+                .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+        })
+        .filter(|path| root.join(path).is_file())
+        .take(MAX_LISTED_FILES)
+        .collect();
+    files.sort();
+    files.dedup();
+    Some(files)
+}
+
 fn list_files(root: &Path) -> Vec<PathBuf> {
+    if let Some(files) = list_git_files(root) {
+        return files;
+    }
     const SKIPPED: &[&str] = &["target", "node_modules", "build", "dist", ".git"];
     let mut files = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0usize)];
@@ -374,25 +414,41 @@ const MAX_SEARCH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Case-insensitive substring search over the project's files. Files over 2 MB or that are not
 /// valid UTF-8 are skipped, and the scan stops after 64 MB or 200 hits.
-fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteItem> {
-    // "re:pattern" is a regular expression (case-insensitive); anything else is plain text.
-    let matcher: Result<Box<dyn Fn(&str) -> bool>, String> = match query.strip_prefix("re:") {
-        Some(pattern) => regex::Regex::new(&format!("(?i){pattern}"))
-            .map(|regex| Box::new(move |line: &str| regex.is_match(line)) as Box<dyn Fn(&str) -> bool>)
-            .map_err(|error| {
-                let text = error.to_string();
-                text.lines().last().unwrap_or("invalid pattern").to_owned()
-            }),
-        None => {
-            let needle = query.to_lowercase();
-            Ok(Box::new(move |line: &str| line.to_lowercase().contains(&needle)))
+/// Parses the find part of a project search or replace. Prefixes, in any order and
+/// combination: `re:` regular expression, `case:` case-sensitive, `word:` whole word. Without
+/// `re:` the rest is plain text. Returns the compiled matcher and whether it is a regex.
+fn parse_find(query: &str) -> Result<(regex::Regex, bool), String> {
+    let (mut rest, mut is_regex, mut case_sensitive, mut whole_word) = (query, false, false, false);
+    loop {
+        if let Some(after) = rest.strip_prefix("re:") {
+            (rest, is_regex) = (after, true);
+        } else if let Some(after) = rest.strip_prefix("case:") {
+            (rest, case_sensitive) = (after, true);
+        } else if let Some(after) = rest.strip_prefix("word:") {
+            (rest, whole_word) = (after, true);
+        } else {
+            break;
         }
-    };
-    let matcher = match matcher {
-        Ok(matcher) => matcher,
+    }
+    if rest.is_empty() {
+        return Err("type something after the prefix".to_owned());
+    }
+    let body = if is_regex { rest.to_owned() } else { regex::escape(rest) };
+    let body = if whole_word { format!(r"\b(?:{body})\b") } else { body };
+    let flags = if case_sensitive { "" } else { "(?i)" };
+    let regex = regex::Regex::new(&format!("{flags}{body}")).map_err(|error| {
+        let text = error.to_string();
+        text.lines().last().unwrap_or("invalid pattern").to_owned()
+    })?;
+    Ok((regex, is_regex))
+}
+
+fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteItem> {
+    let matcher = match parse_find(query) {
+        Ok((regex, _)) => regex,
         Err(message) => {
             return vec![PaletteItem {
-                label: format!("Invalid regular expression: {message}"),
+                label: format!("Cannot search: {message}"),
                 hint: String::new(),
                 target: PaletteTarget::Message,
             }];
@@ -416,7 +472,7 @@ fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteIte
             continue;
         };
         for (index, line) in text.lines().enumerate() {
-            if matcher(line) {
+            if matcher.is_match(line) {
                 let snippet: String = line.trim().chars().take(70).collect();
                 results.push(PaletteItem {
                     label: format!("{}:{}", relative.display(), index + 1),
@@ -451,26 +507,16 @@ fn plan_replace(
         )
     };
     let Some((find, replacement)) = query.split_once(" => ") else {
-        return message("Type: find => replacement  (find may start with re:)".to_owned());
+        return message("Type: find => replacement  (find may start with re: case: word:)".to_owned());
     };
     if find.is_empty() {
         return message("Type what to find before ' => '".to_owned());
     }
-    let literal = !find.starts_with("re:");
-    let pattern = match find.strip_prefix("re:") {
-        Some(pattern) => pattern.to_owned(),
-        None => regex::escape(find),
+    let (regex, is_regex) = match parse_find(find) {
+        Ok(parsed) => parsed,
+        Err(error) => return message(format!("Cannot search: {error}")),
     };
-    let regex = match regex::Regex::new(&format!("(?i){pattern}")) {
-        Ok(regex) => regex,
-        Err(error) => {
-            let text = error.to_string();
-            return message(format!(
-                "Invalid regular expression: {}",
-                text.lines().last().unwrap_or("invalid pattern")
-            ));
-        }
-    };
+    let literal = !is_regex;
     if regex.is_match("") {
         return message("The pattern matches empty text; make it more specific".to_owned());
     }
@@ -888,6 +934,7 @@ impl Nanosub {
             palette: None,
             sidebar: None,
             closed_paths: Vec::new(),
+            recent_paths: Vec::new(),
             settings: Settings::load(),
             session_enabled: false,
         };
@@ -998,6 +1045,11 @@ impl Nanosub {
             return;
         }
         self.active = index;
+        if let Some(path) = self.buffers[index].path.clone() {
+            self.recent_paths.retain(|recent| *recent != path);
+            self.recent_paths.insert(0, path);
+            self.recent_paths.truncate(50);
+        }
         let editor = self.buffers[index].editor.clone();
         editor.update(cx, |editor, cx| editor.focus(window, cx));
         window.set_window_title(&self.buffers[index].window_title());
@@ -1523,7 +1575,15 @@ impl Nanosub {
             PaletteMode::Commands => (None, Vec::new()),
             _ => match project_root(active_file) {
                 Some(root) => {
-                    let files = list_files(&root);
+                    let mut files = list_files(&root);
+                    // Recently used files first (stable, so the rest keep their order).
+                    let rank = |relative: &PathBuf| {
+                        self.recent_paths
+                            .iter()
+                            .position(|recent| *recent == root.join(relative))
+                            .unwrap_or(usize::MAX)
+                    };
+                    files.sort_by_key(rank);
                     (Some(root), files)
                 }
                 None => (None, Vec::new()),
@@ -1553,8 +1613,8 @@ impl Nanosub {
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
             PaletteMode::Commands => "Run command",
-            PaletteMode::Search => "Find in project (text, or re:regex)",
-            PaletteMode::Replace => "find => replacement  (find may start with re:)",
+            PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
+            PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
@@ -1617,7 +1677,7 @@ impl Nanosub {
         }
         if palette.mode == PaletteMode::Search {
             palette.items = match (&palette.root, palette.query.trim()) {
-                (Some(root), query) if query.chars().count() >= 2 && query != "re:" => {
+                (Some(root), query) if query.chars().count() >= 2 => {
                     search_project(root, &palette.files, query)
                 }
                 _ => Vec::new(),
@@ -2244,4 +2304,138 @@ fn main() {
         .expect("failed to open window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("nanosub-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[core::prelude::v1::test]
+    fn fuzzy_prefers_consecutive_and_segment_starts() {
+        assert!(fuzzy_score("rs", "src/main.rs").is_some());
+        assert!(fuzzy_score("zz", "src/main.rs").is_none());
+        let tight = fuzzy_score("main", "src/main.rs").unwrap();
+        let loose = fuzzy_score("main", "src/a_m_a_i_n.rs").unwrap();
+        assert!(tight > loose);
+        assert_eq!(fuzzy_score("", "anything"), Some(0));
+        assert!(fuzzy_score("MAIN", "src/main.rs").is_some());
+    }
+
+    #[core::prelude::v1::test]
+    fn indentation_is_detected() {
+        assert_eq!(detect_indentation("a:\n  b\n  c\n    d\n"), Some((2, false)));
+        assert_eq!(detect_indentation("a\n    b\n    c\n        d\n"), Some((4, false)));
+        assert_eq!(detect_indentation("a\n\tb\n\tc\n"), Some((4, true)));
+        assert_eq!(detect_indentation("no indent\nat all\n"), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn indentation_converts_both_ways() {
+        assert_eq!(convert_indentation("\ta\n\t\tb\n", 4, false), "    a\n        b\n");
+        assert_eq!(convert_indentation("    a\n      b\n", 4, true), "\ta\n\t  b\n");
+        assert_eq!(convert_indentation("x\r\n\ty\r\n", 2, false), "x\r\n  y\r\n");
+    }
+
+    #[core::prelude::v1::test]
+    fn trailing_white_space_is_trimmed_per_line_ending() {
+        assert_eq!(trim_trailing_white_space("a  \nb\t\r\nc  "), "a\nb\r\nc");
+        assert_eq!(trim_trailing_white_space(""), "");
+        assert_eq!(trim_trailing_white_space("  keep leading  \n"), "  keep leading\n");
+    }
+
+    #[core::prelude::v1::test]
+    fn line_endings_are_classified() {
+        assert_eq!(line_ending_label("a\nb\n"), "LF");
+        assert_eq!(line_ending_label("a\r\nb\r\n"), "CRLF");
+        assert_eq!(line_ending_label("a\rb\r"), "CR");
+        assert_eq!(line_ending_label("a\r\nb\n"), "Mixed");
+        assert_eq!(line_ending_label(""), "LF");
+    }
+
+    #[core::prelude::v1::test]
+    fn encodings_round_trip() {
+        let (text, encoding) = decode(vec![0xff, 0xfe, b'h', 0, 0x3d, 0xd8, 0x80, 0xdc]).unwrap();
+        assert_eq!((text.as_str(), encoding), ("h\u{1f480}", Encoding::Utf16Le));
+        assert_eq!(encode(&text, encoding), vec![0xff, 0xfe, b'h', 0, 0x3d, 0xd8, 0x80, 0xdc]);
+        let (text, encoding) = decode(vec![0xfe, 0xff, 0, b'h']).unwrap();
+        assert_eq!((text.as_str(), encoding), ("h", Encoding::Utf16Be));
+        assert!(decode(vec![b'a', 0xff]).is_err());
+        assert!(decode(vec![0xff, 0xfe, 1]).is_err());
+        let (text, encoding) = decode(vec![0xef, 0xbb, 0xbf, b'x']).unwrap();
+        assert_eq!(encoding, Encoding::Utf8);
+        assert_eq!(encode(&text, encoding), vec![0xef, 0xbb, 0xbf, b'x']);
+    }
+
+    #[core::prelude::v1::test]
+    fn find_prefixes_combine() {
+        let (plain, is_regex) = parse_find("a.b").unwrap();
+        assert!(!is_regex && plain.is_match("A.B") && !plain.is_match("axb"));
+        let (case, _) = parse_find("case:Foo").unwrap();
+        assert!(case.is_match("Foo") && !case.is_match("foo"));
+        let (word, _) = parse_find("word:foo").unwrap();
+        assert!(word.is_match("a foo b") && !word.is_match("foobar"));
+        let (both, is_regex) = parse_find("re:word:case:fo+").unwrap();
+        assert!(is_regex && both.is_match("foo") && !both.is_match("FOO") && !both.is_match("foox"));
+        assert!(parse_find("case:").is_err());
+        assert!(parse_find("re:(").is_err());
+    }
+
+    #[core::prelude::v1::test]
+    fn replace_plan_keeps_endings_and_skips_non_matches() {
+        let root = scratch("replace");
+        std::fs::write(root.join("a.txt"), "foo bar\r\nFoo\r\nnone").unwrap();
+        std::fs::write(root.join("b.txt"), "nothing here\n").unwrap();
+        std::fs::write(root.join("bin.txt"), b"ab\xff foo\n").unwrap();
+        let files = vec![PathBuf::from("a.txt"), PathBuf::from("b.txt"), PathBuf::from("bin.txt")];
+        let (items, plan) = plan_replace(&root, &files, "foo => qux");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].1, "qux bar\r\nqux\r\nnone");
+        assert!(items[0].label.contains("2 match"));
+        let (_, plan) = plan_replace(&root, &files, "word:case:foo => x");
+        assert_eq!(plan[0].1, "x bar\r\nFoo\r\nnone");
+        let (_, plan) = plan_replace(&root, &files, "re:(f)(o+) => $2$1");
+        assert_eq!(plan[0].1, "oof bar\r\nooF\r\nnone");
+        let (items, plan) = plan_replace(&root, &files, "re:x* => y");
+        assert!(plan.is_empty() && items[0].label.contains("empty"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn project_files_respect_gitignore_when_git_is_available() {
+        let root = scratch("git");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(&root).args(args).output()
+        };
+        if !git(&["init", "-q"]).is_ok_and(|output| output.status.success()) {
+            return; // no git on this machine: nothing to check
+        }
+        std::fs::write(root.join(".gitignore"), "ignored.txt\nbuild/\n").unwrap();
+        std::fs::write(root.join("kept.txt"), "k").unwrap();
+        std::fs::write(root.join("ignored.txt"), "i").unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/out.txt"), "o").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "l").unwrap();
+        let files = list_files(&root);
+        assert_eq!(files, vec![PathBuf::from("kept.txt"), PathBuf::from("src/lib.rs")]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn plain_folders_skip_dot_files_and_build_dirs() {
+        let root = scratch("walk");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join(".hidden"), "h").unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/x"), "x").unwrap();
+        assert_eq!(list_files(&root), vec![PathBuf::from("a.txt")]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

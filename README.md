@@ -19,7 +19,7 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | cmd-p | Goto Anything: fuzzy file open in the project (`name` or `name:line`) |
 | cmd-shift-p | Command palette |
 | cmd-shift-h | Replace in project (`find => replacement`, preview first) |
-| cmd-shift-f | Find in project (case-insensitive text, up to 200 matches; Enter opens the match at its line) |
+| cmd-shift-f | Find in project (text, or `re:` regex; add `case:` and `word:`; up to 200 matches; Enter opens the match at its line) |
 | cmd-k cmd-b | Toggle the sidebar file tree |
 | cmd-shift-t | Reopen the most recently closed tab |
 | cmd-, | Open the settings file |
@@ -132,3 +132,12 @@ Found with real input and fixed: pressing Enter in a CRLF file inserted a bare `
 ## Indentation and line-ending commands
 
 When a file is opened its indentation is guessed from the first 1,000 lines (tabs if more lines start with a tab than a space, otherwise the most common step of 2, 3, 4 or 8 spaces between consecutive indented lines) and used for that tab instead of `tab_size`; `detect_indentation` false turns it off. The command palette has Edit: Convert Line Endings to LF / CRLF and Convert Indentation to Spaces / Tabs (leading whitespace only, using the detected or configured tab size); each marks the tab as unsaved. Checked with real input and a byte comparison: Tab at the start of a line in a file indented by 2 spaces inserted 2 spaces; in a tab-indented file the conversion to spaces produced 4-space columns; Convert to CRLF changed an LF file to CRLF, showed `CRLF` in the status bar and saved `p\r\nq\r\n`. Not checked: `default_line_ending` crlf on a new untitled file, conversion to tabs, undo after a conversion, and a file whose guess is wrong (mixed tabs and spaces).
+
+## Phase 2 items built so far (without the Goto Anything and Find docs)
+
+- Project file lists (Goto Anything, find, replace, sidebar) now come from `git ls-files --cached --others --exclude-standard` when the project root has a `.git` and the `git` binary works, so `.gitignore` (including nested ones) is respected; otherwise the old directory walk is used. Dot files are still hidden. Covered by a unit test that makes a real repository with an ignored file and an ignored folder.
+- With nothing typed, Goto Anything lists the most recently used files first (checked with real input: after opening `lib.rs` then `README.md`, the list started with `README.md`, `src/lib.rs`). A typed query is still ordered by match score only.
+- Find and replace accept prefixes in any combination: `re:` regular expression, `case:` case-sensitive, `word:` whole word (for example `word:case:foo`, `re:word:fo+`). A prefix with nothing after it shows a message instead of matching every line. Checked with real input: `word:fo` found nothing, `word:case:foo` found the three `foo` lines, `case:FOO` found nothing.
+- `cargo test --release` now runs 10 unit tests (fuzzy scoring, indentation detection and conversion, trailing white space, line-ending classification, encodings including UTF-16 and BOM, find prefixes, replace planning with CRLF and non-UTF-8 files, git and plain file lists). `gpui_kit::*` shadows `#[test]`, so the tests use `#[core::prelude::v1::test]`.
+
+Not built from phase 2: Goto Anything's prefix modes (symbol, word, line), file preview, a replace field in the file-level find bar, context lines for find-in-files.

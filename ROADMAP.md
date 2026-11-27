@@ -49,7 +49,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 1: cheap editing parity. Done except `rulers` and `highlight_line` (need custom drawing and their settings docs, which I did not get).** Built and checked: trim on save, newline at end of file, `hot_exit`, `sidebar_on_right`, Reopen Closed Tab, line-ending and indentation conversion commands, `default_line_ending`, indentation detection, and a fix so CRLF files stay CRLF when lines are typed.
 
-**Phase 2: Goto Anything and Find depth** (read the missing docs pages first). Prefix modes inside Goto Anything, `.gitignore` respect, recent-files ordering, find toggles (case, whole word, in selection) and a replace field in the file-level find, find-in-files context lines and max-file-size settings. Exit: scripted queries on a fixture project with expected result lists.
+**Phase 2: Goto Anything and Find depth. Partly done:** `.gitignore` respected, recent files first, `case:` and `word:` flags for find and replace are built and checked. Still open and still blocked on the missing Goto Anything / Find docs: prefix modes inside Goto Anything, file preview, a replace field in the file-level find bar, find-in-files context lines and size settings.
 
 **Phase 3: robustness** (what the 4213 and 4142 posts say users hit). Detect a file changed on disk (reload when clean, warn when dirty), handle a deleted file in a restored session, large-unsaved-file prompt on quit, `open_tabs_after_current`, more encodings (Latin-1, GBK, Shift-JIS through `encoding_rs`, with a "Reopen with Encoding" command). Exit: fixture files touched from outside while the app runs.
 

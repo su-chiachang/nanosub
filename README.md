@@ -112,7 +112,7 @@ Same palette, same project root as Goto Anything. Verified with real input: `LIN
 
 ## Settings
 
-`cmd-,` (or Preferences: Open Settings) opens `~/Library/Application Support/nanosub/settings.json`, creating it with the defaults if it is missing; `NANOSUB_SETTINGS_FILE` overrides the path. Keys: `font_size` (6 to 72, null keeps the theme size), `font_family`, `tab_size` (1 to 16, default 4), `translate_tabs_to_spaces` (default true), `word_wrap`, `line_numbers`, `show_whitespace`, `trim_trailing_white_space_on_save`, `ensure_newline_at_eof_on_save`, `default_line_ending` (`lf` or `crlf`, for new and empty files), `detect_indentation` (default true), `mini_diff` and `auto_complete` (both default true; they apply to tabs opened afterwards), `parallel_parse` (default true, see Large files), `hot_exit` (default true; false asks about unsaved tabs on quit and does not restore a session), `large_file_threshold_mb` (default 16; files this size or larger open in the read-only viewer described under Huge files, 0 turns the viewer off), `sidebar_on_right`, `theme` (`light`, `dark` or `system`, default light), `theme_file` (a colour scheme, see below). Unknown keys and wrong types are ignored. Saving the settings file inside nanosub re-applies it to every open tab at once. Verified with real input: a file with `font_size` 22 and `show_whitespace` true started with the larger font and `·` marks for spaces; opening the file with cmd-, and saving `{"font_size": 12, "show_whitespace": false}` made every tab smaller immediately. Not checked: `font_family`, `word_wrap`, `tab_size` and `translate_tabs_to_spaces` by eye (they go through the same apply path); editing the file outside nanosub does not reload it until the next start. With `theme` set to `dark` the editor, tab bar and status bar are dark and the syntax colours switch to a palette for dark backgrounds (checked on screen with a three-line Rust file). `system` and switching live after saving the settings file were not checked.
+`cmd-,` (or Preferences: Open Settings) opens `~/Library/Application Support/nanosub/settings.json`, creating it with the defaults if it is missing; `NANOSUB_SETTINGS_FILE` overrides the path. Keys: `font_size` (6 to 72, null keeps the theme size), `font_family`, `tab_size` (1 to 16, default 4), `translate_tabs_to_spaces` (default true), `word_wrap`, `line_numbers`, `show_whitespace`, `trim_trailing_white_space_on_save`, `ensure_newline_at_eof_on_save`, `default_line_ending` (`lf` or `crlf`, for new and empty files), `detect_indentation` (default true), `mini_diff` and `auto_complete` (both default true; they apply to tabs opened afterwards), `parallel_parse` (default true, see Large files), `hot_exit` (default true; false asks about unsaved tabs on quit and does not restore a session), `large_file_threshold_mb` (default 16; files this size or larger open in the read-only viewer described under Huge files, 0 turns the viewer off), `sidebar_on_right`, `theme` (`light`, `dark` or `system`, default light), `theme_file` (a colour scheme, see below), `vi_mode` (default false, see Vi mode). Unknown keys and wrong types are ignored. Saving the settings file inside nanosub re-applies it to every open tab at once. Verified with real input: a file with `font_size` 22 and `show_whitespace` true started with the larger font and `·` marks for spaces; opening the file with cmd-, and saving `{"font_size": 12, "show_whitespace": false}` made every tab smaller immediately. Not checked: `font_family`, `word_wrap`, `tab_size` and `translate_tabs_to_spaces` by eye (they go through the same apply path); editing the file outside nanosub does not reload it until the next start. With `theme` set to `dark` the editor, tab bar and status bar are dark and the syntax colours switch to a palette for dark backgrounds (checked on screen with a three-line Rust file). `system` and switching live after saving the settings file were not checked.
 
 ## Measurements after the feature work
 
@@ -363,3 +363,88 @@ Not seen on screen (no screenshots or input on this run), for the owner to look 
 Limits: no draggable divider and no custom layouts, at most 3 columns or 3 rows or a 2x2 grid, no 4 columns, no dragging tabs between groups (gpui-kit's `Tab` has no drag), one view per file (no cloned views), the sidebar and build panel belong to the window rather than to a group, and Tab multi-select (several selected tabs shown side by side) is not built.
 
 Re-run after the merge into `main` (99 unit tests pass): the group self-test ran its 18 checks with 0 failures, a second process restored the same two columns with the same tabs and active tabs, and the same session file with the layout keys removed came back as one group. The panes were still not looked at on screen: the screen was locked when I tried, so every visual item in the list above remains open.
+
+## Vi mode
+
+An optional vi-style modal layer, a first subset of Sublime Text's Vintage mode. It is off by default. Turn it on with `"vi_mode": true` in the settings file, or with Preferences: Toggle Vi Mode in the command palette. The palette toggle lasts until quit and is not written to the file. Saving the settings file applies its `vi_mode` only when that value changed. A project file cannot turn vi mode on. When vi mode turns on, every tab starts in normal mode. The status bar shows the mode before the line and column: `NORMAL`, `-- INSERT --`, `-- VISUAL --` or `-- VISUAL LINE --`, followed by the keys of an unfinished command (`NORMAL    2d`).
+
+What it does (`src/vi.rs`, no gpui in it):
+
+- **Modes:** normal, insert, characterwise visual (`v`) and visual line (`V`). Escape returns to normal mode, and so does `ctrl-[`, which matters because the automation tool on this machine cannot send Escape.
+- **Motions**, all with counts:
+  - `h j k l` (also the arrow keys, backspace and space), `w W b B e E`;
+  - `0 ^ $` (also home and end), `gg G {count}G`, `+ - Enter`, `{ }`;
+  - `f F t T` plus a character, with `;` and `,`;
+  - `%` for brackets, and `{count}%` to jump that far into the file;
+  - `* # n N`, which search for the whole word under the cursor, wrapping around.
+  - `j` and `k` keep the column, and `$` sticks to the line end.
+- **Operators:** `d c y > <` with a motion, a text object or doubled (`dd cc yy >> <<`). Counts multiply (`2d3w`). vi's special cases are kept: `cw` acts like `ce`, `dw` on a line's last word does not join lines, and `cc` keeps the indentation.
+- **Text objects:** `iw aw iW aW`, quotes `i" a" i' a'` and `` i` a` ``, brackets `i( a( ib`, `i[ a[`, `i{ a{ iB`, `i< a<`.
+- **Other normal-mode commands:**
+  - `x X D C s S Y`;
+  - `p P`, characterwise or linewise according to how the text was taken;
+  - `u` and `ctrl-r`, using the editor's own undo and redo;
+  - `r{char}` (`r` Enter splits the line), `J` with vi's whitespace rules, `~`;
+  - `o O a A i I`, where `o` and `O` copy the indentation and a count repeats `i a A I`;
+  - `.`, which repeats the last change including the text typed in its insert mode.
+- **Visual mode:** motions and text objects extend the selection, and `o` swaps its ends. Then use `d x y c s > < ~ u U J r p P`, or `X D Y C S` for whole lines. A selection made with the mouse in normal mode becomes a visual selection at the next key.
+- **Registers:** one register, shared by all tabs. It is separate from the system clipboard.
+- **Line endings and indentation:** `o`, `O` and linewise puts use the file's line ending. `>` and `<` use the tab's detected or configured indentation.
+
+How keys are caught (taken from gpui-pre 0.3.14 and gpui-base 0.11's source):
+
+- **Interceptor.** While vi mode is on, nanosub registers `cx.intercept_keystrokes`. gpui calls interceptors before it matches any key binding. For the focused editor of the active tab, the interceptor turns the keystroke into a vi key and calls `stop_propagation`:
+  - in normal and visual mode, for every key except `cmd` and `alt` chords, `ctrl` chords other than `ctrl-r` and `ctrl-[`, function keys and page up and down;
+  - in insert mode, only for Escape and `ctrl-[`.
+- **Why that stops insertion.** A stopped event makes `Window::dispatch_event` report "not propagated". The macOS `handle_key_event` then returns that the key was handled and never passes it to `insertText`. `Window::dispatch_keystroke`, which the self-test uses, returns before its `dispatch_input` for the same reason.
+- **Why not the other ways.** A `capture_key_down` listener on an ancestor would run too late: gpui runs key listeners after the key bindings, so the editor's `escape`, `enter`, `backspace` and `tab` bindings, and the Tab snippet binding, would fire first. Making the editor read-only in normal mode would block text, but the editor registers its Undo, Redo, Backspace and Paste handlers only while it is editable, so `u` would need the editor made editable for a frame and then restored. That is fragile, and a missed restore would leave a tab uneditable.
+- **Second guard: input methods.** When an input-method source such as Zhuyin or Japanese is active, macOS gives printable keys to the input method *before* gpui's dispatch, and the input method inserts text through the input handler without the interceptor seeing the key. So in vi mode a canvas painted after the editor registers a wrapper around the editor's own input handler. gpui keeps the last handler registered for the focused element.
+  - The wrapper drops `replace_text_in_range`, `replace_and_mark_text_in_range` and `paste` outside insert mode.
+  - It answers `prefers_ime_for_printable_keys` with false outside insert mode, so the platform sends printable keys to gpui's key dispatch first and they reach vi. gpui's own documentation of that method describes exactly this: true in vim's insert mode, false in normal mode.
+  - It reads the mode at the moment of the call, so a frame drawn before a mode change cannot leave a stale answer.
+  - Every other method is passed to the editor's handler, with the editor's own text bounds.
+- **When vi mode is off,** neither the interceptor nor the wrapper exists, and the editor element is drawn exactly as before.
+- **What vi never touches:** palettes, the go-to-line prompt, the editor's find field (they have their own focus) and the large-file viewer.
+- **Several cursors.** Quick Add Next, Select All Occurrences, Split into Lines and the editor's `cmd-alt-up`/`cmd-alt-down` switch the tab to insert mode, so typing edits every cursor as usual. Escape collapses the cursors and returns to normal mode. gpui-kit has no way to count the selections, so cursors added with alt-click are not noticed. A vi command then collapses them to the active one.
+- **One undo step per change.** Each vi command becomes one `replace` on the editor, so one undo step. `u` dispatches the editor's own Undo action, then puts the cursor at the start of what came back.
+
+How it was checked:
+
+- **Unit tests.** `cargo test --release` runs 160 tests (99 before). 60 are new in `src/vi.rs` and one in `main.rs` (the setting is off by default, a project cannot turn it on, a value of the wrong type is ignored, the palette command exists).
+  - The vi tests run the engine against a stand-in editor that types characters in insert mode. They cover every motion at buffer edges, in an empty buffer and on empty lines, on a last line without a line break, on CRLF lines (never inside `\r\n`) and on multi-byte text (CJK, accents, emoji, `~` on `ß` becoming `SS`).
+  - They also cover counts, including `0` inside a count and a clamped huge count, and pending and cancelled operators. Every operator is tested with motions, doubled forms and text objects, and so are linewise and characterwise registers and puts, `.` with counts and with typed text, both visual modes, a mouse selection taken over, and the gpui key mapping under a non-ASCII input source.
+  - One test sends every printable ASCII key in normal mode and checks that none of them was typed into the text.
+- **`NANOSUB_SELFTEST_VI=1 NANOSUB_SELFTEST_FILES=<scratch file>`.** Use it with scratch `NANOSUB_SESSION_FILE`, `NANOSUB_SETTINGS_FILE` (a file that does not exist yet), `NANOSUB_KEYMAP_FILE`, `NANOSUB_SNIPPETS_FILE` and `NANOSUB_SOCKET`.
+  - It opens the file in a real window and replaces its text in the buffer. It sends `Keystroke`s through `Window::dispatch_keystroke`, which goes through the interceptor, the key bindings and then the platform input handler, the same path as a real key press.
+  - It checks text, caret and mode after each step, and exits with the number of failures as its status. All 30 checks passed (exit status 0):
+    1. vi is off by default and `jk` is typed into the document.
+    2. Toggle Vi Mode turns it on, and `zqQ!Z` is not typed.
+    3. `w`, then a pending `2d` shown in the status, then Escape, then `dw`, which marks the tab unsaved.
+    4. `u` and `ctrl-r` through the editor's own undo and redo.
+    5. `ciwGAMMA` Escape, where the typed letters went through the vi input handler. Its call counter rose by 5, which shows it is the handler gpui installed and that it passes text on in insert mode.
+    6. `i` shows insert mode, and `ctrl-[` leaves it.
+    7. `j dd P $ x .`, `gg v e y`, then `V j` and `>`.
+    8. A key deliberately let past the interceptor reaches the wrapper, which counts it, and is dropped: the document is unchanged.
+    9. Keys typed with the command palette open go into the palette, not the document.
+    10. Quick Add Next steps aside into insert mode, and Escape returns to normal mode.
+    11. The toggle turns vi off again, and so does saving `vi_mode` true and then false in the scratch settings file.
+    12. With vi off, `k` is typed again, and the file on disk was never written.
+  - As a deliberate break, I made the wrapper pass text in every mode. The self-test then failed 5 checks: the leaked `x` appeared in the document. The fix was restored.
+- **Other self-tests.** The existing split-pane self-test still has 0 failures. One run of the full test suite had a failure in a build-system test that runs real commands (`a_missing_program_and_a_cancelled_build_end_cleanly`). It did not touch vi code and passed in the next three runs.
+
+Not checked, because nothing could be seen or typed on this run (the screen was locked):
+
+- anything on screen: the status bar text, the caret, the visual selection, scrolling after `G`;
+- real key presses arriving through macOS, the physical Escape key, and key repeat;
+- typing with an input-method source (Zhuyin) active. The input-method guard comes from reading gpui's macOS code; the self-test's simulated keys never go through the macOS input context. That includes where the candidate window appears in insert mode, and whether `shift-4` under such a source arrives as `$` or `4`: without an ASCII `key_char` the key name is used, upper-cased with shift.
+- the large-file viewer tab with vi on (excluded in code, not run);
+- the time a key takes in a big file. Each vi key copies the whole text once (twice for an edit), which is a few milliseconds for 10 MB, not measured.
+
+Limits:
+
+- **Not built:** no block cursor (gpui-kit has no caret-shape option), so the thin caret stands before the character a command acts on. No `/` or `?` search (it would need a new prompt), no marks, macros, named registers, ex (`:`) commands, `ge`, `gJ`, `H M L`, block visual mode or `gv`.
+- **`.` repeat:** visual-mode changes are not repeated by `.`, and a count on `o` and `O` is ignored. The text for `.` is taken by comparing the buffer at the start and the end of insert mode, so moving around with the arrows during an insert drops the typed part from the repeat.
+- **Undo:** `cw` followed by typing is two undo steps (the change, then the editor's coalesced typing), not one as in vim, because the editor's transaction API is private.
+- **Editor shortcuts in normal mode:** `cmd` and `alt` chords keep their editor meaning there. `cmd-v` pastes and `cmd-x` cuts, because the editor handles them as actions and not as text input. `cmd-z` undoes, and `cmd-backspace` and `alt-backspace` delete, all at the cursor. vi resyncs at the next key.
+- **Input methods:** Escape during an input-method composition goes to the input method first, so leaving insert mode can take two presses.
+- **Modes and cursors:** modes are per tab, so switching tabs keeps each tab's mode. Cursors added with alt-click are not detected.

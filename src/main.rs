@@ -1,3 +1,5 @@
+mod highlight;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -224,12 +226,59 @@ fn disk_stamp(path: &Path) -> DiskStamp {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
+/// `NANOSUB_BENCH_TYPE=<line>`: jumps to that line, then inserts one character per frame 300
+/// times, prints how long the insertions and the frames took, and quits. It goes through the
+/// same editor methods as typing but needs no input events or accessibility queries.
+/// `NANOSUB_BENCH_TYPE_DELAY_MS` waits first (for example until the first parse has finished).
+struct TypeBench {
+    line: u32,
+    start_at: Instant,
+    jumped: bool,
+    typed: usize,
+    last_frame: Option<Instant>,
+    insert_ms: Vec<f64>,
+    frame_ms: Vec<f64>,
+}
+
+impl TypeBench {
+    fn from_env() -> Option<Self> {
+        let line = std::env::var("NANOSUB_BENCH_TYPE").ok()?.parse().ok()?;
+        let delay = std::env::var("NANOSUB_BENCH_TYPE_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        Some(Self {
+            line,
+            start_at: Instant::now() + Duration::from_millis(delay),
+            jumped: false,
+            typed: 0,
+            last_frame: None,
+            insert_ms: Vec::new(),
+            frame_ms: Vec::new(),
+        })
+    }
+
+    fn report(&self) {
+        let summary = |values: &[f64]| {
+            let mut sorted = values.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            let at = |fraction: f64| sorted[((sorted.len() - 1) as f64 * fraction) as usize];
+            format!("median {:.2} ms, p95 {:.2} ms, max {:.2} ms", at(0.5), at(0.95), sorted[sorted.len() - 1])
+        };
+        println!("type bench at line {}: {} characters", self.line, self.typed);
+        println!("  insert call: {}", summary(&self.insert_ms));
+        println!("  frame interval: {}", summary(&self.frame_ms));
+    }
+}
+
 struct Buffer {
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
     encoding: Encoding,
     line_ending: &'static str,
     detected_indent: Option<(usize, bool)>,
+    /// User settings with this file's project settings on top.
+    settings: Settings,
     /// What the file looked like on disk when we last read or wrote it.
     stamp: DiskStamp,
     /// The file changed on disk while this tab had unsaved changes.
@@ -270,6 +319,7 @@ struct Nanosub {
     active: usize,
     next_untitled_number: usize,
     bench: Option<ScrollBench>,
+    type_bench: Option<TypeBench>,
     goto: Option<GotoPrompt>,
     palette: Option<Palette>,
     sidebar: Option<Sidebar>,
@@ -413,7 +463,7 @@ fn project_root(active_file: Option<&Path>) -> Option<PathBuf> {
     let root = start
         .ancestors()
         .take(8)
-        .find(|candidate| candidate.join(".git").exists())
+        .find(|candidate| candidate.join(".git").exists() || candidate.join(PROJECT_FILE).is_file())
         .map(Path::to_path_buf)
         .unwrap_or(start);
     (root.parent().is_some()).then_some(root)
@@ -678,6 +728,106 @@ fn plan_replace(
     (items, plan)
 }
 
+/// `.nanosub-project` at a project's root: `exclude_patterns`, `include_patterns` (file
+/// patterns in Sublime's syntax) and `settings` (editor settings only).
+struct ProjectConfig {
+    exclude: Vec<String>,
+    include: Vec<String>,
+    settings: serde_json::Value,
+}
+
+const PROJECT_FILE: &str = ".nanosub-project";
+
+fn load_project_at(root: &Path) -> Option<ProjectConfig> {
+    let text = std::fs::read_to_string(root.join(PROJECT_FILE)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let strings = |key: &str| -> Vec<String> {
+        value[key]
+            .as_array()
+            .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    };
+    Some(ProjectConfig {
+        exclude: strings("exclude_patterns"),
+        include: strings("include_patterns"),
+        settings: value["settings"].clone(),
+    })
+}
+
+/// The project that contains `path`: the nearest ancestor holding a `.nanosub-project` file.
+fn load_project(path: &Path) -> Option<ProjectConfig> {
+    path.ancestors()
+        .skip(1)
+        .take(12)
+        .find(|candidate| candidate.join(PROJECT_FILE).is_file())
+        .and_then(load_project_at)
+}
+
+/// `*` matches any run of characters and `?` exactly one.
+fn glob_match(pattern: &[char], text: &[char]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some(('*', rest)) => (0..=text.len()).any(|skip| glob_match(rest, &text[skip..])),
+        Some(('?', rest)) => !text.is_empty() && glob_match(rest, &text[1..]),
+        Some((literal, rest)) => text.first() == Some(literal) && glob_match(rest, &text[1..]),
+    }
+}
+
+fn glob(pattern: &str, text: &str) -> bool {
+    glob_match(&pattern.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>())
+}
+
+/// Sublime's file patterns, as documented: without a `/` the pattern is matched against the
+/// name only (for a pattern ending in `/`, against any folder name on the way); with a `/` it
+/// is matched against the whole path, where `*` also crosses `/`; a trailing `/` means a folder
+/// and everything in it; a leading `//` anchors the pattern at the project root.
+fn file_pattern_matches(pattern: &str, relative: &str) -> bool {
+    let (pattern, anchored) = match pattern.strip_prefix("//") {
+        Some(rest) => (rest, true),
+        None => (pattern, false),
+    };
+    let (pattern, directory) = match pattern.strip_suffix('/') {
+        Some(rest) => (rest, true),
+        None => (pattern, false),
+    };
+    if pattern.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = relative.split('/').collect();
+    let (name, folders) = parts.split_last().map_or(("", &parts[..0]), |(name, folders)| (*name, folders));
+    if !anchored && !pattern.contains('/') {
+        return if directory {
+            folders.iter().any(|folder| glob(pattern, folder))
+        } else {
+            glob(pattern, name)
+        };
+    }
+    if directory {
+        // Any leading run of folders that matches the whole pattern.
+        (1..=folders.len()).any(|count| glob(pattern, &folders[..count].join("/")))
+    } else {
+        glob(pattern, relative) || (!anchored && relative.ends_with(&format!("/{pattern}")))
+    }
+}
+
+fn project_filter(config: &ProjectConfig, relative: &Path) -> bool {
+    let relative = relative.to_string_lossy();
+    if config.exclude.iter().any(|pattern| file_pattern_matches(pattern, &relative)) {
+        return false;
+    }
+    config.include.is_empty()
+        || config.include.iter().any(|pattern| file_pattern_matches(pattern, &relative))
+}
+
+/// The files of a project, with its include and exclude patterns applied.
+fn project_files(root: &Path) -> Vec<PathBuf> {
+    let files = list_files(root);
+    match load_project_at(root) {
+        Some(config) => files.into_iter().filter(|file| project_filter(&config, file)).collect(),
+        None => files,
+    }
+}
+
 struct Sidebar {
     root: PathBuf,
     /// Relative file paths, ordered so that at every level folders come before files.
@@ -801,12 +951,19 @@ fn settings_path() -> Option<PathBuf> {
 impl Settings {
     fn load() -> Self {
         let mut settings = Self::default();
-        let Some(value) = settings_path()
+        if let Some(value) = settings_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        else {
-            return settings;
-        };
+        {
+            settings.overlay(&value, false);
+        }
+        settings
+    }
+
+    /// Applies the keys present in `value`. A project's settings may only change editor
+    /// behaviour (`editor_only`), never the theme, hot exit or sidebar side.
+    fn overlay(&mut self, value: &serde_json::Value, editor_only: bool) {
+        let settings = self;
         if let Some(size) = value["font_size"].as_f64().filter(|size| (6.0..=72.0).contains(size)) {
             settings.font_size = Some(size as f32);
         }
@@ -831,8 +988,6 @@ impl Settings {
         for (key, field) in [
             ("trim_trailing_white_space_on_save", &mut settings.trim_trailing_white_space_on_save),
             ("ensure_newline_at_eof_on_save", &mut settings.ensure_newline_at_eof_on_save),
-            ("hot_exit", &mut settings.hot_exit),
-            ("sidebar_on_right", &mut settings.sidebar_on_right),
             ("detect_indentation", &mut settings.detect_indentation),
         ] {
             if let Some(flag) = value[key].as_bool() {
@@ -844,10 +999,19 @@ impl Settings {
             Some("lf") => settings.default_line_ending = "LF",
             _ => {}
         }
-        if let Some(theme) = value["theme"].as_str().filter(|theme| matches!(*theme, "light" | "dark" | "system")) {
+        if let Some(theme) = value["theme"].as_str().filter(|theme| !editor_only && matches!(*theme, "light" | "dark" | "system")) {
             settings.theme = theme.to_owned();
         }
-        settings
+        if !editor_only {
+            for (key, field) in [
+                ("hot_exit", &mut settings.hot_exit),
+                ("sidebar_on_right", &mut settings.sidebar_on_right),
+            ] {
+                if let Some(flag) = value[key].as_bool() {
+                    *field = flag;
+                }
+            }
+        }
     }
 
     fn apply_theme(&self, window: &mut Window, cx: &mut App) {
@@ -1021,6 +1185,7 @@ impl Nanosub {
             active: 0,
             next_untitled_number: 1,
             bench,
+            type_bench: TypeBench::from_env(),
             goto: None,
             palette: None,
             sidebar: None,
@@ -1038,7 +1203,8 @@ impl Nanosub {
         });
         this.settings.apply_theme(window, cx);
         this.session_enabled = std::env::var_os("NANOSUB_SELFTEST").is_none()
-            && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none();
+            && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none()
+            && std::env::var_os("NANOSUB_BENCH_TYPE").is_none();
         if this.session_enabled && this.settings.hot_exit {
             this.restore_session(window, cx);
             cx.spawn(async move |this, cx| {
@@ -1109,18 +1275,22 @@ impl Nanosub {
             .map(language_for)
             .unwrap_or_else(|| "plaintext".to_owned());
         let path_stamp = path.as_deref().and_then(|path| disk_stamp(path));
+        let settings = self.settings_for(path.as_deref());
         let line_ending = if text.is_empty() {
-            self.settings.default_line_ending
+            settings.default_line_ending
         } else {
             line_ending_label(&text)
         };
-        let detected_indent = if self.settings.detect_indentation {
+        let detected_indent = if settings.detect_indentation {
             detect_indentation(&text)
         } else {
             None
         };
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(language);
+            if std::env::var_os("NANOSUB_STOCK_HL").is_none() {
+                state.set_highlighter_factory(highlight::factory(), cx);
+            }
             state.set_value(text, window, cx);
             state
         });
@@ -1140,7 +1310,7 @@ impl Nanosub {
                 }
             },
         );
-        self.settings.apply(&editor, detected_indent, window, cx);
+        settings.apply(&editor, detected_indent, window, cx);
         let observation = cx.observe(&editor, |_, _, cx| cx.notify());
         let untitled_number = if path.is_none() {
             let number = self.next_untitled_number;
@@ -1154,6 +1324,7 @@ impl Nanosub {
             path,
             encoding,
             line_ending,
+            settings,
             stamp: path_stamp,
             conflict: false,
             detected_indent,
@@ -1372,12 +1543,17 @@ impl Nanosub {
             .iter()
             .find(|buffer| buffer.editor == editor)
             .map_or(Encoding::Utf8, |buffer| buffer.encoding);
+        let buffer_settings = self
+            .buffers
+            .iter()
+            .find(|buffer| buffer.editor == editor)
+            .map_or_else(|| self.settings.clone(), |buffer| buffer.settings.clone());
         let mut text = editor.read(cx).value().to_string();
         let original = text.clone();
-        if self.settings.trim_trailing_white_space_on_save {
+        if buffer_settings.trim_trailing_white_space_on_save {
             text = trim_trailing_white_space(&text);
         }
-        if self.settings.ensure_newline_at_eof_on_save && !text.is_empty() && !text.ends_with(['\n', '\r']) {
+        if buffer_settings.ensure_newline_at_eof_on_save && !text.is_empty() && !text.ends_with(['\n', '\r']) {
             let crlf = self
                 .buffers
                 .iter()
@@ -1417,19 +1593,12 @@ impl Nanosub {
             show_error(window, &message, &detail, cx);
             return;
         }
-        if settings_path().and_then(|path| std::fs::canonicalize(path).ok()).as_deref() == Some(canonical.as_path()) {
-            self.settings = Settings::load();
-            self.settings.apply_theme(window, cx);
-            let editors: Vec<_> = self
-                .buffers
-                .iter()
-                .map(|buffer| (buffer.editor.clone(), buffer.detected_indent))
-                .collect();
-            for (editor, detected) in editors {
-                let detected = detected.filter(|_| self.settings.detect_indentation);
-                self.settings.apply(&editor, detected, window, cx);
-            }
-            cx.notify();
+        let is_settings_file = settings_path()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            .as_deref()
+            == Some(canonical.as_path());
+        if is_settings_file || canonical.file_name().is_some_and(|name| name == PROJECT_FILE) {
+            self.refresh_settings(window, cx);
         }
         if let Some(index) = self.buffers.iter().position(|buffer| buffer.editor == editor) {
             let language = language_for(&path);
@@ -1657,7 +1826,7 @@ impl Nanosub {
                 .get(self.active)
                 .and_then(|buffer| buffer.path.clone());
             if let Some(root) = project_root(active_file.as_deref()) {
-                let files = list_files(&root);
+                let files = project_files(&root);
                 self.sidebar = Some(Sidebar::new(root, files, active_file.as_deref()));
             }
         }
@@ -1735,7 +1904,7 @@ impl Nanosub {
             return;
         };
         let editor = buffer.editor.clone();
-        let tab_size = buffer.detected_indent.map_or(self.settings.tab_size, |(size, _)| size);
+        let tab_size = buffer.detected_indent.map_or(buffer.settings.tab_size, |(size, _)| size);
         let text = editor.read(cx).value().to_string();
         let converted = convert_indentation(&text, tab_size, to_tabs);
         if converted != text {
@@ -1831,6 +2000,30 @@ impl Nanosub {
         self.activate(self.active, window, cx);
     }
 
+    /// User settings, with the settings of the project that contains `path` on top.
+    fn settings_for(&self, path: Option<&Path>) -> Settings {
+        let mut settings = self.settings.clone();
+        if let Some(project) = path.and_then(load_project) {
+            settings.overlay(&project.settings, true);
+        }
+        settings
+    }
+
+    /// Re-reads the user settings and every tab's project settings and applies them.
+    fn refresh_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = Settings::load();
+        self.settings.apply_theme(window, cx);
+        for index in 0..self.buffers.len() {
+            let settings = self.settings_for(self.buffers[index].path.as_deref());
+            let detected = self.buffers[index]
+                .detected_indent
+                .filter(|_| settings.detect_indentation);
+            settings.apply(&self.buffers[index].editor, detected, window, cx);
+            self.buffers[index].settings = settings;
+        }
+        cx.notify();
+    }
+
     fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(path) = self.closed_paths.pop() {
             let already_open = self
@@ -1870,7 +2063,7 @@ impl Nanosub {
             PaletteMode::Commands | PaletteMode::Encodings => (None, Vec::new()),
             _ => match project_root(active_file) {
                 Some(root) => {
-                    let mut files = list_files(&root);
+                    let mut files = project_files(&root);
                     // Recently used files first (stable, so the rest keep their order).
                     let rank = |relative: &PathBuf| {
                         self.recent_paths
@@ -2298,6 +2491,37 @@ impl Render for Nanosub {
             }
         }
 
+        if let Some(type_bench) = &mut self.type_bench {
+            let now = Instant::now();
+            if now < type_bench.start_at {
+                window.request_animation_frame();
+            } else if let Some(buffer) = self.buffers.get(self.active) {
+                if let Some(last) = type_bench.last_frame {
+                    type_bench.frame_ms.push(now.duration_since(last).as_secs_f64() * 1000.0);
+                }
+                type_bench.last_frame = Some(now);
+                let editor = buffer.editor.clone();
+                if !type_bench.jumped {
+                    type_bench.jumped = true;
+                    let line = type_bench.line.saturating_sub(1);
+                    editor.update(cx, |editor, cx| {
+                        editor.set_cursor_position(CursorPosition::new(line, 0), window, cx)
+                    });
+                } else {
+                    let started = Instant::now();
+                    editor.update(cx, |editor, cx| editor.insert("x", window, cx));
+                    type_bench.insert_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                    type_bench.typed += 1;
+                }
+                if type_bench.typed >= 300 {
+                    type_bench.report();
+                    cx.quit();
+                } else {
+                    window.request_animation_frame();
+                }
+            }
+        }
+
         let this = cx.entity();
         let tabs = self.buffers.iter().enumerate().map(|(index, buffer)| {
             let this = this.clone();
@@ -2334,10 +2558,10 @@ impl Render for Nanosub {
             .get(self.active)
             .map(|buffer| {
                 let mut editor = Editor::new(&buffer.editor).h(relative(1.0)).bordered(false);
-                if let Some(size) = self.settings.font_size {
+                if let Some(size) = buffer.settings.font_size {
                     editor = editor.text_size(px(size));
                 }
-                if let Some(family) = &self.settings.font_family {
+                if let Some(family) = &buffer.settings.font_family {
                     editor = editor.font_family(family.clone());
                 }
                 editor
@@ -2620,7 +2844,9 @@ fn socket_path() -> Option<PathBuf> {
 /// Whether this process may talk to, or become, the single running instance. The self-test and
 /// the scroll benchmark never do, so they cannot hijack or be hijacked by a real session.
 fn single_instance_enabled() -> bool {
-    std::env::var_os("NANOSUB_SELFTEST").is_none() && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none()
+    std::env::var_os("NANOSUB_SELFTEST").is_none()
+        && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none()
+        && std::env::var_os("NANOSUB_BENCH_TYPE").is_none()
 }
 
 /// A request from another nanosub process. `waiter` is kept open until every file named in a
@@ -2782,6 +3008,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[core::prelude::v1::test]
+    fn file_patterns_follow_the_documented_rules() {
+        // No slash: the name only.
+        assert!(file_pattern_matches("*.log", "a/b/c.log"));
+        assert!(!file_pattern_matches("*.log", "a/b/c.txt"));
+        assert!(file_pattern_matches("?.rs", "src/a.rs"));
+        assert!(!file_pattern_matches("?.rs", "src/ab.rs"));
+        // Trailing slash: a folder anywhere on the way, and everything in it.
+        assert!(file_pattern_matches("build/", "build/out.o"));
+        assert!(file_pattern_matches("build/", "crates/x/build/out.o"));
+        assert!(!file_pattern_matches("build/", "builder/out.o"));
+        assert!(!file_pattern_matches("build/", "build"));
+        // With a slash: the whole path, and * crosses folders.
+        assert!(file_pattern_matches("src/*.rs", "src/a.rs"));
+        assert!(file_pattern_matches("src/*.rs", "src/deep/a.rs"));
+        assert!(!file_pattern_matches("src/*.rs", "lib/a.rs"));
+        // A leading // anchors at the project root.
+        assert!(file_pattern_matches("//docs/", "docs/a.md"));
+        assert!(!file_pattern_matches("//docs/", "src/docs/a.md"));
+        assert!(!file_pattern_matches("", "anything"));
+    }
+
+    #[core::prelude::v1::test]
+    fn projects_filter_files_and_limit_overrides_to_editor_settings() {
+        let root = scratch("project");
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "a").unwrap();
+        std::fs::write(root.join("src/b.log"), "b").unwrap();
+        std::fs::write(root.join("vendor/c.rs"), "c").unwrap();
+        std::fs::write(
+            root.join(PROJECT_FILE),
+            r#"{"exclude_patterns": ["*.log", "vendor/"], "include_patterns": ["*.rs"],
+                "settings": {"tab_size": 8, "theme": "dark", "hot_exit": false, "word_wrap": true}}"#,
+        )
+        .unwrap();
+        assert_eq!(project_files(&root), vec![PathBuf::from("src/a.rs")]);
+        let config = load_project(&root.join("src/a.rs")).unwrap();
+        let mut settings = Settings::default();
+        settings.overlay(&config.settings, true);
+        assert_eq!(settings.tab_size, 8);
+        assert!(settings.word_wrap);
+        assert_eq!(settings.theme, "light", "a project cannot change the theme");
+        assert!(settings.hot_exit, "a project cannot turn off hot exit");
+        // A broken project file is ignored instead of hiding every file.
+        std::fs::write(root.join(PROJECT_FILE), "{ not json").unwrap();
+        assert!(load_project_at(&root).is_none());
+        assert_eq!(project_files(&root).len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[core::prelude::v1::test]

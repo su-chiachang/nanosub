@@ -8,6 +8,8 @@ encoding_rs = "0.8.44"
 gpui-kit = { version = "0.11.0", features = ["syntect"] }
 regex = "1.13.2"
 serde_json = "1.0.154"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 
 [profile.release]
 opt-level = "z"
@@ -15,3 +17,26 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# The release profile optimises for size, which makes syntax parsing about twice as slow.
+# Parsing is the one place where speed matters more than a few hundred kilobytes.
+[profile.release.package.syntect]
+opt-level = 3
+
+[profile.release.package.fancy-regex]
+opt-level = 3
+
+[profile.release.package.regex]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.regex-syntax]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3

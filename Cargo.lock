@@ -4171,6 +4171,8 @@ dependencies = [
  "gpui-kit",
  "regex",
  "serde_json",
+ "syntect",
+ "two-face",
 ]
 
 [[package]]

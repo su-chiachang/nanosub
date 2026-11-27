@@ -322,7 +322,7 @@ With the English input source: `cmd-f` opened the field; typing `SQLITE_SOURCE_I
 
 ### Cold page cache
 
-Measured after the owner ran `sudo purge`, on the 115 MB, 3,253,572-line copy, with `NANOSUB_BENCH_HUGE=1`: first frame 384 ms after process start (228 ms when run again at once), full line index 23.7 ms (3.3 ms warm), RSS 71 MB after the first frame and 98 MB after the index in both runs. So a cold cache adds about 150 ms to opening a large file and stays well under the 0.5 s target. Two cautions: the index finished in 24 ms for 115 MB, about 4.8 GB/s, which is very fast for a cold read, so either this SSD is that fast or `purge` did not drop every page of this file; and I measured the viewer on one file once, not the editor path for a mid-size file, nor a 1 GB file cold.
+Measured after the owner ran `sudo purge`, on the 115 MB, 3,253,572-line copy, with `NANOSUB_BENCH_HUGE=1`: first frame 384 ms after process start (228 ms when run again at once), full line index 23.7 ms (3.3 ms warm), RSS 71 MB after the first frame and 98 MB after the index in both runs. So a cold cache adds about 150 ms to opening a large file and stays well under the 0.5 s target. The owner ran `sudo purge` a second time later and the same measurement gave 378 ms and 23.7 ms cold (255 ms and 3.0 ms warm), so it repeats. Two cautions: the index finished in 24 ms for 115 MB, about 4.8 GB/s, which is very fast for a cold read, so either this SSD is that fast or `purge` did not drop every page of this file; and I measured the viewer on one file once, not the editor path for a mid-size file, nor a 1 GB file cold.
 
 ### The 256 MB confirmation
 

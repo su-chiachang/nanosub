@@ -13,7 +13,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Area | Sublime Text | nanosub now | Status |
 |---|---|---|---|
 | Tabs | tabs, close button, reorder by drag, reopen closed file, open tabs after current | tabs, close button, keyboard reorder | partial; drag is **skip** (gpui-kit `Tab`) |
-| Split panes (layouts, groups) | layouts (`alt-cmd-1` and so on), focus group N (`ctrl-N`), move tab to group N (`ctrl-shift-N`); other details (divider dragging, cloned views) not checked against the docs | single, 2 or 3 columns, 2 or 3 rows, 2x2 grid; a tab bar per group; focus and move tab to group N, next, previous; layout and groups kept in the session | partial (equal panes, no divider drag, no cloned views: one file is in one group) |
+| Split panes (layouts, groups) | layouts (`alt-cmd-1` and so on), focus group N (`ctrl-N`), move tab to group N (`ctrl-shift-N`); other details (divider dragging, cloned views) not checked against the docs | single, 2 or 3 columns, 2 or 3 rows, 2x2 grid; a tab bar per group; focus and move tab to group N, next, previous; draggable dividers between panes (double click evens them); layout, groups and pane sizes kept in the session | partial (no custom layouts, no cloned views: one file is in one group; divider drag unit- and self-tested, not yet tried with a real mouse) |
 | Tab multi-select | several tabs shown split | none | none (split panes now exist) |
 | Goto Anything | fuzzy file open, `:line`, symbol and word prefixes, preview, `goto_anything_exclude_gitignore` | fuzzy open, `name:line`, project root by `.git` | partial |
 | Command palette | all commands | 14 commands | partial |

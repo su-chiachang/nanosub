@@ -63,7 +63,7 @@ pub fn key_from(key: &str, key_char: Option<&str>, ctrl: bool, alt: bool, cmd: b
         "enter" => Some(Key::Enter),
         "backspace" => Some(Key::Backspace),
         "delete" => Some(Key::Delete),
-        "tab" if !shift => Some(Key::Tab),
+        "tab" => Some(Key::Tab),
         "left" => Some(Key::Left),
         "right" => Some(Key::Right),
         "up" => Some(Key::Up),
@@ -1001,7 +1001,13 @@ impl Vi {
             Mode::Normal | Mode::Insert => (self.cursor..self.cursor, false),
             Mode::Visual => {
                 let (lo, hi) = (self.anchor.min(self.cursor), self.anchor.max(self.cursor));
-                (lo..next(t, hi.min(t.len())).max(lo), self.cursor < self.anchor)
+                let mut end = next(t, hi.min(t.len())).max(lo);
+                if t.as_bytes().get(hi) == Some(&b'\r') && t.as_bytes().get(end) == Some(&b'\n') {
+                    // On an empty CRLF line the cursor is on the `\r`: take the whole line
+                    // ending (the editor never splits it, and vim selects the line break).
+                    end += 1;
+                }
+                (lo..end, self.cursor < self.anchor)
             }
             Mode::VisualLine => {
                 let (lo, hi) = (self.anchor.min(self.cursor), self.anchor.max(self.cursor));
@@ -1868,12 +1874,22 @@ mod tests {
                     continue;
                 }
                 let outcome = self.vi.key(&mut self.shared, &self.text, self.selection.clone(), self.reversed, key, &self.config);
+                // The editor refuses offsets between `\r` and `\n` (it moves them back), so
+                // vi must never hand it one.
+                let splits_crlf = |t: &str, p: usize| p > 0 && t.as_bytes().get(p - 1) == Some(&b'\r') && t.as_bytes().get(p) == Some(&b'\n');
                 if let Some(edit) = &outcome.edit {
                     assert!(edit.range.end <= self.text.len() && edit.range.start <= edit.range.end, "bad edit {edit:?}");
+                    assert!(!splits_crlf(&self.text, edit.range.start) && !splits_crlf(&self.text, edit.range.end), "edit {edit:?} splits a CRLF");
                     self.text = apply(&self.text, edit);
                 }
                 assert!(outcome.selection.end <= self.text.len(), "selection {:?} past {}", outcome.selection, self.text.len());
                 assert!(self.text.is_char_boundary(outcome.selection.start) && self.text.is_char_boundary(outcome.selection.end));
+                assert!(
+                    !splits_crlf(&self.text, outcome.selection.start) && !splits_crlf(&self.text, outcome.selection.end),
+                    "selection {:?} splits a CRLF in {:?}",
+                    outcome.selection,
+                    self.text
+                );
                 self.selection = outcome.selection;
                 self.reversed = outcome.reversed;
                 self.undo += outcome.undo;
@@ -2419,6 +2435,17 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn visual_mode_on_an_empty_crlf_line_takes_the_whole_line_ending() {
+        let mut sim = Sim::new("a\r\n|\r\nb");
+        sim.keys("v");
+        assert_eq!(sim.selection, 3..5);
+        assert_eq!(run("a\r\n|\r\nb", "vd"), "a\r\n|b");
+        assert_eq!(run("a\r\n|\r\nb", "vjd"), "a\r\n|");
+        assert_eq!(run("|a\r\n\r\nb", "vjd"), "|b", "both line breaks go, as in vim");
+        assert_eq!(run("a\r\n|\r\nb", "vy"), "a\r\n|\r\nb");
+    }
+
+    #[core::prelude::v1::test]
     fn crlf_edits_keep_the_line_endings() {
         assert_eq!(run("|ab\r\ncd", "AX<esc>"), "ab|X\r\ncd");
         assert_eq!(run("|ab\r\ncd", "D"), "|\r\ncd");
@@ -2664,7 +2691,7 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn more_keystroke_mapping() {
-        assert_eq!(key_from("tab", None, false, false, false, true), None, "shift-tab goes to the editor");
+        assert_eq!(key_from("tab", None, false, false, false, true), Some(Key::Tab), "shift-tab is caught too: it would outdent");
         assert_eq!(key_from("4", None, false, false, false, true), Some(Key::Char('4')));
         assert_eq!(key_from("delete", None, false, false, false, false), Some(Key::Delete));
         assert_eq!(key_from("home", None, false, false, false, false), Some(Key::Home));

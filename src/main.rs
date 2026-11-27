@@ -5168,6 +5168,13 @@ while IFS= read -r line; do
       call b2 replace_range '{"start":0,"end":999999,"text":"x"}'
       call m1 show_message "{\"text\":\"bad calls answered $first $(code "$reply")\"}"
       answer "$id";;
+    insert)
+      call s1 set_selection '{"start":6,"end":11}'
+      call g1 get_selection '{}'
+      selection="$(num "$reply" start) $(num "$reply" end)"
+      call i1 insert_at_cursor '{"text":"X"}'
+      call m1 show_message "{\"text\":\"inserted over $selection\"}"
+      answer "$id";;
     esac;;
   esac
 done
@@ -5181,7 +5188,8 @@ const EDIT_DEMO_JSON: &str = r#"{
     {"id": "path", "title": "Show Path"},
     {"id": "stale", "title": "Stale Edit"},
     {"id": "late", "title": "Late Edit"},
-    {"id": "bad", "title": "Bad Calls"}
+    {"id": "bad", "title": "Bad Calls"},
+    {"id": "insert", "title": "Insert X"}
   ],
   "events": ["on_load", "on_save"]
 }
@@ -5223,8 +5231,15 @@ fn plugin_self_test_setup() -> std::io::Result<PathBuf> {
     script("garbage", r#"{"name":"Garbage Demo","command":["./run.sh"],"commands":[{"id":"garbage","title":"Garbage"}]}"#, "run.sh", GARBAGE_SH)?;
     script("missing", r#"{"name":"Missing Demo","command":["./does-not-exist.sh"],"commands":[{"id":"x","title":"Start"}]}"#, "", "")?;
     script("broken", "{ this is not json", "", "")?;
-    if Path::new("/usr/bin/python3").exists() {
-        script("wordcount", WORD_COUNT_JSON, "word_count.py", WORD_COUNT_PY)?;
+    // The Python example runs only if `python3` on the PATH really works (on a Mac without
+    // the command line tools, /usr/bin/python3 is a stub that offers to install them).
+    let python = std::process::Command::new("python3").args(["-c", "import sys; print(sys.executable, sys.version.split()[0])"]).output();
+    match python {
+        Ok(output) if output.status.success() => {
+            println!("selftest plugins: the Python example runs with {}", String::from_utf8_lossy(&output.stdout).trim());
+            script("wordcount", WORD_COUNT_JSON, "word_count.py", WORD_COUNT_PY)?;
+        }
+        _ => println!("selftest plugins: no working python3 on the PATH, so the Python example is skipped"),
     }
     std::fs::write(root.join("doc.txt"), "hello world\n")?;
     std::fs::write(root.join("other.txt"), "other text\n")?;
@@ -5408,6 +5423,18 @@ impl Nanosub {
             pause!(150);
             let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
             check("one undo reverts the plugin edit", now == "hello world\n", format!("{now:?}"));
+
+            // set_selection, get_selection and insert_at_cursor, then one Undo.
+            run!("Edit Demo: Insert X");
+            let done = wait_for!(3.0, |this, _cx| logged(this, "Edit Demo: inserted over 6 11"));
+            let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
+            check("set_selection, get_selection and insert_at_cursor", done && now == "hello X\n", format!("{now:?}"));
+            let _ = wait_for!(3.0, |this, _cx| this.plugins.iter().all(|host| host.command.is_none()));
+            this.update_in(cx, |this, window, cx| this.refocus(window, cx)).ok();
+            cx.update(|window, cx| window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx)).ok();
+            pause!(150);
+            let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
+            check("one undo reverts insert_at_cursor", now == "hello world\n", format!("{now:?}"));
 
             // Through a key binding to the plugin title in keymap.json.
             this.update_in(cx, |this, window, cx| {

@@ -776,10 +776,17 @@ impl Host {
         Ok(true)
     }
 
-    /// Answers a `Call`.
+    /// Answers a `Call`. An answer that would be longer than `MAX_MESSAGE_BYTES` once
+    /// written as JSON (escaping can make text up to six times longer) is replaced by a
+    /// `TOO_LARGE` error, so nanosub keeps the same line limit it asks of plugins.
     pub fn reply(&mut self, id: &Value, outcome: &Result<Value, RpcError>) {
+        let mut line = response_line(id, outcome);
+        if line.len() > MAX_MESSAGE_BYTES + 1 {
+            let error = RpcError::new(TOO_LARGE, format!("the answer would be {} bytes of JSON, over the {MAX_MESSAGE_BYTES}-byte message limit (ask for a smaller range)", line.len() - 1));
+            line = response_line(id, &Err(error));
+        }
         if let Some(link) = self.link.as_mut() {
-            link.send(response_line(id, outcome));
+            link.send(line);
         }
     }
 
@@ -1392,6 +1399,24 @@ mod tests {
         let second = host.poll(now);
         assert!(matches!(&second[..], [Output::CommandDone { .. }]), "{second:?}");
         assert!(host.command.is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn an_answer_over_the_line_limit_once_escaped_becomes_an_error() {
+        let made = Rc::new(RefCell::new(Vec::new()));
+        let mut spawn = spawner(made.clone());
+        let mut host = Host::new(demo());
+        host.notify(Event::Save, json!({}), &mut spawn).unwrap();
+        // 16 MB of quotes is within get_text's limit but 32 MB once each one is escaped.
+        let quotes = "\"".repeat(MAX_TEXT_BYTES);
+        host.reply(&json!(9), &Ok(json!({"text": quotes})));
+        host.reply(&json!(10), &Ok(json!({"text": "fine"})));
+        let fake = made.borrow()[0].clone();
+        let lines = &fake.borrow().sent;
+        assert!(lines[1].len() < 1000, "the oversized answer was not sent");
+        let answer: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!((answer["id"].clone(), answer["error"]["code"].clone()), (json!(9), json!(TOO_LARGE)));
+        assert!(lines[2].contains("fine"));
     }
 
     #[core::prelude::v1::test]

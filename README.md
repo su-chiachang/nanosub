@@ -499,7 +499,7 @@ Plugins are read once at start, in folder-name order, at most 64. Restart nanosu
 
 ### Messages
 
-One JSON object per line, UTF-8, ending in `\n`. A line may be at most 32 MB (33,554,432 bytes). A longer line is dropped without being kept in memory and reported in the status bar, and the next line is read normally. Blank lines are ignored. `"jsonrpc": "2.0"` is sent on every message; on messages from plugins it may be left out, but if present it must be `"2.0"`.
+One JSON object per line, UTF-8, ending in `\n`. A line may be at most 32 MB (33,554,432 bytes). A longer line from a plugin is dropped without being kept in memory and reported in the status bar, and the next line is read normally. nanosub keeps to the same limit: an answer that would be longer once escaped as JSON (16 MB of quotes is 32 MB of `\"`) is replaced by a `-32004` error. Blank lines are ignored. `"jsonrpc": "2.0"` is sent on every message; on messages from plugins it may be left out, but if present it must be `"2.0"`.
 
 From nanosub to the plugin:
 
@@ -558,7 +558,7 @@ The plugin's request ids and nanosub's are separate: `"id": 1` from the plugin i
 }
 ```
 
-`~/Library/Application Support/nanosub/plugins/word-count/word_count.py` (no need to make it executable, since `python3` runs it). This is, character for character, the file the self-test below installs and runs with `/usr/bin/python3` (3.9 on this machine); it uses only the standard library:
+`~/Library/Application Support/nanosub/plugins/word-count/word_count.py` (no need to make it executable, since `python3` runs it). This is, character for character, the file the self-test below installs and runs. It uses only the standard library. The self-test ran it with the `python3` first on the PATH, which on this machine is python.org's 3.13.1. Piping the conversation above into it by hand used `/usr/bin/python3` (3.9.6):
 
 ```python
 #!/usr/bin/env python3
@@ -621,7 +621,7 @@ Then run Word Count: Count Words from the command palette (cmd-shift-p), or bind
 
 ### How it was checked
 
-- **Unit tests.** `cargo test --release` runs 195 tests (161 before). The 34 new ones are in `src/plugin.rs`:
+- **Unit tests.** `cargo test --release` runs 196 tests (161 before). The 35 new ones are in `src/plugin.rs`:
   - manifests: valid, broken in ten ways, partly bad (warnings), the timeout clamped, the folder override;
   - discovery: folder order, a broken folder, a duplicate name, a title that clashes with a built-in;
   - framing: partial lines, several messages per read, a byte at a time, CRLF, blank lines, an oversized line dropped without being buffered while the next line survives;
@@ -629,14 +629,14 @@ Then run Word Count: Count Words from the command palette (cmd-shift-p), or bind
   - id matching and timeouts on a fake clock: a string id is not a numeric id, answered twice, a late answer after the timeout;
   - parameter types (negative, fractional, missing), unknown methods including `write_file`;
   - ranges on character boundaries and not inside CRLF; the 16 MB `get_text` limit;
-  - the stale, closed and read-only checks;
+  - the stale, closed and read-only checks; an answer over the line limit once escaped;
   - the state machine, driven through a fake process: lazy start, one command at a time, timeout then stop then restart, a disabled plugin after 3 exits, a plugin that cannot start, events only to subscribers, a flood handled 64 messages per poll, and calls sent just before the answer still running inside the command;
   - three with real `/bin/sh` processes: an echo and its exit code, killing the process group (a backgrounded `sleep` dies with it), a missing program.
-- **`NANOSUB_SELFTEST_PLUGINS=1 target/release/nanosub`.** It writes a scratch folder in the temporary directory (removed at the end when every check passed, kept otherwise) and points the settings, snippets, keymap and session files there itself, so it never reads the real Application Support folder. The single-instance socket is never used under a self-test. The folder holds six plugins, a broken `plugin.json`, two text files, a 1.26 MB file for the large-file viewer (threshold set to 1 MB in the scratch settings), and a keymap binding `f6` to `Edit Demo: Stamp Selection`. The plugins are real processes: Edit Demo, Crash Demo, Hang Demo and Garbage Demo are `/bin/sh` scripts using `sed`, Missing Demo names a program that does not exist, and Word Count is the Python example above. The test opens the files in a real window and runs every command through `run_palette_command`, the function the palette and key bindings call. It quits through `cx.quit()` so the real quit hook stops the plugins, then checks from outside that every recorded plugin process (and the hanging plugin's `sleep`) is gone, and exits with the number of failures. It takes about 9 seconds. All 30 checks passed (exit status 0), in three runs:
+- **`NANOSUB_SELFTEST_PLUGINS=1 target/release/nanosub`.** It writes a scratch folder in the temporary directory (removed at the end when every check passed, kept otherwise) and points the settings, snippets, keymap and session files there itself, so it never reads the real Application Support folder. The single-instance socket is never used under a self-test. The folder holds six plugins, a broken `plugin.json`, two text files, a 1.26 MB file for the large-file viewer (threshold set to 1 MB in the scratch settings), and a keymap binding `f6` to `Edit Demo: Stamp Selection`. The plugins are real processes: Edit Demo, Crash Demo, Hang Demo and Garbage Demo are `/bin/sh` scripts using `sed`, Missing Demo names a program that does not exist, and Word Count is the Python example above. The test opens the files in a real window and runs every command through `run_palette_command`, the function the palette and key bindings call. It quits through `cx.quit()` so the real quit hook stops the plugins, then checks from outside that every recorded plugin process (and the hanging plugin's `sleep`) is gone, and exits with the number of failures. It takes about 9 seconds. All 32 checks passed (exit status 0) in the last two runs; three earlier runs, before the `insert_at_cursor` checks were added, passed all 30 they had:
   1. The plugin commands are listed with their plugin's name; the broken `plugin.json` is reported at start; no plugin runs before it is used.
   2. Opening a file delivers `on_load` with the canonical path to the one plugin that subscribed, which starts then, and to no other.
   3. In the real command palette, typing `stamp selection` puts `Edit Demo: Stamp Selection` on top, and Enter runs it. The plugin reads the selection with `get_text`, replaces it with `replace_range` (`hello` became `[hello]`) and calls `show_message`. The tab is unsaved and the file on disk unchanged.
-  4. One Undo (the editor's own action) brings back `hello world`.
+  4. One Undo (the editor's own action) brings back `hello world`. A command that calls `set_selection` (6 to 11), `get_selection` (answered `6 11`) and `insert_at_cursor` gives `hello X`, and one Undo brings back `hello world` again.
   5. `f6`, sent through `Window::dispatch_keystroke`, runs the command through the `keymap.json` binding.
   6. `get_file_path` gives the file. After a save, `on_save` arrives and the file has the plugin's edit.
   7. Typing into the tab while the plugin sleeps between `get_text` and `replace_range` makes the edit fail with `-32002`, and the text has only the typing.
@@ -647,9 +647,10 @@ Then run Word Count: Count Words from the command palette (cmd-shift-p), or bind
   12. A plugin that never answers: during the wait a 100 ms timer on the window's thread fired at most 6 ms late (so the window was not blocked). After the 1 s `timeout_ms` the command failed with the timeout message and the plugin was stopped.
   13. A plugin that sends non-JSON, a cut-off object, a JSON array, a 33,554,500-byte line, an answer to an id nanosub never used and a notification, then its real answer: each problem is a notice, nothing crashes, and the real answer still ends the command normally.
   14. The plugin whose program is missing gets the "could not be started" dialog.
-  15. The Python example reports `3 words in the file`.
+  15. The Python example reports `3 words in the file`. (It is installed only if `python3` on the PATH starts and exits cleanly, because on a Mac without the command line tools `/usr/bin/python3` is a stub that offers to install them; otherwise the test prints that it skipped it.)
   16. After quit, all 7 recorded plugin processes are gone. I also checked from the shell that no plugin process (including Python) was left after the runs. After an earlier run where nanosub was killed with `SIGTERM` instead of quitting, the shell and Python plugins all exited by themselves when their input closed.
 - **A deliberate break.** I removed the stale-text check from `plugin_call`. The self-test then failed exactly one check: the late edit went into the buffer (`STALEUSER hello [world]`). The check was restored.
+- **The other self-tests.** The split-pane self-test still has 0 failures. The vi self-test (`NANOSUB_SELFTEST_VI`, one scratch file) failed the same 3 checks in 3 runs in a row: the status after Toggle Vi Mode, the editor's text bounds with vi on, and the find field having the keyboard. All three depend on a frame being drawn within the test's fixed pauses. Two of those runs were made while another build was compiling; the first was not, and I cannot explain it. Every later run passed with 0 failures: this branch's binary 3 times, the binary of the first plugin commit twice and `main`'s binary once. The plugin code does not run in that test (no plugins are loaded under a self-test unless `NANOSUB_PLUGINS_DIR` is set), so I take it to be timing, but that is not proven.
 
 What the self-test cannot show:
 

@@ -1,5 +1,6 @@
 mod build;
 mod keymap;
+mod snippet;
 mod complete;
 mod diff;
 mod highlight;
@@ -41,6 +42,8 @@ actions!(
         ToggleSidebar,
         OpenSettings,
         OpenKeyBindings,
+        OpenSnippets,
+        ExpandSnippet,
         FindInLargeFile,
         ReplaceInProject,
         ReopenClosedTab,
@@ -444,6 +447,9 @@ struct Nanosub {
     /// Quick Add Next: the editor, the selection the run started from (it stays the active
     /// one) and where the last added occurrence ended.
     quick_add: Option<(Entity<EditorState>, std::ops::Range<usize>, usize)>,
+    /// A snippet being filled in: Tab visits its stops one after another.
+    snippet_session: Option<SnippetSession>,
+    user_snippets: Vec<snippet::Snippet>,
     sidebar_width: f32,
     sidebar_resizing: bool,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
@@ -453,6 +459,32 @@ struct Nanosub {
     settings: Settings,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
+}
+
+struct SnippetSession {
+    editor: Entity<EditorState>,
+    /// Byte ranges of the stops still ahead, in visiting order; `current` is the one filled in now.
+    stops: Vec<std::ops::Range<usize>>,
+    current: usize,
+    /// Length of the text when the stops were last known to be right.
+    len: usize,
+}
+
+fn snippets_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("NANOSUB_SNIPPETS_FILE") {
+        return Some(PathBuf::from(path));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/nanosub/snippets.json"))
+}
+
+const DEFAULT_SNIPPETS_JSON: &str = "[\n  {\"trigger\": \"todo\", \"content\": \"// TODO: ${1:what}$0\"}\n]\n";
+
+fn load_user_snippets() -> Vec<snippet::Snippet> {
+    snippets_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| snippet::parse_user(&text))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -483,6 +515,7 @@ enum PaletteCommand {
     ToggleSidebar,
     OpenSettings,
     OpenKeyBindings,
+    OpenSnippets,
     FindInLargeFile,
     ReplaceInProject,
     ReopenClosedTab,
@@ -552,6 +585,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Preferences: Open Key Bindings", "", PaletteCommand::OpenKeyBindings),
+    ("Preferences: Open Snippets", "", PaletteCommand::OpenSnippets),
     ("Find: In Large File", "cmd-f", PaletteCommand::FindInLargeFile),
     ("Quit", "cmd-q", PaletteCommand::Quit),
 ];
@@ -1569,6 +1603,8 @@ impl Nanosub {
             build: None,
             pending_symbols: None,
             quick_add: None,
+            snippet_session: None,
+            user_snippets: load_user_snippets(),
             sidebar_width: 240.0,
             sidebar_resizing: false,
             recent_paths: Vec::new(),
@@ -2454,6 +2490,7 @@ impl Nanosub {
             PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
             PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
             PaletteCommand::OpenKeyBindings => self.open_key_bindings(&OpenKeyBindings, window, cx),
+            PaletteCommand::OpenSnippets => self.open_snippets(&OpenSnippets, window, cx),
             PaletteCommand::FindInLargeFile => {
                 // The viewer listens for its own Find action; the palette has closed, so it has focus.
                 if self.active_is_huge() {
@@ -2483,6 +2520,77 @@ impl Nanosub {
             PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
             PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
+    }
+
+    fn open_snippets(&mut self, _: &OpenSnippets, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = snippets_path() else {
+            return;
+        };
+        if !path.exists() {
+            let created = path
+                .parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .and_then(|_| std::fs::write(&path, DEFAULT_SNIPPETS_JSON));
+            if let Err(error) = created {
+                let message = format!("Could not create {}", path.display());
+                show_error(window, &message, &error.to_string(), cx);
+                return;
+            }
+        }
+        self.open_paths(vec![path], window, cx);
+    }
+
+    /// Tab: expands the snippet whose trigger stands before the cursor, or moves to the next
+    /// stop of the snippet being filled in. Anything else is left to the editor (indent).
+    fn expand_snippet(&mut self, _: &ExpandSnippet, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            cx.propagate();
+            return;
+        };
+        let editor = buffer.editor.clone();
+        if self.active_is_huge() || !editor.focus_handle(cx).contains_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
+        let (tab_size, hard_tabs) = buffer.detected_indent.unwrap_or((buffer.settings.tab_size, !buffer.settings.translate_tabs_to_spaces));
+        let tab = if hard_tabs { "\t".to_owned() } else { " ".repeat(tab_size) };
+        let language = editor.read(cx).language_name().to_string();
+        let user = &self.user_snippets;
+        let session = self.snippet_session.take().filter(|session| session.editor == editor);
+        let next_session = editor.update(cx, |state, cx| -> Option<Option<SnippetSession>> {
+            let text = state.value().to_string();
+            let selected = state.selected_range();
+            if let Some(mut session) = session {
+                snippet::shift_stops(&mut session.stops, session.current, text.len() as isize - session.len as isize);
+                let here = &session.stops[session.current];
+                if selected.start >= here.start && selected.end <= here.end && session.current + 1 < session.stops.len() {
+                    session.current += 1;
+                    session.len = text.len();
+                    state.set_selected_range(session.stops[session.current].clone(), cx);
+                    // The last stop ends the snippet; the next Tab indents again.
+                    return Some((session.current + 1 < session.stops.len()).then_some(session));
+                }
+            }
+            if !selected.is_empty() {
+                return None;
+            }
+            let word = snippet::trigger_before(&text, selected.start)?;
+            let found = snippet::find(user, &text[word.clone()], &language)?;
+            let line_start = text[..word.start].rfind('\n').map_or(0, |at| at + 1);
+            let indent: String = text[line_start..word.start].chars().take_while(|ch| *ch == ' ' || *ch == '\t').collect();
+            let expanded = snippet::expand(&found.content, &indent, &tab);
+            state.set_selected_range(word.clone(), cx);
+            state.replace(expanded.text.clone(), window, cx);
+            let stops: Vec<_> = expanded.stops.iter().map(|stop| stop.start + word.start..stop.end + word.start).collect();
+            state.set_selected_range(stops[0].clone(), cx);
+            let len = text.len() - word.len() + expanded.text.len();
+            Some((stops.len() > 1).then_some(SnippetSession { editor: cx.entity(), stops, current: 0, len }))
+        });
+        match next_session {
+            Some(session) => self.snippet_session = session,
+            None => cx.propagate(),
+        }
     }
 
     fn open_key_bindings(&mut self, _: &OpenKeyBindings, window: &mut Window, cx: &mut Context<Self>) {
@@ -4099,6 +4207,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_key_bindings))
+            .on_action(cx.listener(Self::open_snippets))
+            .on_action(cx.listener(Self::expand_snippet))
             .on_action(cx.listener(|this, action: &RunCommand, window, cx| {
                 if let Some((_, _, command)) = COMMANDS.get(action.index) {
                     this.run_palette_command(*command, window, cx);
@@ -4352,6 +4462,7 @@ fn main() {
             KeyBinding::new("ctrl-.", NextChange, None),
             KeyBinding::new("ctrl-,", PreviousChange, None),
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("tab", ExpandSnippet, Some("Input")),
         ]);
         cx.bind_keys(user_key_bindings());
         cx.bind_keys(huge::key_bindings());

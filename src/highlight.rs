@@ -788,6 +788,12 @@ fn parse_parallel(
     Some((cps, stats))
 }
 
+/// Colour spans for a window of text parsed from a fresh state, for the large-file viewer,
+/// which never has the text above the window. None when the language has no grammar.
+pub fn window_spans(language: &str, text: &str) -> Option<Vec<(Range<usize>, &'static str)>> {
+    Some(parse_fresh(find_syntax(language)?, text, 0, 0))
+}
+
 fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
     SYNTAXES
         .find_syntax_by_token(language)

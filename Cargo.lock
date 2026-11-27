@@ -4171,6 +4171,8 @@ dependencies = [
  "encoding_rs",
  "gpui-kit",
  "lsp-types",
+ "memchr",
+ "memmap2",
  "regex",
  "serde_json",
  "similar 3.2.1",

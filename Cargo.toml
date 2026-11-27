@@ -8,6 +8,8 @@ anyhow = "1.0.105"
 encoding_rs = "0.8.44"
 gpui-kit = { version = "0.11.0", features = ["syntect"] }
 lsp-types = "0.97"
+memchr = "2.8.3"
+memmap2 = "0.9.12"
 regex = "1.13.2"
 serde_json = "1.0.154"
 similar = "3.2.1"

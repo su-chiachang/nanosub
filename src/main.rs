@@ -4,6 +4,8 @@ mod diff;
 mod highlight;
 mod multi;
 mod symbols;
+mod huge;
+mod paged;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +59,7 @@ actions!(
         QuickAddNext,
         SelectAllOccurrences,
         SplitSelectionIntoLines,
+        OpenInEditorAnyway,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -65,6 +68,53 @@ actions!(
 );
 
 const BENCH_FRAMES: usize = 600;
+
+static PROCESS_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Milliseconds since `main` started, for the benchmarks.
+fn since_start_ms() -> f64 {
+    PROCESS_START.get().map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Resident memory and the physical footprint of this process, from `ps` and `footprint`
+/// (benchmarks only).
+fn memory_report() -> String {
+    let pid = std::process::id().to_string();
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let rss_kb: u64 = run("ps", &["-o", "rss=", "-p", &pid]).trim().parse().unwrap_or(0);
+    let footprint = run("footprint", &[&pid]);
+    let footprint = footprint
+        .split("Footprint:")
+        .nth(1)
+        .and_then(|rest| rest.split('(').next())
+        .map_or("?".to_owned(), |value| value.trim().to_owned());
+    format!("RSS {:.1} MB, footprint {footprint}", rss_kb as f64 / 1024.0)
+}
+
+/// Every benchmark and self-test switch: none of them may read or write the real session or
+/// talk to a running nanosub.
+fn automation_running() -> bool {
+    [
+        "NANOSUB_SELFTEST",
+        "NANOSUB_BENCH_SCROLL",
+        "NANOSUB_BENCH_TYPE",
+        "NANOSUB_BENCH_HUGE",
+        "NANOSUB_BENCH_HUGE_SWEEP",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+}
+
+/// Shown whenever something would write or change a file open in the large-file viewer.
+const READ_ONLY_MESSAGE: &str = "This is a read-only large file shown in the memory-mapped viewer. To edit it, open it with the normal editor via File: Open in Editor Anyway (command palette). Nothing was changed.";
+/// Above this, File: Open in Editor Anyway asks first.
+const EDITOR_ANYWAY_CONFIRM_BYTES: u64 = 256 * 1024 * 1024;
 const BENCH_SCROLL_PIXELS: f64 = 40.0;
 
 struct ScrollBench {
@@ -333,12 +383,18 @@ struct Buffer {
     conflict: bool,
     untitled_number: usize,
     dirty: bool,
+    /// Set for a file shown in the read-only large-file viewer. `editor` is then an empty
+    /// placeholder that is never shown, and nothing may read text from it or write it out.
+    huge: Option<Entity<huge::HugeView>>,
     _subscription: Subscription,
     _observation: Subscription,
 }
 
 impl Buffer {
     fn window_title(&self) -> String {
+        if self.huge.is_some() {
+            return format!("{} \u{2014} read-only large file", self.title());
+        }
         match self.encoding {
             Encoding::Utf8 => self.title(),
             other => format!("{} \u{2014} {}", self.title(), other.label()),
@@ -354,6 +410,9 @@ impl Buffer {
             None => format!("untitled {}", self.untitled_number),
         };
         let name = if self.conflict { format!("{name} \u{26a0}") } else { name };
+        if self.huge.is_some() {
+            return format!("{name} \u{1f512}");
+        }
         if self.dirty {
             format!("{name} \u{25cf}")
         } else {
@@ -440,6 +499,7 @@ enum PaletteCommand {
     QuickAddNext,
     SelectAllOccurrences,
     SplitSelectionIntoLines,
+    OpenInEditorAnyway,
     Quit,
 }
 
@@ -467,6 +527,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Edit: Convert Indentation to Spaces", "", PaletteCommand::ConvertIndentToSpaces),
     ("Edit: Convert Indentation to Tabs", "", PaletteCommand::ConvertIndentToTabs),
     ("File: Reopen with Encoding...", "", PaletteCommand::ReopenWithEncoding),
+    ("File: Open in Editor Anyway", "", PaletteCommand::OpenInEditorAnyway),
     ("View: Next Change", "ctrl-.", PaletteCommand::NextChange),
     ("View: Previous Change", "ctrl-,", PaletteCommand::PreviousChange),
     ("View: Toggle Distraction Free", "ctrl-cmd-shift-f", PaletteCommand::ToggleDistractionFree),
@@ -1108,6 +1169,8 @@ struct Settings {
     auto_complete: bool,
     parallel_parse: bool,
     theme_file: Option<PathBuf>,
+    /// Files this size or larger open in the read-only viewer; 0 turns the viewer off.
+    large_file_threshold_mb: u64,
 }
 
 impl Default for Settings {
@@ -1131,11 +1194,12 @@ impl Default for Settings {
             auto_complete: true,
             parallel_parse: true,
             theme_file: None,
+            large_file_threshold_mb: 16,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\"\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -1209,6 +1273,9 @@ impl Settings {
         }
         if let Some(theme) = value["theme"].as_str().filter(|theme| !editor_only && matches!(*theme, "light" | "dark" | "system")) {
             settings.theme = theme.to_owned();
+        }
+        if !editor_only && let Some(megabytes) = value["large_file_threshold_mb"].as_u64() {
+            settings.large_file_threshold_mb = megabytes;
         }
         if !editor_only {
             for (key, field) in [
@@ -1463,9 +1530,7 @@ impl Nanosub {
                 .unwrap_or(true)
         });
         this.settings.apply_theme(window, cx);
-        this.session_enabled = std::env::var_os("NANOSUB_SELFTEST").is_none()
-            && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none()
-            && std::env::var_os("NANOSUB_BENCH_TYPE").is_none();
+        this.session_enabled = !automation_running();
         if this.session_enabled && this.settings.hot_exit {
             this.restore_session(window, cx);
             cx.spawn(async move |this, cx| {
@@ -1483,7 +1548,7 @@ impl Nanosub {
             })
             .detach();
         }
-        if std::env::var_os("NANOSUB_BENCH_SCROLL").is_none() {
+        if std::env::var_os("NANOSUB_BENCH_SCROLL").is_none() && std::env::var_os("NANOSUB_BENCH_HUGE_SWEEP").is_none() {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -1519,6 +1584,9 @@ impl Nanosub {
         }
         if std::env::var_os("NANOSUB_SELFTEST").is_some() {
             this.start_self_test(window, cx);
+        }
+        if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
+            println!("tabs at start: {}", this.summary());
         }
         this
     }
@@ -1573,6 +1641,9 @@ impl Nanosub {
                 let Some(index) = this.buffers.iter().position(|buffer| buffer.editor == *editor) else {
                     return;
                 };
+                if this.buffers[index].huge.is_some() {
+                    return; // the placeholder of a viewer tab: never dirty, never saved
+                }
                 if !this.buffers[index].dirty {
                     this.buffers[index].dirty = true;
                     if index == this.active {
@@ -1613,10 +1684,134 @@ impl Nanosub {
             detected_indent,
             untitled_number,
             dirty: false,
+            huge: None,
             _subscription: subscription,
             _observation: observation,
         });
         self.activate(self.buffers.len() - 1, window, cx);
+    }
+
+    /// Files of at least this many bytes open in the viewer; None when the viewer is off.
+    fn huge_threshold(&self) -> Option<u64> {
+        let megabytes = self.settings.large_file_threshold_mb;
+        (megabytes > 0).then(|| megabytes.saturating_mul(1024 * 1024))
+    }
+
+    /// Whether `path` is a regular file large enough for the viewer.
+    fn should_view(&self, path: &Path) -> bool {
+        let Some(threshold) = self.huge_threshold() else {
+            return false;
+        };
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() >= threshold)
+    }
+
+    /// A tab for `path` in the read-only, memory-mapped viewer. Its `editor` is an empty
+    /// placeholder that is never shown; every path that reads or writes buffer text checks
+    /// `huge` first.
+    fn make_huge_buffer(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Result<Buffer, String> {
+        let text = paged::PagedText::open(&path).map_err(|error| error.to_string())?;
+        let settings = self.settings_for(Some(&path));
+        let view = cx.new(|cx| {
+            let mut view = huge::HugeView::new(text, window, cx);
+            view.set_text_settings(settings.font_family.clone(), settings.font_size, settings.tab_size, cx);
+            if std::env::var_os("NANOSUB_STOCK_HL").is_none() {
+                view.set_language(language_for(&path), cx);
+            }
+            view
+        });
+        let editor = cx.new(|cx| EditorState::new(window, cx));
+        let subscription = cx.subscribe_in(&editor, window, |_, _, _: &InputEvent, _, _| {});
+        let observation = cx.observe(&view, |_, _, cx| cx.notify());
+        Ok(Buffer {
+            editor,
+            stamp: disk_stamp(&path),
+            path: Some(path),
+            encoding: Encoding::Utf8,
+            line_ending: "",
+            detected_indent: None,
+            base_text: None,
+            marks: None,
+            settings,
+            conflict: false,
+            untitled_number: 0,
+            dirty: false,
+            huge: Some(view),
+            _subscription: subscription,
+            _observation: observation,
+        })
+    }
+
+    fn open_huge(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match self.make_huge_buffer(path.clone(), window, cx) {
+            Ok(buffer) => {
+                self.buffers.push(buffer);
+                self.activate(self.buffers.len() - 1, window, cx);
+            }
+            Err(detail) => {
+                let message = format!("Could not open {}", path.display());
+                show_error(window, &message, &detail, cx);
+            }
+        }
+    }
+
+    /// Tells the user that a viewer tab cannot be changed or saved.
+    fn refuse_read_only(&self, operation: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("NANOSUB_SELFTEST").is_some() {
+            println!("selftest read-only refusal: {operation}");
+        }
+        show_error(window, &format!("{operation}: read-only large file"), READ_ONLY_MESSAGE, cx);
+    }
+
+    fn active_is_huge(&self) -> bool {
+        self.buffers.get(self.active).is_some_and(|buffer| buffer.huge.is_some())
+    }
+
+    /// File: Open in Editor Anyway: replaces the active viewer tab with the normal editor,
+    /// after a warning when the file is large enough for that to hurt.
+    fn open_in_editor_anyway(&mut self, _: &OpenInEditorAnyway, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.buffers.get(self.active).filter(|buffer| buffer.huge.is_some()).and_then(|buffer| buffer.path.clone()) else {
+            show_error(window, "This tab is already in the normal editor", "File: Open in Editor Anyway only applies to files shown in the large-file viewer.", cx);
+            return;
+        };
+        let size = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        if size <= EDITOR_ANYWAY_CONFIRM_BYTES {
+            self.reopen_in_editor(&path, window, cx);
+            return;
+        }
+        let message = format!("Open {} in the editor?", path.display());
+        let detail = format!(
+            "The editor keeps the whole file in memory, about 9 bytes for every byte of text: roughly {:.1} GB for this {:.0} MB file. Opening can take a long time.",
+            size as f64 * 9.0 / 1e9,
+            size as f64 / (1024.0 * 1024.0)
+        );
+        let receiver = window.prompt(PromptLevel::Warning, &message, Some(&detail), &["Open in Editor", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if receiver.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| this.reopen_in_editor(&path, window, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn reopen_in_editor(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.buffers.iter().position(|buffer| buffer.huge.is_some() && buffer.path.as_deref() == Some(path)) else {
+            return;
+        };
+        let (text, encoding) = match std::fs::read(path).map_err(|error| error.to_string()).and_then(decode) {
+            Ok(decoded) => decoded,
+            Err(detail) => {
+                let message = format!("Could not open {}", path.display());
+                show_error(window, &message, &detail, cx);
+                return;
+            }
+        };
+        self.buffers.remove(index);
+        self.new_buffer(Some(path.to_path_buf()), text, encoding, window, cx);
+        if let Some(buffer) = self.buffers.pop() {
+            let index = index.min(self.buffers.len());
+            self.buffers.insert(index, buffer);
+            self.activate(index, window, cx);
+        }
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1630,8 +1825,13 @@ impl Nanosub {
             self.recent_paths.insert(0, path);
             self.recent_paths.truncate(50);
         }
-        let editor = self.buffers[index].editor.clone();
-        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        if let Some(view) = self.buffers[index].huge.clone() {
+            let handle = view.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            let editor = self.buffers[index].editor.clone();
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
         window.set_window_title(&self.buffers[index].window_title());
         cx.notify();
     }
@@ -1687,6 +1887,10 @@ impl Nanosub {
                 self.activate(index, window, cx);
                 continue;
             }
+            if self.should_view(&path) {
+                self.open_huge(path, window, cx);
+                continue;
+            }
             match std::fs::read(&path)
                 .map_err(|error| error.to_string())
                 .and_then(decode)
@@ -1733,6 +1937,10 @@ impl Nanosub {
         let Some(buffer) = self.buffers.get(self.active) else {
             return;
         };
+        if buffer.huge.is_some() {
+            self.refuse_read_only(if force_prompt { "Save As" } else { "Save" }, window, cx);
+            return;
+        }
         let editor = buffer.editor.clone();
         match (&buffer.path, force_prompt) {
             (Some(path), false) => {
@@ -1812,6 +2020,11 @@ impl Nanosub {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The one place that writes a tab to disk: a viewer tab's placeholder is never written.
+        if self.buffers.iter().any(|buffer| buffer.editor == editor && buffer.huge.is_some()) {
+            self.refuse_read_only("Save", window, cx);
+            return;
+        }
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let open_elsewhere = self
             .buffers
@@ -1993,6 +2206,16 @@ impl Nanosub {
             .buffers
             .iter()
             .filter_map(|buffer| {
+                if buffer.huge.is_some() {
+                    // By path only, never text: restored in the viewer from the file on disk.
+                    return Some(serde_json::json!({
+                        "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                        "encoding": buffer.encoding.key(),
+                        "untitled_number": 0,
+                        "dirty": false,
+                        "huge": true,
+                    }));
+                }
                 let state = buffer.editor.read(cx);
                 let text = state.value();
                 if buffer.path.is_none() && !buffer.dirty && text.is_empty() {
@@ -2044,6 +2267,17 @@ impl Nanosub {
         for (position, entry) in entries.iter().enumerate() {
             let path = entry["path"].as_str().map(PathBuf::from);
             let dirty = entry["dirty"].as_bool().unwrap_or(false);
+            if entry["text"].is_null()
+                && let Some(path) = &path
+                && self.should_view(path)
+            {
+                let before = self.buffers.len();
+                self.open_huge(path.clone(), window, cx);
+                if self.buffers.len() > before {
+                    restored_indexes.push((position, before));
+                }
+                continue;
+            }
             let (text, encoding) = match (entry["text"].as_str(), &path) {
                 (Some(text), _) => (
                     text.to_owned(),
@@ -2061,6 +2295,7 @@ impl Nanosub {
                 continue;
             }
             if dirty && let Some(path) = self.buffers[before].path.clone()
+                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() <= diff::MAX_DIFF_BYTES as u64)
                 && let Ok((on_disk, _)) = std::fs::read(&path).map_err(|e| e.to_string()).and_then(decode)
             {
                 self.set_base_text(before, &on_disk, window, cx);
@@ -2198,6 +2433,10 @@ impl Nanosub {
     }
 
     fn convert_line_endings(&mut self, crlf: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_huge() {
+            self.refuse_read_only("Convert Line Endings", window, cx);
+            return;
+        }
         let Some(buffer) = self.buffers.get_mut(self.active) else {
             return;
         };
@@ -2215,6 +2454,10 @@ impl Nanosub {
     }
 
     fn convert_indentation_command(&mut self, to_tabs: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_huge() {
+            self.refuse_read_only("Convert Indentation", window, cx);
+            return;
+        }
         let Some(buffer) = self.buffers.get_mut(self.active) else {
             return;
         };
@@ -2252,6 +2495,25 @@ impl Nanosub {
             };
             let now = disk_stamp(&path);
             if now == self.buffers[index].stamp {
+                continue;
+            }
+            if let Some(view) = self.buffers[index].huge.clone() {
+                // Remap; the placeholder editor is never filled.
+                view.update(cx, |view, cx| view.check_disk(cx));
+                self.buffers[index].stamp = now;
+                changed = true;
+                continue;
+            }
+            if !self.buffers[index].dirty && self.should_view(&path) {
+                // A clean tab whose file grew past the threshold: show it in the viewer
+                // instead of reading it all into the editor.
+                if let Ok(buffer) = self.make_huge_buffer(path.clone(), window, cx) {
+                    self.buffers[index] = buffer;
+                    if index == self.active {
+                        self.activate(index, window, cx);
+                    }
+                    changed = true;
+                }
                 continue;
             }
             if self.buffers[index].dirty {
@@ -2298,6 +2560,10 @@ impl Nanosub {
         let Some(buffer) = self.buffers.get(self.active) else {
             return;
         };
+        if buffer.huge.is_some() {
+            self.refuse_read_only("Reopen with Encoding", window, cx);
+            return;
+        }
         let Some(path) = buffer.path.clone() else {
             show_error(window, "This tab has no file", "Save it first, then reopen it with another encoding.", cx);
             return;
@@ -2343,6 +2609,13 @@ impl Nanosub {
         self.settings.apply_theme(window, cx);
         for index in 0..self.buffers.len() {
             let settings = self.settings_for(self.buffers[index].path.as_deref());
+            if let Some(view) = self.buffers[index].huge.clone() {
+                view.update(cx, |view, cx| {
+                    view.set_text_settings(settings.font_family.clone(), settings.font_size, settings.tab_size, cx)
+                });
+                self.buffers[index].settings = settings;
+                continue;
+            }
             let detected = self.buffers[index]
                 .detected_indent
                 .filter(|_| settings.detect_indentation);
@@ -3010,6 +3283,7 @@ impl Nanosub {
                     PaletteCommand::NextBuildError => self.jump_to_build_error(true, window, cx),
                     PaletteCommand::PreviousBuildError => self.jump_to_build_error(false, window, cx),
                     PaletteCommand::CloseBuildOutput => self.close_build_output(&CloseBuildOutput, window, cx),
+                    PaletteCommand::OpenInEditorAnyway => self.open_in_editor_anyway(&OpenInEditorAnyway, window, cx),
                     PaletteCommand::NextChange => self.jump_to_change(true, window, cx),
                     PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
@@ -3069,6 +3343,10 @@ impl Nanosub {
         let Some(buffer) = self.buffers.get(self.active) else {
             return;
         };
+        if let Some(view) = buffer.huge.clone() {
+            view.update(cx, |view, cx| view.goto_line(u64::from(line), cx));
+            return;
+        }
         buffer.editor.update(cx, |editor, cx| {
             let position = CursorPosition::new(line.saturating_sub(1), column.saturating_sub(1));
             editor.set_cursor_position(position, window, cx);
@@ -3132,6 +3410,55 @@ impl Nanosub {
                 .ok();
             cx.background_executor().timer(step).await;
             report("after open", &this, cx);
+            if std::env::var_os("NANOSUB_SELFTEST_HUGE_GUARDS").is_some() {
+                // Every command that could change or write a file, run on each viewer tab:
+                // each must be refused and leave the file on disk untouched.
+                this.update_in(cx, |this, window, cx| {
+                    let viewer_tabs: Vec<usize> = (0..this.buffers.len()).filter(|index| this.buffers[*index].huge.is_some()).collect();
+                    for index in viewer_tabs {
+                        this.activate(index, window, cx);
+                        this.save(&Save, window, cx);
+                        this.save_as(&SaveAs, window, cx);
+                        this.convert_line_endings(false, window, cx);
+                        this.convert_line_endings(true, window, cx);
+                        this.convert_indentation_command(false, window, cx);
+                        this.convert_indentation_command(true, window, cx);
+                        this.reopen_with_encoding(Encoding::Utf16Le, window, cx);
+                        this.jump_to("1000", window, cx);
+                        let editor = this.buffers[index].editor.clone();
+                        editor.update(cx, |editor, cx| editor.insert("typed into the placeholder", window, cx));
+                        let path = this.buffers[index].path.clone();
+                        if let Some(path) = path {
+                            this.write_buffer(editor, path, window, cx);
+                        }
+                        println!("selftest viewer tab {index}: dirty={}", this.buffers[index].dirty);
+                    }
+                    if std::env::var_os("NANOSUB_SESSION_FILE").is_some() {
+                        println!("selftest session save: {:?}", this.save_session(cx));
+                    }
+                })
+                .ok();
+                report("after the read-only guards", &this, cx);
+            }
+            if std::env::var_os("NANOSUB_SELFTEST_EDITOR_ANYWAY").is_some() {
+                // File: Open in Editor Anyway on the first viewer tab (small enough that it
+                // does not ask): the tab must come back in the editor with the whole file.
+                this.update_in(cx, |this, window, cx| {
+                    if let Some(index) = this.buffers.iter().position(|buffer| buffer.huge.is_some()) {
+                        this.activate(index, window, cx);
+                        this.open_in_editor_anyway(&OpenInEditorAnyway, window, cx);
+                        let buffer = &this.buffers[this.active];
+                        println!(
+                            "selftest open in editor anyway: viewer={} editor holds {} bytes, file has {} bytes",
+                            buffer.huge.is_some(),
+                            buffer.editor.read(cx).value().len(),
+                            buffer.path.as_deref().and_then(|path| std::fs::metadata(path).ok()).map_or(0, |metadata| metadata.len())
+                        );
+                    }
+                })
+                .ok();
+                report("after open in editor anyway", &this, cx);
+            }
             if std::env::var_os("NANOSUB_SELFTEST_SAVE_ALL").is_some() {
                 this.update_in(cx, |this, window, cx| {
                     let targets: Vec<(Entity<EditorState>, PathBuf)> = this
@@ -3217,18 +3544,29 @@ impl Render for Nanosub {
             bench.last_frame = Some(now);
             if bench.frame_milliseconds.len() >= BENCH_FRAMES {
                 bench.report();
+                if self.active_is_huge() {
+                    println!("after the scroll bench: {}", memory_report());
+                }
                 cx.quit();
             } else if let Some(buffer) = self.buffers.get(self.active) {
-                buffer
-                    .editor
-                    .update(cx, |editor, cx| editor.scroll_by_y_f64(-BENCH_SCROLL_PIXELS, cx));
+                if let Some(view) = buffer.huge.clone() {
+                    view.update(cx, |view, cx| view.bench_scroll(BENCH_SCROLL_PIXELS as f32, cx));
+                } else {
+                    buffer
+                        .editor
+                        .update(cx, |editor, cx| editor.scroll_by_y_f64(-BENCH_SCROLL_PIXELS, cx));
+                }
                 window.request_animation_frame();
             }
         }
 
+        let active_is_huge = self.active_is_huge();
         if let Some(type_bench) = &mut self.type_bench {
             let now = Instant::now();
-            if now < type_bench.start_at {
+            if active_is_huge {
+                println!("type bench: not available in the read-only large-file viewer");
+                cx.quit();
+            } else if now < type_bench.start_at {
                 window.request_animation_frame();
             } else if let Some(buffer) = self.buffers.get(self.active) {
                 if let Some(last) = type_bench.last_frame {
@@ -3293,6 +3631,9 @@ impl Render for Nanosub {
             .buffers
             .get(self.active)
             .map(|buffer| {
+                if let Some(view) = &buffer.huge {
+                    return div().size_full().child(view.clone()).into_any_element();
+                }
                 let mut editor = Editor::new(&buffer.editor).h(relative(1.0)).bordered(false);
                 if let Some(size) = buffer.settings.font_size {
                     editor = editor.text_size(px(size));
@@ -3300,10 +3641,31 @@ impl Render for Nanosub {
                 if let Some(family) = &buffer.settings.font_family {
                     editor = editor.font_family(family.clone());
                 }
-                editor
+                editor.into_any_element()
             });
 
         let status_bar = self.buffers.get(self.active).map(|buffer| {
+            if let Some(view) = &buffer.huge {
+                let view = view.read(cx);
+                let left = match &self.branch {
+                    Some(branch) => format!("{}    {branch}", view.status()),
+                    None => view.status(),
+                };
+                return div()
+                    .flex()
+                    .flex_none()
+                    .justify_between()
+                    .px(px(10.0))
+                    .h(px(22.0))
+                    .items_center()
+                    .text_size(px(12.0))
+                    .text_color(cx.theme().muted_foreground)
+                    .bg(cx.theme().tab_bar)
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(left)
+                    .child(format!("{}    Read-only", view.encoding_label()));
+            }
             let state = buffer.editor.read(cx);
             let position = state.cursor_position();
             let selected = state.selected_text().len_chars();
@@ -3667,6 +4029,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::close_build_output))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))
+            .on_action(cx.listener(Self::open_in_editor_anyway))
             .on_action(cx.listener(Self::quit))
             .children((!distraction_free).then_some(tab_bar))
             .child(
@@ -3744,9 +4107,7 @@ fn socket_path() -> Option<PathBuf> {
 /// Whether this process may talk to, or become, the single running instance. The self-test and
 /// the scroll benchmark never do, so they cannot hijack or be hijacked by a real session.
 fn single_instance_enabled() -> bool {
-    std::env::var_os("NANOSUB_SELFTEST").is_none()
-        && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none()
-        && std::env::var_os("NANOSUB_BENCH_TYPE").is_none()
+    !automation_running()
 }
 
 /// A request from another nanosub process. `waiter` is kept open until every file named in a
@@ -3828,6 +4189,7 @@ fn start_listener() -> Option<std::sync::mpsc::Receiver<Incoming>> {
 }
 
 fn main() {
+    PROCESS_START.get_or_init(Instant::now);
     let mut wait = false;
     let mut requests = Vec::new();
     let current_dir = std::env::current_dir().unwrap_or_default();
@@ -3901,6 +4263,7 @@ fn main() {
             KeyBinding::new("ctrl-,", PreviousChange, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
+        cx.bind_keys(huge::key_bindings());
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             let incoming = incoming.lock().ok().and_then(|mut guard| guard.take());
             cx.new(|cx| Nanosub::new(requests.clone(), wait, incoming, window, cx))

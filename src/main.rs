@@ -2,6 +2,7 @@ mod build;
 mod complete;
 mod diff;
 mod highlight;
+mod symbols;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +52,7 @@ actions!(
         NextBuildError,
         PreviousBuildError,
         CloseBuildOutput,
+        GotoSymbol,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -372,6 +374,7 @@ struct Nanosub {
     /// Counts the two-second checks, to run slower work every few of them.
     tick: u32,
     build: Option<BuildRun>,
+    pending_symbols: Option<(PathBuf, Vec<symbols::Symbol>)>,
     sidebar_width: f32,
     sidebar_resizing: bool,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
@@ -391,6 +394,7 @@ enum PaletteMode {
     Replace,
     Encodings,
     Builds,
+    Symbols,
 }
 
 #[derive(Clone, Copy)]
@@ -425,6 +429,7 @@ enum PaletteCommand {
     NextBuildError,
     PreviousBuildError,
     CloseBuildOutput,
+    GotoSymbol,
     Quit,
 }
 
@@ -440,6 +445,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("View: Move Tab Right", "ctrl-shift-pagedown", PaletteCommand::MoveTabRight),
     ("Goto: Line...", "ctrl-g", PaletteCommand::GotoLine),
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
+    ("Goto: Symbol...", "cmd-r", PaletteCommand::GotoSymbol),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
     ("Find: Replace in Project...", "cmd-shift-h", PaletteCommand::ReplaceInProject),
     ("File: Reopen Closed Tab", "cmd-shift-t", PaletteCommand::ReopenClosedTab),
@@ -1400,6 +1406,7 @@ impl Nanosub {
             distraction_free: false,
             tick: 0,
             build: None,
+            pending_symbols: None,
             sidebar_width: 240.0,
             sidebar_resizing: false,
             recent_paths: Vec::new(),
@@ -2541,6 +2548,31 @@ impl Nanosub {
         }
     }
 
+    /// Finds the definitions in the active file on a background thread, then opens the list.
+    fn goto_symbol(&mut self, _: &GotoSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        let Some(path) = buffer.path.clone() else {
+            show_error(window, "Save the file first", "Goto Symbol needs a file name to know the language.", cx);
+            return;
+        };
+        let language = buffer.editor.read(cx).language_name().to_string();
+        let text = buffer.editor.read(cx).value().to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let symbols = cx
+                .background_executor()
+                .spawn(async move { symbols::extract(&language, &text) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.pending_symbols = Some((path, symbols));
+                this.open_palette(PaletteMode::Symbols, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn choose_build(&mut self, _: &ChooseBuild, window: &mut Window, cx: &mut Context<Self>) {
         self.open_palette(PaletteMode::Builds, window, cx);
     }
@@ -2594,7 +2626,9 @@ impl Nanosub {
             .get(self.active)
             .and_then(|buffer| buffer.path.as_deref());
         let (root, files) = match mode {
-            PaletteMode::Commands | PaletteMode::Encodings | PaletteMode::Builds => (None, Vec::new()),
+            PaletteMode::Commands | PaletteMode::Encodings | PaletteMode::Builds | PaletteMode::Symbols => {
+                (None, Vec::new())
+            }
             _ => match project_root(active_file) {
                 Some(root) => {
                     let mut files = project_files(&root);
@@ -2638,6 +2672,25 @@ impl Nanosub {
                     target: PaletteTarget::Encoding(*encoding),
                 })
                 .collect(),
+            PaletteMode::Symbols => {
+                let (path, symbols) = self.pending_symbols.take().unwrap_or_default();
+                if symbols.is_empty() {
+                    vec![PaletteItem {
+                        label: "No symbols found".to_owned(),
+                        hint: String::new(),
+                        target: PaletteTarget::Message,
+                    }]
+                } else {
+                    symbols
+                        .into_iter()
+                        .map(|symbol| PaletteItem {
+                            label: symbol.name,
+                            hint: format!("{}  :{}", symbol.kind, symbol.line + 1),
+                            target: PaletteTarget::File(path.clone(), Some(symbol.line as u32 + 1)),
+                        })
+                        .collect()
+                }
+            }
             PaletteMode::Builds => {
                 let (root, systems) = self.build_systems();
                 systems
@@ -2656,6 +2709,7 @@ impl Nanosub {
             PaletteMode::Commands => "Run command",
             PaletteMode::Encodings => "Reopen the file with encoding",
             PaletteMode::Builds => "Run a build system",
+            PaletteMode::Symbols => "Go to symbol",
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
         };
@@ -2828,6 +2882,7 @@ impl Nanosub {
                     PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
                     PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
                     PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
+                    PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
                     PaletteCommand::RunBuild => self.run_build(&RunBuild, window, cx),
                     PaletteCommand::ChooseBuild => self.open_palette(PaletteMode::Builds, window, cx),
                     PaletteCommand::CancelBuild => self.cancel_build(&CancelBuild, window, cx),
@@ -3479,6 +3534,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::replace_in_project))
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::toggle_distraction_free))
+            .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(Self::run_build))
             .on_action(cx.listener(Self::choose_build))
             .on_action(cx.listener(Self::cancel_build))
@@ -3709,6 +3765,7 @@ fn main() {
             KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
             KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),
+            KeyBinding::new("cmd-r", GotoSymbol, None),
             KeyBinding::new("cmd-b", RunBuild, None),
             KeyBinding::new("cmd-shift-b", ChooseBuild, None),
             KeyBinding::new("f4", NextBuildError, None),

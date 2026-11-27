@@ -35,7 +35,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Git | status badges, branch name, diff against index or HEAD | branch name, sidebar badges | partial (no diff against git) |
 | Incremental diff | gutter markers, next/previous change, hunk view and revert | none | none |
 | Completions and snippets | word and index completions, snippets with tab stops | word completion from the current file | partial (no snippets, no project index) |
-| Indexing, Goto Definition and Symbol | background symbol index | none | none (large) |
+| Indexing, Goto Definition and Symbol | background symbol index | Goto Symbol in the active file (`cmd-r`) | partial (no project index, no Goto Definition) |
 | Build systems | `.sublime-build`, `file_regex`, output panel | `build_systems` in the project file, defaults, output panel, F4 | partial (no variants, no save-before-build) |
 | Distraction free | centered, no chrome | centred column, no chrome (`ctrl-cmd-shift-f`) | partial |
 | Vintage mode | vi subset | none | none (large) |

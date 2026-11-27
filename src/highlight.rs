@@ -447,6 +447,15 @@ fn parse_fresh(syntax: &'static SyntaxReference, text: &str, offset: usize, skip
     spans
 }
 
+/// The grammar for a language name or file extension (shared with the symbol finder).
+pub fn syntax_for(language: &str) -> Option<&'static SyntaxReference> {
+    find_syntax(language)
+}
+
+pub fn syntax_set() -> &'static SyntaxSet {
+    &SYNTAXES
+}
+
 fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
     SYNTAXES
         .find_syntax_by_token(language)

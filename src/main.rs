@@ -29,6 +29,10 @@ actions!(
         OpenSettings,
         ReplaceInProject,
         ReopenClosedTab,
+        ConvertLineEndingsLf,
+        ConvertLineEndingsCrlf,
+        ConvertIndentToSpaces,
+        ConvertIndentToTabs,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -152,6 +156,7 @@ struct Buffer {
     path: Option<PathBuf>,
     encoding: Encoding,
     line_ending: &'static str,
+    detected_indent: Option<(usize, bool)>,
     untitled_number: usize,
     dirty: bool,
     _subscription: Subscription,
@@ -222,6 +227,10 @@ enum PaletteCommand {
     OpenSettings,
     ReplaceInProject,
     ReopenClosedTab,
+    ConvertLineEndingsLf,
+    ConvertLineEndingsCrlf,
+    ConvertIndentToSpaces,
+    ConvertIndentToTabs,
     Quit,
 }
 
@@ -240,6 +249,10 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
     ("Find: Replace in Project...", "cmd-shift-h", PaletteCommand::ReplaceInProject),
     ("File: Reopen Closed Tab", "cmd-shift-t", PaletteCommand::ReopenClosedTab),
+    ("Edit: Convert Line Endings to LF", "", PaletteCommand::ConvertLineEndingsLf),
+    ("Edit: Convert Line Endings to CRLF", "", PaletteCommand::ConvertLineEndingsCrlf),
+    ("Edit: Convert Indentation to Spaces", "", PaletteCommand::ConvertIndentToSpaces),
+    ("Edit: Convert Indentation to Tabs", "", PaletteCommand::ConvertIndentToTabs),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
@@ -620,6 +633,8 @@ struct Settings {
     ensure_newline_at_eof_on_save: bool,
     hot_exit: bool,
     sidebar_on_right: bool,
+    default_line_ending: &'static str,
+    detect_indentation: bool,
 }
 
 impl Default for Settings {
@@ -637,11 +652,13 @@ impl Default for Settings {
             ensure_newline_at_eof_on_save: false,
             hot_exit: true,
             sidebar_on_right: false,
+            default_line_ending: "LF",
+            detect_indentation: true,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"default_line_ending\": \"lf\"\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -686,10 +703,16 @@ impl Settings {
             ("ensure_newline_at_eof_on_save", &mut settings.ensure_newline_at_eof_on_save),
             ("hot_exit", &mut settings.hot_exit),
             ("sidebar_on_right", &mut settings.sidebar_on_right),
+            ("detect_indentation", &mut settings.detect_indentation),
         ] {
             if let Some(flag) = value[key].as_bool() {
                 *field = flag;
             }
+        }
+        match value["default_line_ending"].as_str() {
+            Some("crlf") => settings.default_line_ending = "CRLF",
+            Some("lf") => settings.default_line_ending = "LF",
+            _ => {}
         }
         if let Some(theme) = value["theme"].as_str().filter(|theme| matches!(*theme, "light" | "dark" | "system")) {
             settings.theme = theme.to_owned();
@@ -705,15 +728,16 @@ impl Settings {
         }
     }
 
-    fn apply(&self, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+    fn apply(
+        &self,
+        editor: &Entity<EditorState>,
+        detected: Option<(usize, bool)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (tab_size, hard_tabs) = detected.unwrap_or((self.tab_size, !self.translate_tabs_to_spaces));
         editor.update(cx, |editor, cx| {
-            editor.set_tab_size(
-                TabSize {
-                    tab_size: self.tab_size,
-                    hard_tabs: !self.translate_tabs_to_spaces,
-                },
-                cx,
-            );
+            editor.set_tab_size(TabSize { tab_size, hard_tabs }, cx);
             editor.set_soft_wrap(self.word_wrap, window, cx);
             editor.set_line_number(self.line_numbers, window, cx);
             editor.set_show_whitespaces(self.show_whitespace, window, cx);
@@ -753,6 +777,62 @@ fn trim_trailing_white_space(text: &str) -> String {
         };
         out.push_str(content.trim_end_matches([' ', '\t']));
         out.push_str(ending);
+    }
+    out
+}
+
+/// Guesses the indentation of a file from its first 1,000 lines: tabs when more lines start
+/// with a tab than with a space, otherwise the most common step between the indentation of
+/// consecutive indented lines (2, 3, 4 or 8 spaces). None when there is nothing to go on.
+fn detect_indentation(text: &str) -> Option<(usize, bool)> {
+    let (mut tab_lines, mut space_lines) = (0usize, 0usize);
+    let mut steps = [0usize; 9];
+    let mut previous = 0usize;
+    for line in text.lines().take(1000) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            tab_lines += 1;
+            previous = 0;
+            continue;
+        }
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        if spaces > 0 {
+            space_lines += 1;
+            let step = spaces.abs_diff(previous);
+            if (2..=8).contains(&step) {
+                steps[step] += 1;
+            }
+        }
+        previous = spaces;
+    }
+    if tab_lines > space_lines {
+        return Some((4, true));
+    }
+    let (best, count) = [2usize, 3, 4, 8]
+        .into_iter()
+        .map(|step| (step, steps[step]))
+        .max_by_key(|(step, count)| (*count, usize::MAX - *step))?;
+    (count > 0).then_some((best, false))
+}
+
+fn convert_indentation(text: &str, tab_size: usize, to_tabs: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw in text.split_inclusive('\n') {
+        let content_start = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let (indent, rest) = raw.split_at(content_start);
+        let mut columns = 0usize;
+        for character in indent.chars() {
+            columns += if character == '\t' { tab_size - columns % tab_size } else { 1 };
+        }
+        if to_tabs {
+            out.push_str(&"\t".repeat(columns / tab_size));
+            out.push_str(&" ".repeat(columns % tab_size));
+        } else {
+            out.push_str(&" ".repeat(columns));
+        }
+        out.push_str(rest);
     }
     out
 }
@@ -859,7 +939,16 @@ impl Nanosub {
             .as_deref()
             .map(language_for)
             .unwrap_or_else(|| "plaintext".to_owned());
-        let line_ending = line_ending_label(&text);
+        let line_ending = if text.is_empty() {
+            self.settings.default_line_ending
+        } else {
+            line_ending_label(&text)
+        };
+        let detected_indent = if self.settings.detect_indentation {
+            detect_indentation(&text)
+        } else {
+            None
+        };
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).language(language);
             state.set_value(text, window, cx);
@@ -881,7 +970,7 @@ impl Nanosub {
                 }
             },
         );
-        self.settings.apply(&editor, window, cx);
+        self.settings.apply(&editor, detected_indent, window, cx);
         let observation = cx.observe(&editor, |_, _, cx| cx.notify());
         let untitled_number = if path.is_none() {
             let number = self.next_untitled_number;
@@ -895,6 +984,7 @@ impl Nanosub {
             path,
             encoding,
             line_ending,
+            detected_indent,
             untitled_number,
             dirty: false,
             _subscription: subscription,
@@ -1068,9 +1158,14 @@ impl Nanosub {
         if settings_path().and_then(|path| std::fs::canonicalize(path).ok()).as_deref() == Some(canonical.as_path()) {
             self.settings = Settings::load();
             self.settings.apply_theme(window, cx);
-            let editors: Vec<_> = self.buffers.iter().map(|buffer| buffer.editor.clone()).collect();
-            for editor in editors {
-                self.settings.apply(&editor, window, cx);
+            let editors: Vec<_> = self
+                .buffers
+                .iter()
+                .map(|buffer| (buffer.editor.clone(), buffer.detected_indent))
+                .collect();
+            for (editor, detected) in editors {
+                let detected = detected.filter(|_| self.settings.detect_indentation);
+                self.settings.apply(&editor, detected, window, cx);
             }
             cx.notify();
         }
@@ -1353,6 +1448,42 @@ impl Nanosub {
         drop(window.prompt(PromptLevel::Info, &message, Some(detail.as_str()), &["OK"], cx));
     }
 
+    fn convert_line_endings(&mut self, crlf: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        let text = editor.read(cx).value().to_string().replace("\r\n", "\n");
+        let text = if crlf { text.replace('\n', "\r\n") } else { text };
+        buffer.line_ending = if crlf { "CRLF" } else { "LF" };
+        buffer.dirty = true;
+        let cursor = editor.read(cx).cursor_position();
+        editor.update(cx, |editor, cx| {
+            editor.set_value(text, window, cx);
+            editor.set_cursor_position(cursor, window, cx);
+        });
+        self.activate(self.active, window, cx);
+    }
+
+    fn convert_indentation_command(&mut self, to_tabs: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get_mut(self.active) else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        let tab_size = buffer.detected_indent.map_or(self.settings.tab_size, |(size, _)| size);
+        let text = editor.read(cx).value().to_string();
+        let converted = convert_indentation(&text, tab_size, to_tabs);
+        if converted != text {
+            buffer.dirty = true;
+            let cursor = editor.read(cx).cursor_position();
+            editor.update(cx, |editor, cx| {
+                editor.set_value(converted, window, cx);
+                editor.set_cursor_position(cursor, window, cx);
+            });
+        }
+        self.activate(self.active, window, cx);
+    }
+
     fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(path) = self.closed_paths.pop() {
             let already_open = self
@@ -1580,6 +1711,10 @@ impl Nanosub {
                     PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
                     PaletteCommand::ReplaceInProject => self.replace_in_project(&ReplaceInProject, window, cx),
                     PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(&ReopenClosedTab, window, cx),
+                    PaletteCommand::ConvertLineEndingsLf => self.convert_line_endings(false, window, cx),
+                    PaletteCommand::ConvertLineEndingsCrlf => self.convert_line_endings(true, window, cx),
+                    PaletteCommand::ConvertIndentToSpaces => self.convert_indentation_command(false, window, cx),
+                    PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }

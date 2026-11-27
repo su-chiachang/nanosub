@@ -239,6 +239,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
 
 enum PaletteTarget {
     File(PathBuf, Option<u32>),
+    Message,
     Command(PaletteCommand),
 }
 
@@ -350,7 +351,29 @@ const MAX_SEARCH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Case-insensitive substring search over the project's files. Files over 2 MB or that are not
 /// valid UTF-8 are skipped, and the scan stops after 64 MB or 200 hits.
 fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteItem> {
-    let needle = query.to_lowercase();
+    // "re:pattern" is a regular expression (case-insensitive); anything else is plain text.
+    let matcher: Result<Box<dyn Fn(&str) -> bool>, String> = match query.strip_prefix("re:") {
+        Some(pattern) => regex::Regex::new(&format!("(?i){pattern}"))
+            .map(|regex| Box::new(move |line: &str| regex.is_match(line)) as Box<dyn Fn(&str) -> bool>)
+            .map_err(|error| {
+                let text = error.to_string();
+                text.lines().last().unwrap_or("invalid pattern").to_owned()
+            }),
+        None => {
+            let needle = query.to_lowercase();
+            Ok(Box::new(move |line: &str| line.to_lowercase().contains(&needle)))
+        }
+    };
+    let matcher = match matcher {
+        Ok(matcher) => matcher,
+        Err(message) => {
+            return vec![PaletteItem {
+                label: format!("Invalid regular expression: {message}"),
+                hint: String::new(),
+                target: PaletteTarget::Message,
+            }];
+        }
+    };
     let mut results = Vec::new();
     let mut scanned = 0u64;
     'files: for relative in files {
@@ -369,7 +392,7 @@ fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteIte
             continue;
         };
         for (index, line) in text.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
+            if matcher(line) {
                 let snippet: String = line.trim().chars().take(70).collect();
                 results.push(PaletteItem {
                     label: format!("{}:{}", relative.display(), index + 1),
@@ -1156,7 +1179,7 @@ impl Nanosub {
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
             PaletteMode::Commands => "Run command",
-            PaletteMode::Search => "Find in project (case-insensitive text)",
+            PaletteMode::Search => "Find in project (text, or re:regex)",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
@@ -1199,7 +1222,7 @@ impl Nanosub {
     fn refilter(palette: &mut Palette) {
         if palette.mode == PaletteMode::Search {
             palette.items = match (&palette.root, palette.query.trim()) {
-                (Some(root), query) if query.chars().count() >= 2 => {
+                (Some(root), query) if query.chars().count() >= 2 && query != "re:" => {
                     search_project(root, &palette.files, query)
                 }
                 _ => Vec::new(),
@@ -1269,6 +1292,7 @@ impl Nanosub {
                     self.jump_to(&line, window, cx);
                 }
             }
+            Some(PaletteTarget::Message) => self.activate(self.active, window, cx),
             Some(PaletteTarget::Command(command)) => {
                 self.activate(self.active, window, cx);
                 match command {

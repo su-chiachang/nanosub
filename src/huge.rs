@@ -270,8 +270,9 @@ impl HugeView {
         const MAX_WINDOW: u64 = 256 * 1024;
         let covers = |window: &Range<u64>| window.start <= visible.start && visible.end <= window.end;
         let ready = self.colours.as_ref().is_some_and(|(window, _)| covers(window));
-        let pending = self.colour_job.as_ref().is_some_and(|(window, _)| covers(window));
-        if !ready && !pending && let Some(language) = self.language.clone() {
+        // One parse at a time: while the view jumps around, a parse for a window that is no
+        // longer on screen finishes first, then the next render asks for the current one.
+        if !ready && self.colour_job.is_none() && let Some(language) = self.language.clone() {
             let start = self.text.line_start(visible.start.saturating_sub(BEFORE));
             let start = if start + 2 * BEFORE < visible.start { visible.start } else { start };
             let end = self.text.next_line(visible.end + AFTER).unwrap_or(self.text.len()).max(start);

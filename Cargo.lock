@@ -4167,6 +4167,7 @@ dependencies = [
 name = "nanosub"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "gpui-kit",
  "regex",
  "serde_json",

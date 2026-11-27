@@ -33,6 +33,7 @@ actions!(
         ConvertLineEndingsCrlf,
         ConvertIndentToSpaces,
         ConvertIndentToTabs,
+        ReopenWithEncoding,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -72,14 +73,39 @@ enum Encoding {
     Utf8,
     Utf16Le,
     Utf16Be,
+    Legacy(&'static encoding_rs::Encoding),
 }
 
+/// Used for files that are not valid UTF-8 and carry no UTF-16 mark. Every byte maps to a
+/// character and back, so opening and saving such a file never changes its bytes.
+const FALLBACK_ENCODING: &encoding_rs::Encoding = encoding_rs::WINDOWS_1252;
+
+/// What "Reopen with Encoding" offers.
+const ENCODING_CHOICES: &[(&str, Encoding)] = &[
+    ("UTF-8", Encoding::Utf8),
+    ("UTF-16 LE", Encoding::Utf16Le),
+    ("UTF-16 BE", Encoding::Utf16Be),
+    ("Western (Windows 1252)", Encoding::Legacy(encoding_rs::WINDOWS_1252)),
+    ("Western (ISO 8859-1)", Encoding::Legacy(encoding_rs::WINDOWS_1252)),
+    ("Central European (Windows 1250)", Encoding::Legacy(encoding_rs::WINDOWS_1250)),
+    ("Cyrillic (Windows 1251)", Encoding::Legacy(encoding_rs::WINDOWS_1251)),
+    ("Cyrillic (KOI8-R)", Encoding::Legacy(encoding_rs::KOI8_R)),
+    ("Greek (Windows 1253)", Encoding::Legacy(encoding_rs::WINDOWS_1253)),
+    ("Chinese Simplified (GBK)", Encoding::Legacy(encoding_rs::GBK)),
+    ("Chinese Simplified (GB18030)", Encoding::Legacy(encoding_rs::GB18030)),
+    ("Chinese Traditional (Big5)", Encoding::Legacy(encoding_rs::BIG5)),
+    ("Japanese (Shift JIS)", Encoding::Legacy(encoding_rs::SHIFT_JIS)),
+    ("Japanese (EUC-JP)", Encoding::Legacy(encoding_rs::EUC_JP)),
+    ("Korean (EUC-KR)", Encoding::Legacy(encoding_rs::EUC_KR)),
+];
+
 impl Encoding {
-    fn key(self) -> &'static str {
+    fn key(self) -> String {
         match self {
-            Encoding::Utf8 => "utf8",
-            Encoding::Utf16Le => "utf16le",
-            Encoding::Utf16Be => "utf16be",
+            Encoding::Utf8 => "utf8".to_owned(),
+            Encoding::Utf16Le => "utf16le".to_owned(),
+            Encoding::Utf16Be => "utf16be".to_owned(),
+            Encoding::Legacy(encoding) => encoding.name().to_owned(),
         }
     }
 
@@ -87,17 +113,96 @@ impl Encoding {
         match key {
             "utf16le" => Encoding::Utf16Le,
             "utf16be" => Encoding::Utf16Be,
-            _ => Encoding::Utf8,
+            "utf8" => Encoding::Utf8,
+            other => encoding_rs::Encoding::for_label(other.as_bytes())
+                .map_or(Encoding::Utf8, Encoding::Legacy),
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Encoding::Utf8 => "UTF-8",
-            Encoding::Utf16Le => "UTF-16 LE",
-            Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Utf8 => "UTF-8".to_owned(),
+            Encoding::Utf16Le => "UTF-16 LE".to_owned(),
+            Encoding::Utf16Be => "UTF-16 BE".to_owned(),
+            Encoding::Legacy(encoding) => encoding.name().to_owned(),
         }
     }
+}
+
+/// UTF-16 is recognised by its byte order mark only, and the mark is written back on save.
+/// A UTF-8 byte order mark stays in the text as U+FEFF so it round-trips untouched. Bytes that
+/// are not valid UTF-8 are read with the fallback encoding.
+fn decode(bytes: Vec<u8>) -> Result<(String, Encoding), String> {
+    let (encoding, body) = match bytes.as_slice() {
+        [0xff, 0xfe, rest @ ..] => (Encoding::Utf16Le, rest),
+        [0xfe, 0xff, rest @ ..] => (Encoding::Utf16Be, rest),
+        _ => {
+            return match String::from_utf8(bytes) {
+                Ok(text) => Ok((text, Encoding::Utf8)),
+                Err(error) => {
+                    let bytes = error.into_bytes();
+                    decode_as(&bytes, Encoding::Legacy(FALLBACK_ENCODING))
+                        .map(|text| (text, Encoding::Legacy(FALLBACK_ENCODING)))
+                }
+            };
+        }
+    };
+    decode_utf16(body, encoding).map(|text| (text, encoding))
+}
+
+fn decode_utf16(body: &[u8], encoding: Encoding) -> Result<String, String> {
+    if body.len() % 2 != 0 {
+        return Err("The file has a UTF-16 byte order mark but an odd number of bytes.".to_owned());
+    }
+    let units = body.chunks_exact(2).map(|pair| match encoding {
+        Encoding::Utf16Le => u16::from_le_bytes([pair[0], pair[1]]),
+        _ => u16::from_be_bytes([pair[0], pair[1]]),
+    });
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|error| format!("Invalid UTF-16: {error}"))
+}
+
+/// Strict decoding with a chosen encoding: malformed input is an error, never U+FFFD.
+fn decode_as(bytes: &[u8], encoding: Encoding) -> Result<String, String> {
+    match encoding {
+        Encoding::Utf8 => String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string()),
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let body = match (encoding, bytes) {
+                (Encoding::Utf16Le, [0xff, 0xfe, rest @ ..]) | (Encoding::Utf16Be, [0xfe, 0xff, rest @ ..]) => rest,
+                _ => bytes,
+            };
+            decode_utf16(body, encoding)
+        }
+        Encoding::Legacy(legacy) => legacy
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .map(|text| text.into_owned())
+            .ok_or_else(|| format!("Some bytes are not valid {}.", legacy.name())),
+    }
+}
+
+fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, String> {
+    Ok(match encoding {
+        Encoding::Utf8 => text.as_bytes().to_vec(),
+        Encoding::Utf16Le => [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect(),
+        Encoding::Utf16Be => [0xfe, 0xff]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect(),
+        Encoding::Legacy(legacy) => {
+            let (bytes, _, had_errors) = legacy.encode(text);
+            if had_errors {
+                return Err(format!(
+                    "Some characters cannot be written in {}. Nothing was saved.",
+                    legacy.name()
+                ));
+            }
+            bytes.into_owned()
+        }
+    })
 }
 
 fn line_ending_label(text: &str) -> &'static str {
@@ -109,45 +214,6 @@ fn line_ending_label(text: &str) -> &'static str {
         (true, false, false) => "CRLF",
         (false, false, true) => "CR",
         _ => "Mixed",
-    }
-}
-
-/// UTF-16 is recognised by its byte order mark only, and the mark is written back on save.
-/// A UTF-8 byte order mark stays in the text as U+FEFF so it round-trips untouched.
-fn decode(bytes: Vec<u8>) -> Result<(String, Encoding), String> {
-    let (encoding, body) = match bytes.as_slice() {
-        [0xff, 0xfe, rest @ ..] => (Encoding::Utf16Le, rest),
-        [0xfe, 0xff, rest @ ..] => (Encoding::Utf16Be, rest),
-        _ => {
-            return String::from_utf8(bytes)
-                .map(|text| (text, Encoding::Utf8))
-                .map_err(|error| format!("{error}. Only UTF-8 and UTF-16 with a byte order mark can be opened."));
-        }
-    };
-    if body.len() % 2 != 0 {
-        return Err("The file has a UTF-16 byte order mark but an odd number of bytes.".to_owned());
-    }
-    let units = body.chunks_exact(2).map(|pair| match encoding {
-        Encoding::Utf16Le => u16::from_le_bytes([pair[0], pair[1]]),
-        _ => u16::from_be_bytes([pair[0], pair[1]]),
-    });
-    let text = char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .map_err(|error| format!("Invalid UTF-16: {error}"))?;
-    Ok((text, encoding))
-}
-
-fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
-    match encoding {
-        Encoding::Utf8 => text.as_bytes().to_vec(),
-        Encoding::Utf16Le => [0xff, 0xfe]
-            .into_iter()
-            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
-            .collect(),
-        Encoding::Utf16Be => [0xfe, 0xff]
-            .into_iter()
-            .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
-            .collect(),
     }
 }
 
@@ -221,6 +287,7 @@ enum PaletteMode {
     Commands,
     Search,
     Replace,
+    Encodings,
 }
 
 #[derive(Clone, Copy)]
@@ -245,6 +312,7 @@ enum PaletteCommand {
     ConvertLineEndingsCrlf,
     ConvertIndentToSpaces,
     ConvertIndentToTabs,
+    ReopenWithEncoding,
     Quit,
 }
 
@@ -267,6 +335,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Edit: Convert Line Endings to CRLF", "", PaletteCommand::ConvertLineEndingsCrlf),
     ("Edit: Convert Indentation to Spaces", "", PaletteCommand::ConvertIndentToSpaces),
     ("Edit: Convert Indentation to Tabs", "", PaletteCommand::ConvertIndentToTabs),
+    ("File: Reopen with Encoding...", "", PaletteCommand::ReopenWithEncoding),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
@@ -276,6 +345,7 @@ enum PaletteTarget {
     File(PathBuf, Option<u32>),
     Message,
     ApplyReplace,
+    Encoding(Encoding),
     Command(PaletteCommand),
 }
 
@@ -1267,7 +1337,15 @@ impl Nanosub {
                 editor.set_cursor_position(cursor, window, cx);
             });
         }
-        if let Err(error) = std::fs::write(&path, encode(&text, encoding)) {
+        let bytes = match encode(&text, encoding) {
+            Ok(bytes) => bytes,
+            Err(detail) => {
+                let message = format!("Could not save {}", path.display());
+                show_error(window, &message, &detail, cx);
+                return;
+            }
+        };
+        if let Err(error) = std::fs::write(&path, bytes) {
             let message = format!("Could not save {}", path.display());
             let detail = error.to_string();
             show_error(window, &message, &detail, cx);
@@ -1652,6 +1730,40 @@ impl Nanosub {
         }
     }
 
+    /// Reads the active tab's file again with the chosen encoding. Refused while the tab has
+    /// unsaved changes, so nothing typed is thrown away.
+    fn reopen_with_encoding(&mut self, encoding: Encoding, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        let Some(path) = buffer.path.clone() else {
+            show_error(window, "This tab has no file", "Save it first, then reopen it with another encoding.", cx);
+            return;
+        };
+        if buffer.dirty {
+            show_error(window, "This tab has unsaved changes", "Save or discard them first; reopening reads the file from disk.", cx);
+            return;
+        }
+        let decoded = std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| decode_as(&bytes, encoding));
+        let text = match decoded {
+            Ok(text) => text,
+            Err(detail) => {
+                let message = format!("Could not read {} as {}", path.display(), encoding.label());
+                show_error(window, &message, &detail, cx);
+                return;
+            }
+        };
+        let buffer = &mut self.buffers[self.active];
+        buffer.encoding = encoding;
+        buffer.line_ending = line_ending_label(&text);
+        buffer.stamp = disk_stamp(&path);
+        let editor = buffer.editor.clone();
+        editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+        self.activate(self.active, window, cx);
+    }
+
     fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(path) = self.closed_paths.pop() {
             let already_open = self
@@ -1688,7 +1800,7 @@ impl Nanosub {
             .get(self.active)
             .and_then(|buffer| buffer.path.as_deref());
         let (root, files) = match mode {
-            PaletteMode::Commands => (None, Vec::new()),
+            PaletteMode::Commands | PaletteMode::Encodings => (None, Vec::new()),
             _ => match project_root(active_file) {
                 Some(root) => {
                     let mut files = list_files(&root);
@@ -1724,11 +1836,20 @@ impl Nanosub {
                     })
                 })
                 .collect(),
+            PaletteMode::Encodings => ENCODING_CHOICES
+                .iter()
+                .map(|(label, encoding)| PaletteItem {
+                    label: (*label).to_owned(),
+                    hint: encoding.label(),
+                    target: PaletteTarget::Encoding(*encoding),
+                })
+                .collect(),
             PaletteMode::Search | PaletteMode::Replace => Vec::new(),
         };
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
             PaletteMode::Commands => "Run command",
+            PaletteMode::Encodings => "Reopen the file with encoding",
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
         };
@@ -1864,6 +1985,10 @@ impl Nanosub {
                 }
             }
             Some(PaletteTarget::Message) => self.activate(self.active, window, cx),
+            Some(PaletteTarget::Encoding(encoding)) => {
+                self.activate(self.active, window, cx);
+                self.reopen_with_encoding(*encoding, window, cx);
+            }
             Some(PaletteTarget::ApplyReplace) => {
                 self.activate(self.active, window, cx);
                 self.apply_replace(&palette.plan, window, cx);
@@ -1891,6 +2016,7 @@ impl Nanosub {
                     PaletteCommand::ConvertLineEndingsCrlf => self.convert_line_endings(true, window, cx),
                     PaletteCommand::ConvertIndentToSpaces => self.convert_indentation_command(false, window, cx),
                     PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
+                    PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }
@@ -2479,14 +2605,37 @@ mod tests {
     fn encodings_round_trip() {
         let (text, encoding) = decode(vec![0xff, 0xfe, b'h', 0, 0x3d, 0xd8, 0x80, 0xdc]).unwrap();
         assert_eq!((text.as_str(), encoding), ("h\u{1f480}", Encoding::Utf16Le));
-        assert_eq!(encode(&text, encoding), vec![0xff, 0xfe, b'h', 0, 0x3d, 0xd8, 0x80, 0xdc]);
+        assert_eq!(encode(&text, encoding).unwrap(), vec![0xff, 0xfe, b'h', 0, 0x3d, 0xd8, 0x80, 0xdc]);
         let (text, encoding) = decode(vec![0xfe, 0xff, 0, b'h']).unwrap();
         assert_eq!((text.as_str(), encoding), ("h", Encoding::Utf16Be));
-        assert!(decode(vec![b'a', 0xff]).is_err());
+        // Not UTF-8 and no UTF-16 mark: read with the fallback and written back unchanged.
+        let raw = vec![b'a', 0xff, 0x81, b'z'];
+        let (text, encoding) = decode(raw.clone()).unwrap();
+        assert_eq!(encoding, Encoding::Legacy(FALLBACK_ENCODING));
+        assert_eq!(encode(&text, encoding).unwrap(), raw);
         assert!(decode(vec![0xff, 0xfe, 1]).is_err());
         let (text, encoding) = decode(vec![0xef, 0xbb, 0xbf, b'x']).unwrap();
         assert_eq!(encoding, Encoding::Utf8);
-        assert_eq!(encode(&text, encoding), vec![0xef, 0xbb, 0xbf, b'x']);
+        assert_eq!(encode(&text, encoding).unwrap(), vec![0xef, 0xbb, 0xbf, b'x']);
+    }
+
+    #[core::prelude::v1::test]
+    fn legacy_encodings_decode_strictly_and_refuse_unencodable_text() {
+        let gbk = Encoding::Legacy(encoding_rs::GBK);
+        let bytes = encode("\u{4e2d}\u{6587}", gbk).unwrap();
+        assert_eq!(bytes, vec![0xd6, 0xd0, 0xce, 0xc4]);
+        assert_eq!(decode_as(&bytes, gbk).unwrap(), "\u{4e2d}\u{6587}");
+        let sjis = Encoding::Legacy(encoding_rs::SHIFT_JIS);
+        assert_eq!(decode_as(&encode("\u{65e5}\u{672c}", sjis).unwrap(), sjis).unwrap(), "\u{65e5}\u{672c}");
+        // Malformed bytes are an error, never U+FFFD.
+        assert!(decode_as(&[0xff, 0xff], Encoding::Utf8).is_err());
+        assert!(decode_as(&[0x81, 0x20], sjis).is_err());
+        // Characters the encoding cannot hold stop the save instead of becoming "?".
+        assert!(encode("\u{1f480}", Encoding::Legacy(encoding_rs::WINDOWS_1252)).is_err());
+        // Keys round trip, including the labels encoding_rs knows.
+        assert_eq!(Encoding::from_key(&gbk.key()), gbk);
+        assert_eq!(Encoding::from_key("latin1"), Encoding::Legacy(encoding_rs::WINDOWS_1252));
+        assert_eq!(Encoding::from_key("utf16be"), Encoding::Utf16Be);
     }
 
     #[core::prelude::v1::test]

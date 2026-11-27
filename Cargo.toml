@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1.0.105"
 encoding_rs = "0.8.44"
 gpui-kit = { version = "0.11.0", features = ["syntect"] }
+libc = "0.2"
 lsp-types = "0.97"
 memchr = "2.8.3"
 memmap2 = "0.9.12"

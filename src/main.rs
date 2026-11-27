@@ -41,6 +41,7 @@ actions!(
         ToggleSidebar,
         OpenSettings,
         OpenKeyBindings,
+        FindInLargeFile,
         ReplaceInProject,
         ReopenClosedTab,
         ConvertLineEndingsLf,
@@ -482,6 +483,7 @@ enum PaletteCommand {
     ToggleSidebar,
     OpenSettings,
     OpenKeyBindings,
+    FindInLargeFile,
     ReplaceInProject,
     ReopenClosedTab,
     ConvertLineEndingsLf,
@@ -550,6 +552,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Preferences: Open Key Bindings", "", PaletteCommand::OpenKeyBindings),
+    ("Find: In Large File", "cmd-f", PaletteCommand::FindInLargeFile),
     ("Quit", "cmd-q", PaletteCommand::Quit),
 ];
 
@@ -2451,6 +2454,12 @@ impl Nanosub {
             PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
             PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
             PaletteCommand::OpenKeyBindings => self.open_key_bindings(&OpenKeyBindings, window, cx),
+            PaletteCommand::FindInLargeFile => {
+                // The viewer listens for its own Find action; the palette has closed, so it has focus.
+                if self.active_is_huge() {
+                    window.dispatch_action(Box::new(huge::Find), cx);
+                }
+            }
             PaletteCommand::ReplaceInProject => self.replace_in_project(&ReplaceInProject, window, cx),
             PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(&ReopenClosedTab, window, cx),
             PaletteCommand::ConvertLineEndingsLf => self.convert_line_endings(false, window, cx),

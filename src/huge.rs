@@ -53,6 +53,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("right", ScrollRight, context),
         KeyBinding::new("cmd-f", Find, context),
         KeyBinding::new("cmd-g", FindNext, context),
+        KeyBinding::new("f3", FindNext, context),
+        KeyBinding::new("shift-f3", FindPrevious, context),
         KeyBinding::new("cmd-shift-g", FindPrevious, context),
         KeyBinding::new("cmd-c", CopySelection, context),
     ]

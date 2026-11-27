@@ -53,6 +53,8 @@ const PROVISIONAL_MAX_BYTES: usize = 48 * 1024;
 /// Text parsed before and after the visible range, so a construct that began just above it
 /// (a comment, a string) is usually still known.
 const PROVISIONAL_CONTEXT: usize = 4 * 1024;
+/// How many 10 ms waits a parallel parse allows for the theme lookup.
+const THEME_WAITS: u32 = 100;
 /// Texts at least this large get their first parse spread over several threads.
 const PARALLEL_MIN_BYTES: usize = 512 * 1024;
 /// Segments per thread a parallel first parse cuts the text into; threads take them from a
@@ -87,6 +89,10 @@ fn name_index(scope: Scope) -> Option<u8> {
 /// Whether names the theme draws in the default style may be left out of the stored spans.
 /// Off when the user supplies a colour scheme, which may colour any name.
 pub static SKIP_UNSTYLED_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether a large file's first parse may use several threads (setting `parallel_parse`). It is
+/// about five times faster and keeps roughly 35 MB more memory afterwards (measured on a 10 MB file).
+pub static PARALLEL_PARSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// A colour span in 12 bytes, relative to the start of its interval.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -533,7 +539,14 @@ impl ParallelConfig {
         Self {
             threads,
             segments: threads * PARALLEL_SEGMENTS_PER_THREAD,
-            min_bytes: PARALLEL_MIN_BYTES,
+            // `NANOSUB_NO_PARALLEL=1` keeps the single-threaded first parse (for comparisons).
+            min_bytes: if std::env::var_os("NANOSUB_NO_PARALLEL").is_some()
+                || !PARALLEL_PARSE.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                usize::MAX
+            } else {
+                PARALLEL_MIN_BYTES
+            },
             snap_window: SNAP_WINDOW,
         }
     }
@@ -816,6 +829,8 @@ struct Shared {
     text: Rope,
     /// Bumped whenever `text` changes, so a parse of a snapshot knows whether it still applies.
     version: u64,
+    /// How many times a parallel parse has waited for the theme lookup.
+    theme_waits: u32,
 }
 
 /// A parallel first parse running on a snapshot of the text, without the lock.
@@ -845,6 +860,22 @@ impl Shared {
             model.step(&*text, Instant::now() + Duration::from_millis(2));
         }
         !model.finished()
+    }
+
+    /// Whether a parallel job should wait a moment for the theme lookup that decides which
+    /// names are stored (the first paint does it). Starting earlier would store every name,
+    /// then throw half away, and the allocator keeps those freed pages (about 50 MB for a
+    /// 10 MB file). Gives up after about a second, for an editor that is never painted.
+    fn awaiting_theme(&mut self, config: &ParallelConfig) -> bool {
+        let skipping = SKIP_UNSTYLED_NAMES.load(std::sync::atomic::Ordering::Relaxed);
+        if !skipping || self.model.skip_probed || self.theme_waits >= THEME_WAITS {
+            return false;
+        }
+        if !self.model.wants_parallel(self.text.len(), config) {
+            return false;
+        }
+        self.theme_waits += 1;
+        true
     }
 
     /// A snapshot to parse in parallel, when that is worth it now.
@@ -911,6 +942,7 @@ pub fn factory() -> InputHighlighterFactory {
                 language: language.to_owned().into(),
                 syntax,
                 shared: Arc::new(Mutex::new(Shared {
+                    theme_waits: 0,
                     model: Model::new(syntax),
                     text: Rope::new(),
                     version: 0,
@@ -941,10 +973,21 @@ fn spawn_worker(shared: &Arc<Mutex<Shared>>, config: ParallelConfig) -> Thread {
                 let Some(shared) = weak.upgrade() else {
                     return;
                 };
-                let job = match shared.lock() {
-                    Ok(mut guard) => guard.parallel_job(&config),
+                let (job, waiting) = match shared.lock() {
+                    Ok(mut guard) => {
+                        if guard.awaiting_theme(&config) {
+                            (None, true)
+                        } else {
+                            (guard.parallel_job(&config), false)
+                        }
+                    }
                     Err(_) => return,
                 };
+                if waiting {
+                    drop(shared);
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 if let Some(job) = job {
                     drop(shared); // closing the file must not wait for the parse
                     let result = run_parallel(&job, &weak, &config);
@@ -1751,7 +1794,7 @@ mod tests {
     }
 
     fn shared(text: &str) -> Shared {
-        let mut shared = Shared { model: Model::new(syntax()), text: Rope::new(), version: 0 };
+        let mut shared = Shared { model: Model::new(syntax()), text: Rope::new(), version: 0, theme_waits: THEME_WAITS };
         shared.apply(None, &Rope::from_str(text));
         shared
     }

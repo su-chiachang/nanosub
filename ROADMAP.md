@@ -69,4 +69,4 @@ After each phase: rerun the startup, memory and scroll benchmarks and the ten-fi
 
 ## Large-file follow-ups (from the sqlite3.c work)
 
-Done: incremental background highlighter, viewport-first colouring, speed-optimised syntect build (see the README's large-file section). Open: a parallel first parse (about 5x faster, needs replay of preprocessor lines and boundary snapping, and a way to keep `ParseState` `Send`), an upstream fix for the accessibility cost on huge documents, and checks on files over 10 MB.
+Done: incremental background highlighter, viewport-first colouring, speed-optimised syntect build (see the README's large-file section). Done since: a parallel first parse (2.7 s instead of 14 s on sqlite3.c, at about 35 MB more memory; `parallel_parse` setting). Open: an upstream fix for the accessibility cost on huge documents, and checks on files over 10 MB.

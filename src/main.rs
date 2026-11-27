@@ -1106,6 +1106,7 @@ struct Settings {
     detect_indentation: bool,
     mini_diff: bool,
     auto_complete: bool,
+    parallel_parse: bool,
     theme_file: Option<PathBuf>,
 }
 
@@ -1128,12 +1129,13 @@ impl Default for Settings {
             detect_indentation: true,
             mini_diff: true,
             auto_complete: true,
+            parallel_parse: true,
             theme_file: None,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\"\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\"\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -1186,6 +1188,7 @@ impl Settings {
             ("detect_indentation", &mut settings.detect_indentation),
             ("mini_diff", &mut settings.mini_diff),
             ("auto_complete", &mut settings.auto_complete),
+            ("parallel_parse", &mut settings.parallel_parse),
         ] {
             if let Some(flag) = value[key].as_bool() {
                 *field = flag;
@@ -1219,7 +1222,9 @@ impl Settings {
         }
     }
 
+    /// Applies the theme and publishes the settings the highlighter reads as globals.
     fn apply_theme(&self, window: &mut Window, cx: &mut App) {
+        highlight::PARALLEL_PARSE.store(self.parallel_parse, std::sync::atomic::Ordering::Relaxed);
         // A colour scheme file: gpui-component's theme-set JSON (`themes`, each with `mode`,
         // `colors` and `highlight`). A file that cannot be read or parsed is ignored.
         let custom = self

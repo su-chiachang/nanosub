@@ -16,7 +16,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Tab multi-select | several tabs shown split | none | none (needs split panes) |
 | Goto Anything | fuzzy file open, `:line`, symbol and word prefixes, preview, `goto_anything_exclude_gitignore` | fuzzy open, `name:line`, project root by `.git` | partial |
 | Command palette | all commands | 14 commands | partial |
-| Multiple selection | add line above/below (ctrl-shift-up/down), Quick Add Next (cmd-d), Skip, Find All, Split into lines, Undo Selection, Esc to one | gpui-kit's cursor above/below (cmd-alt-up/down) | partial; Sublime's keys and cmd-d family **none** |
+| Multiple selection | add line above/below (ctrl-shift-up/down), Quick Add Next (cmd-d), Skip, Find All, Split into lines, Undo Selection, Esc to one | cmd-alt-up/down, Quick Add Next (cmd-d), Find All (ctrl-cmd-g), Split into lines (cmd-shift-l) | partial (no Skip, no Undo Selection) |
 | Column selection | option-drag | none | none |
 | Find | find bar with regex/case/word/in-selection toggles | gpui-kit find bar (find only, no replace field seen) | partial |
 | Find in files | context lines, side by side, max file size, binary patterns, history | `re:` regex, 200 hits, 2 MB cap, no toggles | partial |

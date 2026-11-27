@@ -2,6 +2,7 @@ mod build;
 mod complete;
 mod diff;
 mod highlight;
+mod multi;
 mod symbols;
 
 use std::path::{Path, PathBuf};
@@ -53,6 +54,9 @@ actions!(
         PreviousBuildError,
         CloseBuildOutput,
         GotoSymbol,
+        QuickAddNext,
+        SelectAllOccurrences,
+        SplitSelectionIntoLines,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -375,6 +379,9 @@ struct Nanosub {
     tick: u32,
     build: Option<BuildRun>,
     pending_symbols: Option<(PathBuf, Vec<symbols::Symbol>)>,
+    /// Quick Add Next: the editor, the selection the run started from (it stays the active
+    /// one) and where the last added occurrence ended.
+    quick_add: Option<(Entity<EditorState>, std::ops::Range<usize>, usize)>,
     sidebar_width: f32,
     sidebar_resizing: bool,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
@@ -430,6 +437,9 @@ enum PaletteCommand {
     PreviousBuildError,
     CloseBuildOutput,
     GotoSymbol,
+    QuickAddNext,
+    SelectAllOccurrences,
+    SplitSelectionIntoLines,
     Quit,
 }
 
@@ -446,6 +456,9 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Line...", "ctrl-g", PaletteCommand::GotoLine),
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Goto: Symbol...", "cmd-r", PaletteCommand::GotoSymbol),
+    ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
+    ("Selection: Select All Occurrences", "ctrl-cmd-g", PaletteCommand::SelectAllOccurrences),
+    ("Selection: Split into Lines", "cmd-shift-l", PaletteCommand::SplitSelectionIntoLines),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
     ("Find: Replace in Project...", "cmd-shift-h", PaletteCommand::ReplaceInProject),
     ("File: Reopen Closed Tab", "cmd-shift-t", PaletteCommand::ReopenClosedTab),
@@ -1430,6 +1443,7 @@ impl Nanosub {
             tick: 0,
             build: None,
             pending_symbols: None,
+            quick_add: None,
             sidebar_width: 240.0,
             sidebar_resizing: false,
             recent_paths: Vec::new(),
@@ -2572,6 +2586,82 @@ impl Nanosub {
     }
 
     /// Finds the definitions in the active file on a background thread, then opens the list.
+    /// Sublime's cmd-d: with nothing selected, selects the word under the cursor; otherwise adds
+    /// the next occurrence of the selected text (wrapping around) as another selection.
+    fn quick_add_next(&mut self, _: &QuickAddNext, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        let previous = self.quick_add.take();
+        let state = editor.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let selected = state.selected_range();
+            if selected.is_empty() {
+                let word = multi::word_range_at(&text, selected.start)?;
+                state.set_selected_range(word.clone(), cx);
+                return Some((word.clone(), word.end));
+            }
+            // Carry on from the last added occurrence while the run's first selection is still
+            // the active one; otherwise start from this selection.
+            let from = match previous {
+                Some((previous_editor, anchor, last_end)) if previous_editor == cx.entity() && anchor == selected => last_end,
+                _ => selected.end,
+            };
+            let next = multi::next_occurrence(&text, &text[selected.clone()], from)?;
+            state.add_selection(next.clone(), cx);
+            Some((selected, next.end))
+        });
+        self.quick_add = state.map(|(anchor, last_end)| (editor, anchor, last_end));
+    }
+
+    /// Sublime's ctrl-cmd-g: selects every occurrence of the selected text (or word).
+    fn select_all_occurrences(&mut self, _: &SelectAllOccurrences, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        buffer.editor.update(cx, |editor, cx| {
+            let text = editor.value().to_string();
+            let mut selected = editor.selected_range();
+            if selected.is_empty() {
+                match multi::word_range_at(&text, selected.start) {
+                    Some(word) => selected = word,
+                    None => return,
+                }
+            }
+            let occurrences = multi::all_occurrences(&text, &text[selected.clone()], 10_000);
+            let mut occurrences = occurrences.into_iter();
+            if let Some(first) = occurrences.next() {
+                editor.set_selected_range(first, cx);
+            }
+            for occurrence in occurrences {
+                editor.add_selection(occurrence, cx);
+            }
+        });
+    }
+
+    /// Sublime's cmd-shift-l: a selection over several lines becomes one cursor at the end of
+    /// each line.
+    fn split_selection_into_lines(&mut self, _: &SplitSelectionIntoLines, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        buffer.editor.update(cx, |editor, cx| {
+            let text = editor.value().to_string();
+            let selected = editor.selected_range();
+            if selected.is_empty() {
+                return;
+            }
+            let mut ends = multi::line_ends_within(&text, selected).into_iter();
+            if let Some(first) = ends.next() {
+                editor.set_selected_range(first..first, cx);
+            }
+            for end in ends {
+                editor.add_selection(end..end, cx);
+            }
+        });
+    }
+
     fn goto_symbol(&mut self, _: &GotoSymbol, window: &mut Window, cx: &mut Context<Self>) {
         let Some(buffer) = self.buffers.get(self.active) else {
             return;
@@ -2906,6 +2996,9 @@ impl Nanosub {
                     PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
                     PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
                     PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
+                    PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
+                    PaletteCommand::SelectAllOccurrences => self.select_all_occurrences(&SelectAllOccurrences, window, cx),
+                    PaletteCommand::SplitSelectionIntoLines => self.split_selection_into_lines(&SplitSelectionIntoLines, window, cx),
                     PaletteCommand::RunBuild => self.run_build(&RunBuild, window, cx),
                     PaletteCommand::ChooseBuild => self.open_palette(PaletteMode::Builds, window, cx),
                     PaletteCommand::CancelBuild => self.cancel_build(&CancelBuild, window, cx),
@@ -3558,6 +3651,9 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::toggle_distraction_free))
             .on_action(cx.listener(Self::goto_symbol))
+            .on_action(cx.listener(Self::quick_add_next))
+            .on_action(cx.listener(Self::select_all_occurrences))
+            .on_action(cx.listener(Self::split_selection_into_lines))
             .on_action(cx.listener(Self::run_build))
             .on_action(cx.listener(Self::choose_build))
             .on_action(cx.listener(Self::cancel_build))
@@ -3789,6 +3885,9 @@ fn main() {
             KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),
             KeyBinding::new("cmd-r", GotoSymbol, None),
+            KeyBinding::new("cmd-d", QuickAddNext, None),
+            KeyBinding::new("ctrl-cmd-g", SelectAllOccurrences, None),
+            KeyBinding::new("cmd-shift-l", SplitSelectionIntoLines, None),
             KeyBinding::new("cmd-b", RunBuild, None),
             KeyBinding::new("cmd-shift-b", ChooseBuild, None),
             KeyBinding::new("f4", NextBuildError, None),

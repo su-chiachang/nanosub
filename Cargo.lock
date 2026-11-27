@@ -4169,6 +4169,8 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "gpui-kit",
+ "memchr",
+ "memmap2",
  "regex",
  "serde_json",
  "similar 3.2.1",

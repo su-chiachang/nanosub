@@ -276,6 +276,8 @@ struct Nanosub {
     closed_paths: Vec<PathBuf>,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
     recent_paths: Vec<PathBuf>,
+    /// `--wait` clients: the files they wait for and the connection to close afterwards.
+    waiters: Vec<(std::collections::HashSet<PathBuf>, std::os::unix::net::UnixStream)>,
     settings: Settings,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
@@ -1002,7 +1004,14 @@ fn language_for(path: &Path) -> String {
 }
 
 impl Nanosub {
-    fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        requests: Vec<OpenRequest>,
+        wait: bool,
+        incoming: Option<std::sync::mpsc::Receiver<Incoming>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _ = wait; // a waiting client only ever forwards; the process that starts the app has no one to tell
         let bench = std::env::var_os("NANOSUB_BENCH_SCROLL").map(|_| ScrollBench {
             last_frame: None,
             frame_milliseconds: Vec::new(),
@@ -1017,6 +1026,7 @@ impl Nanosub {
             sidebar: None,
             closed_paths: Vec::new(),
             recent_paths: Vec::new(),
+            waiters: Vec::new(),
             settings: Settings::load(),
             session_enabled: false,
         };
@@ -1060,7 +1070,23 @@ impl Nanosub {
             })
             .detach();
         }
-        this.open_paths(paths, window, cx);
+        if let Some(incoming) = incoming {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    while let Ok(request) = incoming.try_recv() {
+                        if this
+                            .update_in(cx, |this, window, cx| this.handle_incoming(request, window, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+        this.open_requests(requests, window, cx);
         if this.buffers.is_empty() {
             this.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
         }
@@ -1153,6 +1179,46 @@ impl Nanosub {
         editor.update(cx, |editor, cx| editor.focus(window, cx));
         window.set_window_title(&self.buffers[index].window_title());
         cx.notify();
+    }
+
+    /// Opens files and moves to the requested line and column in each.
+    fn open_requests(&mut self, requests: Vec<OpenRequest>, window: &mut Window, cx: &mut Context<Self>) {
+        for request in requests {
+            self.open_paths(vec![request.path.clone()], window, cx);
+            if let Some(line) = request.line {
+                let target = format!("{line}:{}", request.column.unwrap_or(1));
+                let opened = std::fs::canonicalize(&request.path).unwrap_or(request.path);
+                if self.buffers.get(self.active).and_then(|buffer| buffer.path.as_deref()) == Some(opened.as_path()) {
+                    self.jump_to(&target, window, cx);
+                }
+            }
+        }
+    }
+
+    fn handle_incoming(&mut self, request: Incoming, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted: std::collections::HashSet<PathBuf> = request
+            .files
+            .iter()
+            .map(|file| std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone()))
+            .collect();
+        self.open_requests(request.files, window, cx);
+        cx.activate(true);
+        window.activate_window();
+        if let Some(stream) = request.waiter {
+            if wanted.is_empty() {
+                drop(stream);
+            } else {
+                self.waiters.push((wanted, stream));
+            }
+        }
+    }
+
+    /// Tells `--wait` clients that a file they are waiting for was closed.
+    fn release_waiters(&mut self, closed: &Path) {
+        for (files, _) in &mut self.waiters {
+            files.remove(closed);
+        }
+        self.waiters.retain(|(files, _)| !files.is_empty());
     }
 
     fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1422,6 +1488,7 @@ impl Nanosub {
     fn remove_buffer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let removed = self.buffers.remove(index);
         if let Some(path) = removed.path {
+            self.release_waiters(&path);
             self.closed_paths.push(path);
         }
         if self.buffers.is_empty() {
@@ -2501,8 +2568,165 @@ impl Render for Nanosub {
     }
 }
 
+/// One file named on the command line or sent by another nanosub process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenRequest {
+    path: PathBuf,
+    line: Option<u32>,
+    column: Option<u32>,
+}
+
+/// Splits `path:line` and `path:line:column`. A file whose real name ends in digits after a
+/// colon wins over the suffix reading.
+fn parse_path_arg(argument: &str) -> OpenRequest {
+    let plain = || OpenRequest { path: PathBuf::from(argument), line: None, column: None };
+    if Path::new(argument).exists() {
+        return plain();
+    }
+    let parts: Vec<&str> = argument.rsplitn(3, ':').collect();
+    let number = |text: &str| text.parse::<u32>().ok().filter(|value| *value > 0);
+    match parts.as_slice() {
+        [column, line, path] if number(column).is_some() && number(line).is_some() => OpenRequest {
+            path: PathBuf::from(path),
+            line: number(line),
+            column: number(column),
+        },
+        [line, path, ..] if number(line).is_some() && !path.is_empty() => {
+            // "a:b:12" is a file called "a:b" at line 12; "a:12:x" falls through below.
+            OpenRequest {
+                path: PathBuf::from(argument[..argument.len() - line.len() - 1].to_owned()),
+                line: number(line),
+                column: None,
+            }
+        }
+        _ => plain(),
+    }
+}
+
+/// Unix socket paths are limited to about 104 bytes on macOS, so a long home directory falls
+/// back to the per-user temporary directory (never the shared /tmp, where another user could
+/// create the socket first).
+fn socket_path() -> Option<PathBuf> {
+    let preferred = match std::env::var_os("NANOSUB_SOCKET") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/nanosub/nanosub.sock"),
+    };
+    if preferred.as_os_str().len() <= 100 {
+        return Some(preferred);
+    }
+    Some(std::env::temp_dir().join("nanosub.sock"))
+}
+
+/// Whether this process may talk to, or become, the single running instance. The self-test and
+/// the scroll benchmark never do, so they cannot hijack or be hijacked by a real session.
+fn single_instance_enabled() -> bool {
+    std::env::var_os("NANOSUB_SELFTEST").is_none() && std::env::var_os("NANOSUB_BENCH_SCROLL").is_none()
+}
+
+/// A request from another nanosub process. `waiter` is kept open until every file named in a
+/// `--wait` request has been closed.
+struct Incoming {
+    files: Vec<OpenRequest>,
+    waiter: Option<std::os::unix::net::UnixStream>,
+}
+
+fn forward_to_running_instance(files: &[OpenRequest], wait: bool) -> bool {
+    use std::io::{Read, Write};
+    let Some(path) = socket_path() else {
+        return false;
+    };
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else {
+        return false;
+    };
+    let message = serde_json::json!({
+        "wait": wait,
+        "files": files.iter().map(|file| serde_json::json!({
+            "path": file.path.to_string_lossy(),
+            "line": file.line,
+            "column": file.column,
+        })).collect::<Vec<_>>(),
+    });
+    if writeln!(stream, "{message}").is_err() {
+        return false;
+    }
+    if wait {
+        // The server closes the connection when the last file is closed (or nanosub quits).
+        let mut sink = Vec::new();
+        stream.read_to_end(&mut sink).ok();
+    }
+    true
+}
+
+fn start_listener() -> Option<std::sync::mpsc::Receiver<Incoming>> {
+    use std::io::{BufRead, BufReader};
+    let path = socket_path()?;
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let _ = std::fs::remove_file(&path); // a stale socket from a crashed run
+    let listener = std::os::unix::net::UnixListener::bind(&path).ok()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let Ok(clone) = stream.try_clone() else {
+                    return;
+                };
+                if BufReader::new(clone).read_line(&mut line).is_err() {
+                    return;
+                }
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    return;
+                };
+                let files = value["files"]
+                    .as_array()
+                    .map(|files| {
+                        files
+                            .iter()
+                            .filter_map(|file| {
+                                Some(OpenRequest {
+                                    path: PathBuf::from(file["path"].as_str()?),
+                                    line: file["line"].as_u64().map(|n| n as u32),
+                                    column: file["column"].as_u64().map(|n| n as u32),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let waiter = value["wait"].as_bool().unwrap_or(false).then_some(stream);
+                sender.send(Incoming { files, waiter }).ok();
+            });
+        }
+    });
+    Some(receiver)
+}
+
 fn main() {
-    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut wait = false;
+    let mut requests = Vec::new();
+    let current_dir = std::env::current_dir().unwrap_or_default();
+    for argument in std::env::args_os().skip(1) {
+        match argument.to_str() {
+            Some("-w" | "--wait") => wait = true,
+            Some(text) => {
+                let mut request = parse_path_arg(text);
+                if request.path.is_relative() {
+                    request.path = current_dir.join(&request.path);
+                }
+                requests.push(request);
+            }
+            None => requests.push(OpenRequest { path: PathBuf::from(argument), line: None, column: None }),
+        }
+    }
+    let incoming = if single_instance_enabled() {
+        if forward_to_running_instance(&requests, wait) {
+            return;
+        }
+        start_listener()
+    } else {
+        None
+    };
+    let incoming = std::sync::Arc::new(std::sync::Mutex::new(incoming));
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         cx.on_window_closed(|cx, _| {
@@ -2541,7 +2765,8 @@ fn main() {
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
-            cx.new(|cx| Nanosub::new(paths.clone(), window, cx))
+            let incoming = incoming.lock().ok().and_then(|mut guard| guard.take());
+            cx.new(|cx| Nanosub::new(requests.clone(), wait, incoming, window, cx))
         })
         .expect("failed to open window");
         cx.activate(true);
@@ -2557,6 +2782,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[core::prelude::v1::test]
+    fn path_arguments_carry_line_and_column() {
+        let at = |path: &str, line, column| OpenRequest { path: PathBuf::from(path), line, column };
+        assert_eq!(parse_path_arg("src/main.rs"), at("src/main.rs", None, None));
+        assert_eq!(parse_path_arg("src/main.rs:12"), at("src/main.rs", Some(12), None));
+        assert_eq!(parse_path_arg("src/main.rs:12:5"), at("src/main.rs", Some(12), Some(5)));
+        assert_eq!(parse_path_arg("a:b:7"), at("a:b", Some(7), None));
+        assert_eq!(parse_path_arg("notes:x"), at("notes:x", None, None));
+        assert_eq!(parse_path_arg("f:0"), at("f:0", None, None));
+        // A real file whose name ends in digits after a colon is taken literally.
+        let directory = scratch("colon");
+        let literal = directory.join("log:12");
+        std::fs::write(&literal, "x").unwrap();
+        assert_eq!(parse_path_arg(literal.to_str().unwrap()).line, None);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[core::prelude::v1::test]

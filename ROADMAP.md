@@ -53,7 +53,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 3: robustness. Mostly done:** external change detection (reload when clean, warn and confirm when dirty) and encodings (fallback for non-UTF-8 files, Reopen with Encoding for 15 choices, strict decoding, refusal to save unencodable text) are built and checked. Still open: deleted-file handling in restored sessions, the large-unsaved-file prompt on quit, `open_tabs_after_current`, a `fallback_encoding` setting.
 
-**Phase 4: command line and projects.** A `nanosub path:line:col` launcher that hands the files to a running instance over a local socket, `-w` wait mode, EDITOR use; a `.nanosub-project` file with folders, include/exclude patterns and settings overrides. Exit: `git commit` using nanosub as EDITOR on a scratch repo.
+**Phase 4: command line and projects. Command line done, projects not.** `nanosub file:line:col`, single instance over a Unix socket and `-w` are built; the end-to-end check ran without a screenshot (see the README), so the visual result and release on tab close are unchecked. Still open: `.nanosub-project` (folders, include/exclude patterns, settings overrides), `-n` new window, `-a` add to the project.
 
 **Phase 5: visual and git-aware UX.** Incremental diff against the saved text (gutter markers, next/previous change, revert hunk), branch name in the status bar from `.git/HEAD`, git status badges in the sidebar through the `git` binary, distraction-free mode, resizable sidebar. Exit: edits show markers; a scratch repo shows badges.
 

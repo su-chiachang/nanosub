@@ -6339,7 +6339,7 @@ impl Nanosub {
             }
             {
                 let (check, unpainted) = (check.clone(), unpainted.clone());
-                steps.push(Box::new(move |this, _, _| {
+                steps.push(Box::new(move |this, window, cx| {
                     let strips: Vec<Bounds<Pixels>> = this.minimap_bounds.borrow().values().copied().collect();
                     if strips.is_empty() {
                         unpainted.set(unpainted.get() + 1);
@@ -6360,8 +6360,51 @@ impl Nanosub {
                     let third = panes.size.width.as_f32() / 3.0;
                     check(
                         "each strip ends at its pane's right edge",
-                        (rights[0] - third).abs() < 2.0 && (rights[1] - 2.0 * third).abs() < 2.0,
+                        rights.len() == 2 && (rights[0] - third).abs() < 2.0 && (rights[1] - 2.0 * third).abs() < 2.0,
                         format!("right edges {rights:?}, pane width {third}"),
+                    );
+                    this.toggle_distraction_free(&ToggleDistractionFree, window, cx);
+                }));
+            }
+            {
+                let (check, unpainted) = (check.clone(), unpainted.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    if this.renders == 0 {
+                        unpainted.set(unpainted.get() + 1);
+                    }
+                    check(
+                        "distraction-free mode shows no strip",
+                        this.distraction_free && this.minimap_bounds.borrow().is_empty(),
+                        format!("strips {:?}", this.minimap_bounds.borrow().keys().collect::<Vec<_>>()),
+                    );
+                    this.toggle_distraction_free(&ToggleDistractionFree, window, cx);
+                    // A file of at least 1 MB now opens in the read-only viewer, in group 2.
+                    let big = std::env::var("NANOSUB_SELFTEST_FILES").unwrap_or_default().split(':').filter(|path| !path.is_empty()).nth(1).map(PathBuf::from);
+                    match big {
+                        Some(big) => {
+                            this.settings.large_file_threshold_mb = 1;
+                            this.open_paths(vec![big], window, cx);
+                        }
+                        None => println!("selftest minimap: no second (large) file in NANOSUB_SELFTEST_FILES; viewer step skipped"),
+                    }
+                }));
+            }
+            {
+                let (check, unpainted) = (check.clone(), unpainted.clone());
+                steps.push(Box::new(move |this, _, _| {
+                    let Some(viewer) = this.buffers.iter().find(|buffer| buffer.huge.is_some()).map(|buffer| buffer.id) else {
+                        return;
+                    };
+                    let strips: Vec<u64> = this.minimap_bounds.borrow().keys().copied().collect();
+                    if strips.is_empty() {
+                        unpainted.set(unpainted.get() + 1);
+                        println!("selftest minimap NOT PAINTED: no strip after opening the viewer (renders {})", this.renders);
+                        return;
+                    }
+                    check(
+                        "a large-file viewer tab has no strip; the editor pane beside it keeps its own",
+                        !strips.contains(&viewer) && strips.len() == 1 && this.groups.groups()[1].active == Some(viewer),
+                        format!("strips {strips:?}, viewer tab {viewer}"),
                     );
                 }));
             }

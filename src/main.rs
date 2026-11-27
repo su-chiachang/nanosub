@@ -1,4 +1,5 @@
 mod build;
+mod keymap;
 mod complete;
 mod diff;
 mod highlight;
@@ -39,6 +40,7 @@ actions!(
         FindInProject,
         ToggleSidebar,
         OpenSettings,
+        OpenKeyBindings,
         ReplaceInProject,
         ReopenClosedTab,
         ConvertLineEndingsLf,
@@ -479,6 +481,7 @@ enum PaletteCommand {
     FindInProject,
     ToggleSidebar,
     OpenSettings,
+    OpenKeyBindings,
     ReplaceInProject,
     ReopenClosedTab,
     ConvertLineEndingsLf,
@@ -501,6 +504,13 @@ enum PaletteCommand {
     SplitSelectionIntoLines,
     OpenInEditorAnyway,
     Quit,
+}
+
+/// A command from the table, bound to keys by the user's keymap file.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = nanosub, no_json)]
+struct RunCommand {
+    index: usize,
 }
 
 const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
@@ -539,6 +549,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Build: Close Output", "", PaletteCommand::CloseBuildOutput),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
+    ("Preferences: Open Key Bindings", "", PaletteCommand::OpenKeyBindings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
 ];
 
@@ -1207,6 +1218,45 @@ fn settings_path() -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Library/Application Support/nanosub/settings.json"))
+}
+
+fn keymap_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("NANOSUB_KEYMAP_FILE") {
+        return Some(PathBuf::from(path));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/nanosub/keymap.json"))
+}
+
+const DEFAULT_KEYMAP_JSON: &str = "[\n  // Examples (remove the leading // to use them):\n  // {\"keys\": \"cmd-shift-x\", \"command\": \"File: Save\"},\n  // {\"keys\": \"cmd-s\", \"command\": null}\n]\n";
+
+/// Key bindings from the user's keymap file, added after the built-in ones so they win.
+/// Problems are printed to stderr; the valid bindings still apply.
+fn user_key_bindings() -> Vec<KeyBinding> {
+    let Some(text) = keymap_path().and_then(|path| std::fs::read_to_string(path).ok()) else {
+        return Vec::new();
+    };
+    let titles: Vec<&str> = COMMANDS.iter().map(|(title, _, _)| *title).collect();
+    // gpui wants 'static strings for key bindings; they live as long as the app does anyway.
+    let valid = |keys: &str| {
+        let keys: &'static str = Box::leak(keys.to_owned().into_boxed_str());
+        keys.split_whitespace().all(|key| Keystroke::parse(key).is_ok())
+    };
+    let (entries, errors) = keymap::parse(&text, &titles, &valid);
+    for error in errors {
+        eprintln!("nanosub: keymap.json: {error}");
+    }
+    entries
+        .into_iter()
+        .map(|entry| {
+            let keys: &'static str = Box::leak(entry.keys.into_boxed_str());
+            let context: Option<&'static str> = entry.context.map(|c| &*Box::leak(c.into_boxed_str()));
+            match entry.command {
+                Some(index) => KeyBinding::new(keys, RunCommand { index }, context),
+                None => KeyBinding::new(keys, NoAction, context),
+            }
+        })
+        .collect()
 }
 
 impl Settings {
@@ -2383,6 +2433,68 @@ impl Nanosub {
         .detach();
     }
 
+    /// Runs a command from the table; the palette and custom key bindings both come here.
+    fn run_palette_command(&mut self, command: PaletteCommand, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            PaletteCommand::Open => self.open(&Open, window, cx),
+            PaletteCommand::NewFile => self.new_file(&NewFile, window, cx),
+            PaletteCommand::Save => self.save(&Save, window, cx),
+            PaletteCommand::SaveAs => self.save_as(&SaveAs, window, cx),
+            PaletteCommand::CloseTab => self.close_tab(&CloseTab, window, cx),
+            PaletteCommand::NextTab => self.next_tab(&NextTab, window, cx),
+            PaletteCommand::PreviousTab => self.previous_tab(&PreviousTab, window, cx),
+            PaletteCommand::MoveTabLeft => self.move_tab_left(&MoveTabLeft, window, cx),
+            PaletteCommand::MoveTabRight => self.move_tab_right(&MoveTabRight, window, cx),
+            PaletteCommand::GotoLine => self.goto_line(&GotoLine, window, cx),
+            PaletteCommand::GotoAnything => self.goto_anything(&GotoAnything, window, cx),
+            PaletteCommand::FindInProject => self.find_in_project(&FindInProject, window, cx),
+            PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
+            PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
+            PaletteCommand::OpenKeyBindings => self.open_key_bindings(&OpenKeyBindings, window, cx),
+            PaletteCommand::ReplaceInProject => self.replace_in_project(&ReplaceInProject, window, cx),
+            PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(&ReopenClosedTab, window, cx),
+            PaletteCommand::ConvertLineEndingsLf => self.convert_line_endings(false, window, cx),
+            PaletteCommand::ConvertLineEndingsCrlf => self.convert_line_endings(true, window, cx),
+            PaletteCommand::ConvertIndentToSpaces => self.convert_indentation_command(false, window, cx),
+            PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
+            PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
+            PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
+            PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
+            PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
+            PaletteCommand::SelectAllOccurrences => self.select_all_occurrences(&SelectAllOccurrences, window, cx),
+            PaletteCommand::SplitSelectionIntoLines => self.split_selection_into_lines(&SplitSelectionIntoLines, window, cx),
+            PaletteCommand::RunBuild => self.run_build(&RunBuild, window, cx),
+            PaletteCommand::ChooseBuild => self.open_palette(PaletteMode::Builds, window, cx),
+            PaletteCommand::CancelBuild => self.cancel_build(&CancelBuild, window, cx),
+            PaletteCommand::NextBuildError => self.jump_to_build_error(true, window, cx),
+            PaletteCommand::PreviousBuildError => self.jump_to_build_error(false, window, cx),
+            PaletteCommand::CloseBuildOutput => self.close_build_output(&CloseBuildOutput, window, cx),
+            PaletteCommand::OpenInEditorAnyway => self.open_in_editor_anyway(&OpenInEditorAnyway, window, cx),
+            PaletteCommand::NextChange => self.jump_to_change(true, window, cx),
+            PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
+            PaletteCommand::Quit => self.quit(&Quit, window, cx),
+                }
+    }
+
+    fn open_key_bindings(&mut self, _: &OpenKeyBindings, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = keymap_path() else {
+            return;
+        };
+        if !path.exists() {
+            let created = path
+                .parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .and_then(|_| std::fs::write(&path, DEFAULT_KEYMAP_JSON));
+            if let Err(error) = created {
+                let message = format!("Could not create {}", path.display());
+                show_error(window, &message, &error.to_string(), cx);
+                return;
+            }
+        }
+        self.open_paths(vec![path], window, cx);
+    }
+
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = settings_path() else {
             return;
@@ -3250,44 +3362,7 @@ impl Nanosub {
             }
             Some(PaletteTarget::Command(command)) => {
                 self.activate(self.active, window, cx);
-                match command {
-                    PaletteCommand::Open => self.open(&Open, window, cx),
-                    PaletteCommand::NewFile => self.new_file(&NewFile, window, cx),
-                    PaletteCommand::Save => self.save(&Save, window, cx),
-                    PaletteCommand::SaveAs => self.save_as(&SaveAs, window, cx),
-                    PaletteCommand::CloseTab => self.close_tab(&CloseTab, window, cx),
-                    PaletteCommand::NextTab => self.next_tab(&NextTab, window, cx),
-                    PaletteCommand::PreviousTab => self.previous_tab(&PreviousTab, window, cx),
-                    PaletteCommand::MoveTabLeft => self.move_tab_left(&MoveTabLeft, window, cx),
-                    PaletteCommand::MoveTabRight => self.move_tab_right(&MoveTabRight, window, cx),
-                    PaletteCommand::GotoLine => self.goto_line(&GotoLine, window, cx),
-                    PaletteCommand::GotoAnything => self.goto_anything(&GotoAnything, window, cx),
-                    PaletteCommand::FindInProject => self.find_in_project(&FindInProject, window, cx),
-                    PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
-                    PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
-                    PaletteCommand::ReplaceInProject => self.replace_in_project(&ReplaceInProject, window, cx),
-                    PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(&ReopenClosedTab, window, cx),
-                    PaletteCommand::ConvertLineEndingsLf => self.convert_line_endings(false, window, cx),
-                    PaletteCommand::ConvertLineEndingsCrlf => self.convert_line_endings(true, window, cx),
-                    PaletteCommand::ConvertIndentToSpaces => self.convert_indentation_command(false, window, cx),
-                    PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
-                    PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
-                    PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
-                    PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
-                    PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
-                    PaletteCommand::SelectAllOccurrences => self.select_all_occurrences(&SelectAllOccurrences, window, cx),
-                    PaletteCommand::SplitSelectionIntoLines => self.split_selection_into_lines(&SplitSelectionIntoLines, window, cx),
-                    PaletteCommand::RunBuild => self.run_build(&RunBuild, window, cx),
-                    PaletteCommand::ChooseBuild => self.open_palette(PaletteMode::Builds, window, cx),
-                    PaletteCommand::CancelBuild => self.cancel_build(&CancelBuild, window, cx),
-                    PaletteCommand::NextBuildError => self.jump_to_build_error(true, window, cx),
-                    PaletteCommand::PreviousBuildError => self.jump_to_build_error(false, window, cx),
-                    PaletteCommand::CloseBuildOutput => self.close_build_output(&CloseBuildOutput, window, cx),
-                    PaletteCommand::OpenInEditorAnyway => self.open_in_editor_anyway(&OpenInEditorAnyway, window, cx),
-                    PaletteCommand::NextChange => self.jump_to_change(true, window, cx),
-                    PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
-                    PaletteCommand::Quit => self.quit(&Quit, window, cx),
-                }
+                self.run_palette_command(*command, window, cx);
             }
             None => {
                 // Nothing matched; a bare ":12" still means go to line 12 here.
@@ -4014,6 +4089,12 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::find_in_project))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::open_key_bindings))
+            .on_action(cx.listener(|this, action: &RunCommand, window, cx| {
+                if let Some((_, _, command)) = COMMANDS.get(action.index) {
+                    this.run_palette_command(*command, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::replace_in_project))
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::toggle_distraction_free))
@@ -4263,6 +4344,7 @@ fn main() {
             KeyBinding::new("ctrl-,", PreviousChange, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
+        cx.bind_keys(user_key_bindings());
         cx.bind_keys(huge::key_bindings());
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             let incoming = incoming.lock().ok().and_then(|mut guard| guard.take());

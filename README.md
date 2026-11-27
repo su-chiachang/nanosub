@@ -21,6 +21,7 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | cmd-shift-h | Replace in project (`find => replacement`, preview first) |
 | cmd-shift-f | Find in project (text, or `re:` regex; add `case:` and `word:`; up to 200 matches; Enter opens the match at its line) |
 | cmd-k cmd-b | Toggle the sidebar file tree |
+| ctrl-cmd-shift-f | Toggle distraction-free mode (only a centred column of text) |
 | ctrl-. , ctrl-, | Jump to the next, previous changed block (see Change markers) |
 | cmd-shift-t | Reopen the most recently closed tab |
 | cmd-, | Open the settings file |
@@ -211,3 +212,7 @@ So on this file nanosub opens it faster and keeps typing at full frame rate, but
 ### Where the memory goes (sqlite3.c, RSS after the first parse)
 
 97 MB for a tiny file (the app itself); 179 MB with the 9.6 MB file as plain text, so the editor holds the text and its line data for +82 MB (inside gpui-base; not something this project controls); 241 MB with the first version of the highlighter, so it cost +62 MB; 210 MB now, +31 MB. Two changes made the difference: a colour span is stored in 12 bytes (a start, a length and a name number) instead of 32, and names that the theme draws in the default style (punctuation and the like) are not stored at all. The second is decided from the first theme lookup, so a theme switched later that colours such a name will not show it until the file is reopened; the colours in the screenshots I compared (Python, C) did not change. Eleven tests cover this: every name the parser can produce is in the name table (checked on C, Rust, Python, Markdown, JSON, HTML, shell, YAML, TOML and JavaScript samples), the skipped result is exactly the full result minus those names, and a span is 12 bytes. The first full parse takes the same 12.7 s as before.
+
+## Git branch and distraction-free mode
+
+The status bar shows the git branch of the active file next to the line and column (`Line 1, Column 1    main`): it reads `.git/HEAD` of the nearest work tree, follows a `.git` file that points at the real directory (worktrees, submodules), shows `0123456 (detached)` for a detached head, and re-checks every two seconds, so a checkout in a terminal shows up. `ctrl-cmd-shift-f` (or View: Toggle Distraction Free) hides the tab bar, status bar and sidebar and centres the text in a column at most 900 px wide; pressing it again restores everything. Checked with real input on this repository (branch `main` shown; the toggle hid the chrome and brought it back) and with two unit tests for the branch logic. Not done: git status badges in the sidebar, branch changes made while the file is not the active tab, a configurable width and the other `draw_centered` and `wrap_width` settings of Sublime's distraction-free mode, and remembering the mode between runs.

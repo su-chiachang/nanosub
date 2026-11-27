@@ -42,6 +42,7 @@ actions!(
         ReopenWithEncoding,
         NextChange,
         PreviousChange,
+        ToggleDistractionFree,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -342,6 +343,9 @@ struct Nanosub {
     palette: Option<Palette>,
     sidebar: Option<Sidebar>,
     closed_paths: Vec<PathBuf>,
+    /// The git branch of the active file, shown in the status bar.
+    branch: Option<String>,
+    distraction_free: bool,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
     recent_paths: Vec<PathBuf>,
     /// `--wait` clients: the files they wait for and the connection to close afterwards.
@@ -385,6 +389,7 @@ enum PaletteCommand {
     ReopenWithEncoding,
     NextChange,
     PreviousChange,
+    ToggleDistractionFree,
     Quit,
 }
 
@@ -410,6 +415,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("File: Reopen with Encoding...", "", PaletteCommand::ReopenWithEncoding),
     ("View: Next Change", "ctrl-.", PaletteCommand::NextChange),
     ("View: Previous Change", "ctrl-,", PaletteCommand::PreviousChange),
+    ("View: Toggle Distraction Free", "ctrl-cmd-shift-f", PaletteCommand::ToggleDistractionFree),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
@@ -1156,6 +1162,36 @@ fn convert_indentation(text: &str, tab_size: usize, to_tabs: bool) -> String {
     out
 }
 
+/// The branch a `.git/HEAD` names, or the short hash of a detached head.
+fn parse_head(head: &str) -> Option<String> {
+    let head = head.trim();
+    match head.strip_prefix("ref:") {
+        Some(reference) => {
+            let reference = reference.trim();
+            Some(reference.strip_prefix("refs/heads/").unwrap_or(reference).to_owned())
+        }
+        None if head.len() >= 7 && head.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            Some(format!("{} (detached)", &head[..7]))
+        }
+        None => None,
+    }
+}
+
+/// The git branch of the work tree that contains `path`: the nearest ancestor with `.git`,
+/// either a folder or a file pointing at the real git directory (worktrees, submodules).
+fn git_branch(path: &Path) -> Option<String> {
+    let start = if path.is_dir() { path } else { path.parent()? };
+    let dot_git = start.ancestors().take(16).map(|directory| directory.join(".git")).find(|candidate| candidate.exists())?;
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let pointer = std::fs::read_to_string(&dot_git).ok()?;
+        let target = PathBuf::from(pointer.trim().strip_prefix("gitdir:")?.trim());
+        if target.is_absolute() { target } else { dot_git.parent()?.join(target) }
+    };
+    parse_head(&std::fs::read_to_string(git_dir.join("HEAD")).ok()?)
+}
+
 fn language_display_name(language: &str) -> String {
     let name = match language {
         "plaintext" | "txt" | "text" => "Plain Text",
@@ -1215,6 +1251,8 @@ impl Nanosub {
             palette: None,
             sidebar: None,
             closed_paths: Vec::new(),
+            branch: None,
+            distraction_free: false,
             recent_paths: Vec::new(),
             waiters: Vec::new(),
             settings: Settings::load(),
@@ -1384,6 +1422,7 @@ impl Nanosub {
             return;
         }
         self.active = index;
+        self.branch = self.buffers[index].path.as_deref().and_then(git_branch);
         if let Some(path) = self.buffers[index].path.clone() {
             self.recent_paths.retain(|recent| *recent != path);
             self.recent_paths.insert(0, path);
@@ -1971,6 +2010,11 @@ impl Nanosub {
     /// changes is marked instead and asks before it saves over the newer file.
     fn check_external_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
+        let branch = self.buffers.get(self.active).and_then(|buffer| buffer.path.as_deref()).and_then(git_branch);
+        if branch != self.branch {
+            self.branch = branch;
+            changed = true;
+        }
         for index in 0..self.buffers.len() {
             let Some(path) = self.buffers[index].path.clone() else {
                 continue;
@@ -2166,6 +2210,11 @@ impl Nanosub {
         buffer.editor.update(cx, |editor, cx| {
             editor.set_cursor_position(CursorPosition::new(target as u32, 0), window, cx);
         });
+    }
+
+    fn toggle_distraction_free(&mut self, _: &ToggleDistractionFree, _: &mut Window, cx: &mut Context<Self>) {
+        self.distraction_free = !self.distraction_free;
+        cx.notify();
     }
 
     fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
@@ -2429,6 +2478,7 @@ impl Nanosub {
                     PaletteCommand::ConvertIndentToSpaces => self.convert_indentation_command(false, window, cx),
                     PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
                     PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
+                    PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
                     PaletteCommand::NextChange => self.jump_to_change(true, window, cx),
                     PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
@@ -2676,6 +2726,7 @@ impl Render for Nanosub {
             }
         }
 
+        let distraction_free = self.distraction_free;
         let this = cx.entity();
         let tabs = self.buffers.iter().enumerate().map(|(index, buffer)| {
             let this = this.clone();
@@ -2729,6 +2780,10 @@ impl Render for Nanosub {
                 format!("Line {}, Column {} ({selected} selected)", position.line + 1, position.character + 1)
             } else {
                 format!("Line {}, Column {}", position.line + 1, position.character + 1)
+            };
+            let left = match &self.branch {
+                Some(branch) => format!("{left}    {branch}"),
+                None => left,
             };
             let language = state.language_name();
             let right = format!(
@@ -2929,20 +2984,28 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::replace_in_project))
             .on_action(cx.listener(Self::reopen_closed_tab))
+            .on_action(cx.listener(Self::toggle_distraction_free))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::quit))
-            .child(tab_bar)
+            .children((!distraction_free).then_some(tab_bar))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .children(sidebar_left)
-                    .child(div().flex_1().min_w_0().h_full().children(editor))
-                    .children(sidebar_right),
+                    .children(sidebar_left.filter(|_| !distraction_free))
+                    .child(if distraction_free {
+                        // A centred column of text, nothing else on screen.
+                        div().flex_1().min_w_0().h_full().flex().justify_center().child(
+                            div().w_full().max_w(px(900.0)).h_full().children(editor),
+                        )
+                    } else {
+                        div().flex_1().min_w_0().h_full().children(editor)
+                    })
+                    .children(sidebar_right.filter(|_| !distraction_free)),
             )
-            .children(status_bar)
+            .children(status_bar.filter(|_| !distraction_free))
             .children(goto_overlay)
             .children(palette_overlay)
     }
@@ -3144,6 +3207,7 @@ fn main() {
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
             KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
+            KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),
             KeyBinding::new("ctrl-.", NextChange, None),
             KeyBinding::new("ctrl-,", PreviousChange, None),
             KeyBinding::new("cmd-q", Quit, None),
@@ -3234,6 +3298,37 @@ mod tests {
         std::fs::write(&literal, "x").unwrap();
         assert_eq!(parse_path_arg(literal.to_str().unwrap()).line, None);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn git_heads_are_read() {
+        assert_eq!(parse_head("ref: refs/heads/main\n").as_deref(), Some("main"));
+        assert_eq!(parse_head("ref: refs/heads/feature/x-1").as_deref(), Some("feature/x-1"));
+        assert_eq!(
+            parse_head("0123456789abcdef0123456789abcdef01234567\n").as_deref(),
+            Some("0123456 (detached)")
+        );
+        assert_eq!(parse_head("garbage"), None);
+        assert_eq!(parse_head(""), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_branch_comes_from_the_nearest_git_directory() {
+        let root = scratch("branch");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/topic\n").unwrap();
+        std::fs::write(root.join("src/deep/a.rs"), "x").unwrap();
+        assert_eq!(git_branch(&root.join("src/deep/a.rs")).as_deref(), Some("topic"));
+        // A worktree or submodule: `.git` is a file naming the real directory.
+        let linked = root.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("elsewhere/HEAD"), "ref: refs/heads/wt\n").unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: ../elsewhere\n").unwrap();
+        std::fs::write(linked.join("f.txt"), "x").unwrap();
+        assert_eq!(git_branch(&linked.join("f.txt")).as_deref(), Some("wt"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[core::prelude::v1::test]

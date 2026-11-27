@@ -28,7 +28,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | External changes | `reload_file_in_background`, no undo restore if file changed | none | none |
 | Encodings | many, reopen with encoding, default encoding | UTF-8, UTF-16 with BOM | partial |
 | Line endings | indicator, convert, default line ending | indicator only | partial |
-| Status bar | line, column, selections, syntax, indentation, branch | line, column, selection length, ending, encoding, syntax | partial |
+| Status bar | line, column, selections, syntax, indentation, branch | line, column, selection length, git branch, ending, encoding, syntax | partial |
 | Sidebar | folders, git badges, `sidebar_on_right`, resize | read-only tree | partial |
 | Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git` only | none |
 | Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | file arguments only | none |
@@ -37,7 +37,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Completions and snippets | word and index completions, snippets with tab stops | none | none (gpui-kit exports completion types) |
 | Indexing, Goto Definition and Symbol | background symbol index | none | none (large) |
 | Build systems | `.sublime-build`, `file_regex`, output panel | none | none (large) |
-| Distraction free | centered, no chrome | none | none (small) |
+| Distraction free | centered, no chrome | centred column, no chrome (`ctrl-cmd-shift-f`) | partial |
 | Vintage mode | vi subset | none | none (large) |
 | Spell checking | Hunspell | none | none |
 | Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light and dark | partial |

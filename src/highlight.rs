@@ -71,6 +71,10 @@ fn name_index(scope: Scope) -> Option<u8> {
     index.map(|index| index as u8)
 }
 
+/// Whether names the theme draws in the default style may be left out of the stored spans.
+/// Off when the user supplies a colour scheme, which may colour any name.
+pub static SKIP_UNSTYLED_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// A colour span in 12 bytes, relative to the start of its interval.
 #[derive(Clone, Copy)]
 struct Compact {
@@ -726,7 +730,8 @@ impl InputHighlighter for IncrementalHighlighter {
                 .enumerate()
                 .filter(|(_, name)| resolver.style(name).is_none_or(|style| style == default))
                 .fold(0u64, |mask, (index, _)| mask | 1 << index);
-            if mask.count_ones() < NAMES.len() as u32 {
+            let allowed = SKIP_UNSTYLED_NAMES.load(std::sync::atomic::Ordering::Relaxed);
+            if allowed && mask.count_ones() < NAMES.len() as u32 {
                 shared.model.skip = mask;
                 shared.model.skip_probed = true;
             }

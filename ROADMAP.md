@@ -40,7 +40,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Distraction free | centered, no chrome | centred column, no chrome (`ctrl-cmd-shift-f`) | partial |
 | Vintage mode | vi subset | none | none (large) |
 | Spell checking | Hunspell | none | none |
-| Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light and dark | partial |
+| Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light, dark, and a theme-set JSON file (`theme_file`) | partial (Sublime's own formats are not read) |
 | Minimap, split panes, plugin API (Python) | yes | no | **skip** |
 
 ## Implementation phases

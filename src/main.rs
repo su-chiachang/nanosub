@@ -473,6 +473,11 @@ struct Nanosub {
     user_snippets: Vec<snippet::Snippet>,
     sidebar_width: f32,
     sidebar_resizing: bool,
+    /// The split-pane divider being dragged, if any.
+    pane_drag: Option<layout::Divider>,
+    /// Where the split panes were last drawn (window coordinates), to turn the mouse position
+    /// of a divider drag into a share of their area.
+    pane_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
     recent_paths: Vec<PathBuf>,
     /// `--wait` clients: the files they wait for and the connection to close afterwards.
@@ -1894,6 +1899,8 @@ impl Nanosub {
             user_snippets: load_user_snippets(),
             sidebar_width: 240.0,
             sidebar_resizing: false,
+            pane_drag: None,
+            pane_bounds: Rc::new(Cell::new(Bounds::default())),
             recent_paths: Vec::new(),
             waiters: Vec::new(),
             settings: Settings::load(),
@@ -4055,9 +4062,12 @@ impl Nanosub {
                     format!("{tabs:?} active {active}")
                 })
                 .collect();
+            let shares = |sizes: &[f32]| sizes.iter().map(|size| format!("{size:.3}")).collect::<Vec<_>>().join(",");
             summary.push_str(&format!(
-                " layout={} focused={} groups=[{}]",
+                " layout={} sizes=columns[{}]rows[{}] focused={} groups=[{}]",
                 self.groups.layout().key(),
+                shares(self.groups.sizes().columns()),
+                shares(self.groups.sizes().rows()),
                 self.groups.focused(),
                 groups.join("; ")
             ));
@@ -4648,6 +4658,49 @@ impl Nanosub {
                     this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Rows(3)), window, cx);
                     this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Columns(2)), window, cx);
                     check("three rows and back keeps every tab", this.groups.groups().len() == 2 && this.group_titles()[1].len() == 3, this);
+                }));
+            }
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    // Once the two columns are drawn their area is known. Move the divider
+                    // through the method the mouse handlers call, with window coordinates.
+                    if this.pane_bounds.get().size.width.as_f32() <= 0.0 {
+                        // Nothing is painted while the screen is locked; stand in the window's
+                        // own area so the drag arithmetic and the session still get checked.
+                        this.pane_bounds.set(Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()));
+                        println!(
+                            "selftest groups note: the panes were never painted (screen locked?), using the window area {:?} instead",
+                            window.viewport_size()
+                        );
+                    } else {
+                        println!("selftest groups note: the panes were painted at {:?}", this.pane_bounds.get());
+                    }
+                    let bounds = this.pane_bounds.get();
+                    let width = bounds.size.width.as_f32();
+                    let at = |share: f32| point(bounds.origin.x + px(width * share), bounds.origin.y + px(10.0));
+                    let first = layout::Divider { axis: layout::Axis::Columns, index: 0 };
+                    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+                    let columns = |this: &Nanosub| this.groups.sizes().columns().to_vec();
+                    check("the panes have an area", width > 0.0 && this.groups.cells().len() == 2, this);
+                    this.drag_pane_divider(first, at(0.3), cx);
+                    check("divider dragged to 30%", near(columns(this)[0], 0.3) && near(columns(this)[1], 0.7), this);
+                    this.drag_pane_divider(first, at(-0.5), cx);
+                    let min = layout::min_share(width);
+                    check("dragged past the left edge stops at the minimum", near(columns(this)[0], min), this);
+                    this.drag_pane_divider(first, at(1.5), cx);
+                    check("dragged past the right edge stops at the minimum", near(columns(this)[1], min), this);
+                    this.drag_pane_divider(layout::Divider { axis: layout::Axis::Rows, index: 0 }, at(0.5), cx);
+                    check("two columns have no row divider", this.groups.sizes().rows() == [1.0], this);
+                    this.reset_pane_sizes(cx);
+                    check("double click evens the panes", columns(this) == [0.5, 0.5], this);
+                    this.drag_pane_divider(first, at(0.3), cx);
+                    check("divider dragged to 30% again, for the session", near(columns(this)[0], 0.3), this);
+                }));
+            }
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, _, cx| {
                     if std::env::var_os("NANOSUB_SESSION_FILE").is_some() {
                         let saved = this.save_session(cx);
                         check("session saved", saved.is_ok(), this);
@@ -5602,6 +5655,114 @@ impl Nanosub {
 }
 
 impl Nanosub {
+    /// Moves a split-pane divider to the mouse position `position` (window coordinates), as a
+    /// drag does: the position becomes a share of the panes' area as last drawn, and each pane
+    /// keeps at least 160 px or 12% of that area (see `layout::min_share`).
+    fn drag_pane_divider(&mut self, divider: layout::Divider, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let bounds = self.pane_bounds.get();
+        let (offset, extent) = match divider.axis {
+            layout::Axis::Columns => (position.x - bounds.origin.x, bounds.size.width),
+            layout::Axis::Rows => (position.y - bounds.origin.y, bounds.size.height),
+        };
+        let extent = extent.as_f32();
+        if extent <= 0.0 {
+            return;
+        }
+        if self.groups.set_divider(divider, offset.as_f32() / extent, layout::min_share(extent)) {
+            cx.notify();
+        }
+    }
+
+    /// Makes the split panes equal again (a double click on a divider).
+    fn reset_pane_sizes(&mut self, cx: &mut Context<Self>) {
+        if self.groups.reset_sizes() {
+            cx.notify();
+        }
+    }
+
+    /// The dividers between the split panes, laid over them, and an invisible canvas that
+    /// records where the panes are and, during a drag, follows the mouse with capture-phase
+    /// listeners (as the large-file viewer's scrollbar does), so a fast drag over an editor or
+    /// out of the window does not lose the divider.
+    fn pane_dividers(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let dragging = self.pane_drag;
+        let bounds_cell = self.pane_bounds.clone();
+        let weak = cx.entity().downgrade();
+        let tracker = canvas(
+            move |bounds, _, _| bounds,
+            move |_, bounds, window, _| {
+                bounds_cell.set(bounds);
+                let Some(divider) = dragging else {
+                    return;
+                };
+                let this = weak.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    this.update(cx, |this, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.drag_pane_divider(divider, event.position, cx);
+                        } else {
+                            // The button went up somewhere the up event did not reach.
+                            this.pane_drag = None;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
+                let this = weak.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        this.update(cx, |this, cx| {
+                            this.pane_drag = None;
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element();
+        let mut elements = vec![tracker];
+        for (divider, at) in self.groups.sizes().dividers() {
+            let id = match divider.axis {
+                layout::Axis::Columns => divider.index,
+                layout::Axis::Rows => 10 + divider.index,
+            };
+            let strip = div().id(("pane-divider", id)).absolute().occlude();
+            let strip = match divider.axis {
+                layout::Axis::Columns => strip.top_0().h_full().left(relative(at)).ml(px(-2.5)).w(px(5.0)).cursor_col_resize(),
+                layout::Axis::Rows => strip.left_0().w_full().top(relative(at)).mt(px(-2.5)).h(px(5.0)).cursor_row_resize(),
+            };
+            let strip = if dragging == Some(divider) {
+                strip.bg(cx.theme().accent)
+            } else {
+                strip.hover(|style| style.bg(cx.theme().border))
+            };
+            elements.push(
+                strip
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count >= 2 {
+                                this.pane_drag = None;
+                                this.reset_pane_sizes(cx);
+                            } else {
+                                this.pane_drag = Some(divider);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        elements
+    }
+
     /// The tab bar of pane `group`.
     fn group_tab_bar(&self, group: usize, cx: &mut Context<Self>) -> TabBar {
         let this = cx.entity();
@@ -5786,7 +5947,7 @@ impl Render for Nanosub {
         let editor = Some(self.group_editor(focused_group).unwrap_or_else(|| self.empty_pane(focused_group, cx)));
         let tab_bar = (!multi).then(|| self.group_tab_bar(0, cx));
         let panes = multi.then(|| {
-            let cells = self.groups.layout().cells();
+            let cells = self.groups.cells();
             let panes: Vec<AnyElement> = cells
                 .into_iter()
                 .filter(|cell| cell.group < self.groups.groups().len())
@@ -5819,7 +5980,7 @@ impl Render for Nanosub {
                         .into_any_element()
                 })
                 .collect();
-            div().flex_1().min_w_0().h_full().relative().children(panes)
+            div().flex_1().min_w_0().h_full().relative().children(panes).children(self.pane_dividers(cx))
         });
 
         let status_bar = self.active_buffer().map(|buffer| {

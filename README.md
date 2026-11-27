@@ -4,7 +4,7 @@ See [ROADMAP.md](ROADMAP.md) for the feature comparison with Sublime Text and th
 
 A small prototype of a Sublime Text style editor built on [gpui-kit](https://gpui-kit.com/component/editor/)'s `Editor` component with the `syntect` highlighter (the engine that reads Sublime's `.sublime-syntax` grammars).
 
-Current scope: tabs and a native open-file dialog on top of the single-file prototype.
+What it is now: a multi-tab editor with a command palette, fuzzy file open, project search and replace, a sidebar with git status, change markers, word completion, session restore, a command line that talks to a running instance, UTF-8, UTF-16 and legacy encodings, and incremental syntax highlighting that copes with very large files. Each feature has a section below that says what was checked with real input and what was not. `cargo test --release` runs the unit tests.
 
 | Key | Action |
 |---|---|
@@ -27,7 +27,7 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | cmd-, | Open the settings file |
 | cmd-q | Quit (the session is saved, so it does not ask) |
 
-A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), themes, line-ending conversion, multiple windows, plugins. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
+A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder tabs (gpui-kit's `Tab` has no drag support), split panes, a minimap, snippets, regex in the file-level find bar, multiple windows, plugins, a resizable sidebar, and Sublime colour-scheme files. Saving under a new extension re-applies syntax highlighting (compiles; not exercised). Escape closing a prompt, cmd-q and `--wait` being released by closing the tab (rather than quitting) have never been checked with real input, because the test tool cannot send Escape or cmd-q.
 
 ```
 cargo build --release

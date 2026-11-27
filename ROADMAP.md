@@ -34,7 +34,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | file arguments only | none |
 | Git | status badges, branch name, diff against index or HEAD | branch name, sidebar badges | partial (no diff against git) |
 | Incremental diff | gutter markers, next/previous change, hunk view and revert | none | none |
-| Completions and snippets | word and index completions, snippets with tab stops | none | none (gpui-kit exports completion types) |
+| Completions and snippets | word and index completions, snippets with tab stops | word completion from the current file | partial (no snippets, no project index) |
 | Indexing, Goto Definition and Symbol | background symbol index | none | none (large) |
 | Build systems | `.sublime-build`, `file_regex`, output panel | none | none (large) |
 | Distraction free | centered, no chrome | centred column, no chrome (`ctrl-cmd-shift-f`) | partial |

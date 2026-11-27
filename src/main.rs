@@ -1,3 +1,4 @@
+mod complete;
 mod diff;
 mod highlight;
 
@@ -1044,6 +1045,7 @@ struct Settings {
     default_line_ending: &'static str,
     detect_indentation: bool,
     mini_diff: bool,
+    auto_complete: bool,
 }
 
 impl Default for Settings {
@@ -1064,11 +1066,12 @@ impl Default for Settings {
             default_line_ending: "LF",
             detect_indentation: true,
             mini_diff: true,
+            auto_complete: true,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"default_line_ending\": \"lf\"\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"default_line_ending\": \"lf\"\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -1120,6 +1123,7 @@ impl Settings {
             ("ensure_newline_at_eof_on_save", &mut settings.ensure_newline_at_eof_on_save),
             ("detect_indentation", &mut settings.detect_indentation),
             ("mini_diff", &mut settings.mini_diff),
+            ("auto_complete", &mut settings.auto_complete),
         ] {
             if let Some(flag) = value[key].as_bool() {
                 *field = flag;
@@ -1450,12 +1454,16 @@ impl Nanosub {
         } else {
             None
         };
+        let auto_complete = settings.auto_complete;
         let track_changes = settings.mini_diff && text.len() <= diff::MAX_DIFF_BYTES;
         let base_text: Option<Arc<str>> = track_changes.then(|| Arc::from(text.as_str()));
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(language)
                 .gutter_decorations_width(px(4.0));
+            if auto_complete {
+                state.lsp_mut().completion_provider = Some(complete::provider());
+            }
             if std::env::var_os("NANOSUB_STOCK_HL").is_none() {
                 state.set_highlighter_factory(highlight::factory(), cx);
             }

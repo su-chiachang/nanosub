@@ -22,7 +22,10 @@ use std::{
     collections::HashMap,
     ops::Range,
     rc::Rc,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::Thread,
     time::{Duration, Instant},
 };
@@ -50,6 +53,16 @@ const PROVISIONAL_MAX_BYTES: usize = 48 * 1024;
 /// Text parsed before and after the visible range, so a construct that began just above it
 /// (a comment, a string) is usually still known.
 const PROVISIONAL_CONTEXT: usize = 4 * 1024;
+/// Texts at least this large get their first parse spread over several threads.
+const PARALLEL_MIN_BYTES: usize = 512 * 1024;
+/// Segments per thread a parallel first parse cuts the text into; threads take them from a
+/// queue. One is fastest on sqlite3.c: each boundary is a chance of a wrong guess, and
+/// smaller segments only help when the threads outnumber them.
+const PARALLEL_SEGMENTS_PER_THREAD: usize = 1;
+/// How far past its nominal place a segment boundary may move to land just after a line `}`.
+const SNAP_WINDOW: usize = 64 * 1024;
+/// Parallel first parses tried while the text keeps changing, before parsing in slices.
+const PARALLEL_TRIES: u8 = 3;
 
 type Spans = Vec<(Range<usize>, &'static str)>;
 
@@ -72,7 +85,7 @@ fn name_index(scope: Scope) -> Option<u8> {
 }
 
 /// A colour span in 12 bytes, relative to the start of its interval.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Compact {
     start: u32,
     len: u32,
@@ -94,6 +107,13 @@ impl Sink for Vec<Compact> {
             _ => Vec::push(self, Compact { start, len, name }),
         }
     }
+}
+
+/// Parses a line only for the state it leaves behind.
+struct Discard;
+
+impl Sink for Discard {
+    fn push(&mut self, _: Range<usize>, _: u8) {}
 }
 
 impl Sink for Spans {
@@ -189,6 +209,8 @@ pub struct Model {
     /// Names (bit per `NAMES` entry) the theme draws in the default style; not stored.
     skip: u64,
     skip_probed: bool,
+    /// Parallel first parses started since the last `reset`.
+    parallel_tries: u8,
 }
 
 impl Model {
@@ -202,6 +224,7 @@ impl Model {
             names: HashMap::new(),
             skip: 0,
             skip_probed: false,
+            parallel_tries: 0,
         };
         model.reset();
         model
@@ -220,6 +243,36 @@ impl Model {
         self.stale.clear();
         self.stale_pos = 0;
         self.cursor = Some(Cursor { byte: 0, cp: 0, lines: 0, state, scopes });
+        self.parallel_tries = 0;
+    }
+
+    /// Whether a parallel parse of the whole text is worth starting: the text is large and the
+    /// parse in slices has barely begun (`update` gives it a couple of milliseconds after a
+    /// reset, and an edit near the top rewinds it), with no earlier parse to adopt.
+    fn wants_parallel(&self, len: usize, config: &ParallelConfig) -> bool {
+        len >= config.min_bytes
+            && self.parallel_tries < PARALLEL_TRIES
+            && self.stale.is_empty()
+            && self.cps.len() <= 2
+            && self.cursor.is_some()
+    }
+
+    /// Takes a finished parse of the current text, parsed with the skip mask `skip`.
+    fn install(&mut self, mut cps: Vec<Checkpoint>, skip: u64) {
+        // The theme may have been probed meanwhile: drop what it leaves uncoloured, exactly
+        // what parsing with the new mask would have left out.
+        let extra = self.skip & !skip;
+        if extra != 0 {
+            for cp in &mut cps {
+                cp.spans.retain(|span| extra & (1 << span.name) == 0);
+            }
+        }
+        self.cps = cps;
+        self.stale.clear();
+        self.stale_pos = 0;
+        self.cursor = None;
+        // Edits re-parse locally from here on, however few checkpoints the text has.
+        self.parallel_tries = PARALLEL_TRIES;
     }
 
     pub fn finished(&self) -> bool {
@@ -447,6 +500,264 @@ fn parse_fresh(syntax: &'static SyntaxReference, text: &str, offset: usize, skip
     spans
 }
 
+/// How a parallel first parse is spread out. Tests use small values.
+#[derive(Clone, Copy)]
+struct ParallelConfig {
+    threads: usize,
+    segments: usize,
+    min_bytes: usize,
+    snap_window: usize,
+}
+
+impl ParallelConfig {
+    /// One thread fewer than the machine has (the UI keeps one), at least two.
+    fn standard() -> Self {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).max(2);
+        Self {
+            threads,
+            segments: threads * PARALLEL_SEGMENTS_PER_THREAD,
+            min_bytes: PARALLEL_MIN_BYTES,
+            snap_window: SNAP_WINDOW,
+        }
+    }
+}
+
+type State = (ParseState, ScopeStack);
+
+/// Part of a segment, from its start or a checkpoint line to the next checkpoint line or the
+/// segment's end.
+struct Piece {
+    byte: usize,
+    state: State,
+    spans: Vec<Compact>,
+}
+
+struct SegmentParse {
+    /// The first starts at the segment's start, the others at the lines where the sequential
+    /// parse puts a checkpoint (every `INTERVAL_LINES` lines from the top).
+    pieces: Vec<Piece>,
+    /// State after the last line parsed.
+    end: State,
+    /// Index into `against` where the parse found the same state and stopped.
+    converged: Option<usize>,
+    lines: usize,
+}
+
+#[derive(Debug, Default)]
+struct ParallelStats {
+    #[cfg_attr(not(test), allow(dead_code, reason = "reported by the tests"))]
+    segments: usize,
+    /// Segments whose guessed start state was wrong and had to be parsed again.
+    fixups: usize,
+    reparsed_lines: usize,
+}
+
+/// Parses the lines of `text[range]` from `state`; `first_line` is the number of the line at
+/// `range.start`. When the state at the start of a piece equals that of the piece of
+/// `against` at the same place, stops there: everything after is what `against` has.
+fn parse_segment(
+    text: &str,
+    range: Range<usize>,
+    first_line: usize,
+    state: State,
+    skip: u64,
+    against: &[Piece],
+    abort: &(dyn Fn() -> bool + Sync),
+) -> Option<SegmentParse> {
+    let (mut state, mut scopes) = state;
+    let mut names = HashMap::new();
+    let mut pieces = vec![Piece { byte: range.start, state: (state.clone(), scopes.clone()), spans: Vec::new() }];
+    let mut byte = range.start;
+    let mut old = 1; // the first piece of `against` starts from a state known to differ
+    let mut count = 0;
+    for line in LinesWithEndings::from(&text[range.clone()]) {
+        if count > 0 && (first_line + count).is_multiple_of(INTERVAL_LINES) {
+            while against.get(old).is_some_and(|piece| piece.byte < byte) {
+                old += 1;
+            }
+            if let Some(piece) = against.get(old)
+                && piece.byte == byte
+                && piece.state.0 == state
+                && piece.state.1 == scopes
+            {
+                return Some(SegmentParse { pieces, end: (state, scopes), converged: Some(old), lines: count });
+            }
+            let last = pieces.last_mut().expect("a piece");
+            last.spans.shrink_to_fit();
+            pieces.push(Piece { byte, state: (state.clone(), scopes.clone()), spans: Vec::new() });
+        }
+        if count % 1024 == 0 && abort() {
+            return None;
+        }
+        let piece = pieces.last_mut().expect("a piece");
+        parse_line(&mut state, &mut scopes, line, byte - piece.byte, &mut names, skip, &mut piece.spans);
+        byte += line.len();
+        count += 1;
+    }
+    Some(SegmentParse { pieces, end: (state, scopes), converged: None, lines: count })
+}
+
+/// Segment boundaries: line starts from 0 to `text.len()`, strictly increasing. Each one is
+/// moved, if it can be within `snap_window`, to just after a line that is only `}`, where
+/// C-like code is back at the top level and a guessed start state is most likely right.
+fn segment_bounds(text: &str, segments: usize, snap_window: usize) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let line_end = |at: usize| {
+        bytes[at..].iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |offset| at + offset + 1)
+    };
+    let mut bounds = vec![0];
+    for index in 1..segments {
+        let last = *bounds.last().expect("a bound");
+        let nominal = (text.len() / segments * index).max(last);
+        if nominal >= bytes.len() {
+            break;
+        }
+        let start = line_end(nominal);
+        let mut cut = start;
+        let mut at = start;
+        while at < bytes.len() && at - start <= snap_window {
+            let end = line_end(at);
+            if matches!(&bytes[at..end], b"}\n" | b"}\r\n") {
+                cut = end;
+                break;
+            }
+            at = end;
+        }
+        if cut > last && cut < bytes.len() {
+            bounds.push(cut);
+        }
+    }
+    bounds.push(text.len());
+    bounds
+}
+
+/// Byte ranges of the preprocessor conditional lines (`#if`, `#ifdef`, `#ifndef`, `#elif`,
+/// `#else`, `#endif`) and the `\` lines continuing them.
+fn conditional_lines(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    let mut continued = false;
+    for line in LinesWithEndings::from(text) {
+        let conditional = line
+            .trim_start()
+            .strip_prefix('#')
+            .map(str::trim_start)
+            .is_some_and(|rest| ["if", "elif", "else", "endif"].iter().any(|word| rest.starts_with(word)));
+        if continued || conditional {
+            out.push(at..at + line.len());
+            continued = line.trim_end_matches(['\n', '\r']).ends_with('\\');
+        }
+        at += line.len();
+    }
+    out
+}
+
+/// A guess at the state at `byte` (a line start): the state at the top level of a file, after
+/// replaying the conditional lines above it so the grammar rebuilds its `#if` nesting.
+fn guess_state(syntax: &'static SyntaxReference, text: &str, conditionals: &[Range<usize>], byte: usize) -> State {
+    let mut state = ParseState::new(syntax);
+    let mut scopes = ScopeStack::new();
+    if byte == 0 {
+        return (state, scopes);
+    }
+    // A fresh state still has to push the syntax's own scope on its first line.
+    let mut names = HashMap::new();
+    parse_line(&mut state, &mut scopes, "\n", 0, &mut names, u64::MAX, &mut Discard);
+    for range in conditionals.iter().take_while(|range| range.start < byte) {
+        parse_line(&mut state, &mut scopes, &text[range.clone()], 0, &mut names, u64::MAX, &mut Discard);
+    }
+    (state, scopes)
+}
+
+/// The whole first parse of `source`, cut into segments parsed at once on `config.threads`
+/// threads, each from a guessed state. Then, in order, a segment whose guess differs from the
+/// true state (where the one before ended) is parsed again from the true state until its
+/// state is the same as the guessed parse's at a checkpoint line. The result is exactly what
+/// `Model::step` produces from the top. `None` when `abort` said so.
+fn parse_parallel(
+    source: &dyn Source,
+    syntax: &'static SyntaxReference,
+    skip: u64,
+    config: &ParallelConfig,
+    abort: &(dyn Fn() -> bool + Sync),
+) -> Option<(Vec<Checkpoint>, ParallelStats)> {
+    let text = source.slice(0..source.len());
+    let text = text.as_str();
+    let bounds = segment_bounds(text, config.segments.max(1), config.snap_window);
+    let count = bounds.len() - 1;
+    let mut first_lines = Vec::with_capacity(count);
+    let mut lines = 0;
+    for pair in bounds.windows(2) {
+        first_lines.push(lines);
+        lines += text.as_bytes()[pair[0]..pair[1]].iter().filter(|&&byte| byte == b'\n').count();
+    }
+    let conditionals = conditional_lines(text);
+    let next = AtomicUsize::new(0);
+    let (bounds, first_lines, conditionals) = (&bounds, &first_lines, &conditionals);
+    let parsed = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..config.threads.clamp(1, count))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            return Some(mine);
+                        }
+                        let start = guess_state(syntax, text, conditionals, bounds[index]);
+                        let range = bounds[index]..bounds[index + 1];
+                        mine.push((index, parse_segment(text, range, first_lines[index], start, skip, &[], abort)?));
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().map(|thread| thread.join().ok().flatten()).collect::<Vec<_>>()
+    });
+    let mut guessed: Vec<Option<SegmentParse>> = (0..count).map(|_| None).collect();
+    for (index, segment) in parsed.into_iter().flatten().flatten() {
+        guessed[index] = Some(segment);
+    }
+
+    let mut stats = ParallelStats { segments: count, ..ParallelStats::default() };
+    let mut cps: Vec<Checkpoint> = Vec::new();
+    let mut truth: Option<State> = None; // where the previous segment really ended
+    for (index, guess) in guessed.into_iter().enumerate() {
+        let mut guess = guess?;
+        let (pieces, end) = match truth.take() {
+            Some(truth) if truth != guess.pieces[0].state => {
+                stats.fixups += 1;
+                let range = bounds[index]..bounds[index + 1];
+                let redo = parse_segment(text, range, first_lines[index], truth, skip, &guess.pieces, abort)?;
+                stats.reparsed_lines += redo.lines;
+                let mut pieces = redo.pieces;
+                match redo.converged {
+                    Some(at) => {
+                        pieces.extend(guess.pieces.drain(at..));
+                        (pieces, guess.end)
+                    }
+                    None => (pieces, redo.end),
+                }
+            }
+            _ => (guess.pieces, guess.end),
+        };
+        truth = Some(end);
+        for (position, piece) in pieces.into_iter().enumerate() {
+            if position == 0 && !first_lines[index].is_multiple_of(INTERVAL_LINES) {
+                // The rest of the interval the previous segment opened.
+                let last = cps.last_mut().expect("the first segment starts at line 0");
+                let base = piece.byte - last.byte;
+                for span in piece.spans {
+                    let start = base + span.start as usize;
+                    Sink::push(&mut last.spans, start..start + span.len as usize, span.name);
+                }
+            } else {
+                cps.push(Checkpoint { byte: piece.byte, state: piece.state, spans: piece.spans, complete: true });
+            }
+        }
+    }
+    Some((cps, stats))
+}
+
 fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
     SYNTAXES
         .find_syntax_by_token(language)
@@ -486,6 +797,75 @@ fn resolve_styles(
 struct Shared {
     model: Model,
     text: Rope,
+    /// Bumped whenever `text` changes, so a parse of a snapshot knows whether it still applies.
+    version: u64,
+}
+
+/// A parallel first parse running on a snapshot of the text, without the lock.
+struct ParallelJob {
+    text: Rope,
+    version: u64,
+    syntax: &'static SyntaxReference,
+    skip: u64,
+}
+
+impl Shared {
+    /// Takes the editor's new text; `edit` is `(start, old_end, new_end)`, or `None` when the
+    /// whole text was replaced. True when parsing is left to do.
+    fn apply(&mut self, edit: Option<(usize, usize, usize)>, text: &Rope) -> bool {
+        self.text = text.clone();
+        self.version += 1;
+        let Shared { model, text, .. } = self;
+        let rewound = match edit {
+            Some((start, old_end, new_end)) => model.edit(start, old_end, new_end),
+            None => {
+                model.reset();
+                true
+            }
+        };
+        if rewound {
+            // Enough to have the edited lines coloured before they are painted.
+            model.step(&*text, Instant::now() + Duration::from_millis(2));
+        }
+        !model.finished()
+    }
+
+    /// A snapshot to parse in parallel, when that is worth it now.
+    fn parallel_job(&mut self, config: &ParallelConfig) -> Option<ParallelJob> {
+        if !self.model.wants_parallel(self.text.len(), config) {
+            return None;
+        }
+        self.model.parallel_tries += 1;
+        Some(ParallelJob {
+            text: self.text.clone(),
+            version: self.version,
+            syntax: self.model.syntax,
+            skip: self.model.skip,
+        })
+    }
+
+    /// Installs the job's result if the text is still the one it parsed.
+    fn finish_parallel(&mut self, job: &ParallelJob, cps: Vec<Checkpoint>) -> bool {
+        if self.version != job.version {
+            return false;
+        }
+        self.model.install(cps, job.skip);
+        true
+    }
+}
+
+/// Runs a job; gives up early when the text changes or the highlighter is dropped.
+fn run_parallel(
+    job: &ParallelJob,
+    shared: &std::sync::Weak<Mutex<Shared>>,
+    config: &ParallelConfig,
+) -> Option<(Vec<Checkpoint>, ParallelStats)> {
+    let abort = || match shared.upgrade() {
+        None => true,
+        // Never waits: a busy lock just means "not now".
+        Some(shared) => shared.try_lock().is_ok_and(|shared| shared.version != job.version),
+    };
+    parse_parallel(&job.text, job.syntax, job.skip, config, &abort)
 }
 
 struct Provisional {
@@ -516,6 +896,7 @@ pub fn factory() -> InputHighlighterFactory {
                 shared: Arc::new(Mutex::new(Shared {
                     model: Model::new(syntax),
                     text: Rope::new(),
+                    version: 0,
                 })),
                 worker: None,
                 provisional: RefCell::new(None),
@@ -530,7 +911,11 @@ pub fn factory() -> InputHighlighterFactory {
 
 /// Parses ahead of the view on its own thread, a slice at a time, leaving the lock free
 /// between slices so painting and typing never wait long. Ends when the highlighter is gone.
-fn spawn_worker(shared: &Arc<Mutex<Shared>>) -> Thread {
+///
+/// The first parse of a large text runs on several threads instead, on a snapshot and without
+/// the lock (the view colours on the spot meanwhile); it is installed only if the text did not
+/// change, else tried again on the new text, and after `PARALLEL_TRIES` the slices take over.
+fn spawn_worker(shared: &Arc<Mutex<Shared>>, config: ParallelConfig) -> Thread {
     let weak = Arc::downgrade(shared);
     std::thread::Builder::new()
         .name("nanosub-highlight".into())
@@ -539,11 +924,25 @@ fn spawn_worker(shared: &Arc<Mutex<Shared>>) -> Thread {
                 let Some(shared) = weak.upgrade() else {
                     return;
                 };
+                let job = match shared.lock() {
+                    Ok(mut guard) => guard.parallel_job(&config),
+                    Err(_) => return,
+                };
+                if let Some(job) = job {
+                    drop(shared); // closing the file must not wait for the parse
+                    let result = run_parallel(&job, &weak, &config);
+                    if let (Some((cps, _)), Some(shared)) = (result, weak.upgrade())
+                        && let Ok(mut guard) = shared.lock()
+                    {
+                        guard.finish_parallel(&job, cps);
+                    }
+                    continue;
+                }
                 let done = {
                     let Ok(mut guard) = shared.lock() else {
                         return;
                     };
-                    let Shared { model, text } = &mut *guard;
+                    let Shared { model, text, .. } = &mut *guard;
                     model.step(&*text, Instant::now() + Duration::from_millis(1))
                 };
                 drop(shared);
@@ -635,23 +1034,11 @@ impl InputHighlighter for IncrementalHighlighter {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
-        let unfinished = {
-            let mut shared = self.shared.lock().expect("highlight state");
-            shared.text = text.clone();
-            let Shared { model, text } = &mut *shared;
-            let rewound = match edit {
-                Some(edit) => model.edit(edit.start_byte, edit.old_end_byte, edit.new_end_byte),
-                None => {
-                    model.reset();
-                    true
-                }
-            };
-            if rewound {
-                // Enough to have the edited lines coloured before they are painted.
-                model.step(&*text, Instant::now() + Duration::from_millis(2));
-            }
-            !model.finished()
-        };
+        let unfinished = self
+            .shared
+            .lock()
+            .expect("highlight state")
+            .apply(edit.as_ref().map(|edit| (edit.start_byte, edit.old_end_byte, edit.new_end_byte)), text);
         match edit {
             Some(edit) => shift_provisional(
                 &mut self.provisional.borrow_mut(),
@@ -665,7 +1052,7 @@ impl InputHighlighter for IncrementalHighlighter {
         if unfinished {
             match &self.worker {
                 Some(worker) => worker.unpark(),
-                None => self.worker = Some(spawn_worker(&self.shared)),
+                None => self.worker = Some(spawn_worker(&self.shared, ParallelConfig::standard())),
             }
             if !self.repainting.get() {
                 self.repainting.set(true);
@@ -1145,6 +1532,287 @@ mod tests {
         assert_eq!(spans, full(&text));
     }
 
+    fn config(segments: usize, snap_window: usize) -> ParallelConfig {
+        ParallelConfig { threads: 4, segments, min_bytes: 0, snap_window }
+    }
+
+    fn parallel(text: &String, config: &ParallelConfig) -> (Vec<Checkpoint>, ParallelStats) {
+        parse_parallel(text, syntax(), 0, config, &|| false).expect("not aborted")
+    }
+
+    fn sequential(text: &String) -> Model {
+        let mut model = Model::new(syntax());
+        finish(&mut model, text);
+        model
+    }
+
+    /// Checkpoint for checkpoint the same as `want`, with every state also checked against a
+    /// plain line-by-line parse.
+    fn assert_same_checkpoints(got: &[Checkpoint], want: &[Checkpoint], text: &str) {
+        assert_eq!(got.len(), want.len(), "number of checkpoints");
+        for (index, (got, want)) in got.iter().zip(want).enumerate() {
+            assert_eq!(got.byte, want.byte, "checkpoint {index}: byte");
+            assert!(got.state == want.state, "checkpoint {index}: state at {}", got.byte);
+            assert_eq!(got.spans, want.spans, "checkpoint {index}: spans");
+            assert!(got.complete && want.complete, "checkpoint {index}: complete");
+        }
+        let mut state = ParseState::new(syntax());
+        let mut scopes = ScopeStack::new();
+        let mut names = HashMap::new();
+        let mut at = 0;
+        let mut next = got.iter().peekable();
+        for line in LinesWithEndings::from(text) {
+            if let Some(cp) = next.next_if(|cp| cp.byte == at) {
+                assert!(cp.state.0 == state && cp.state.1 == scopes, "state at {at}");
+            }
+            parse_line(&mut state, &mut scopes, line, 0, &mut names, 0, &mut Discard);
+            at += line.len();
+        }
+        assert!(next.peek().is_none_or(|cp| cp.byte == 0), "a checkpoint is not at a line start");
+    }
+
+    fn installed(text: &String, config: &ParallelConfig) -> (Model, ParallelStats) {
+        let (cps, stats) = parallel(text, config);
+        let mut model = Model::new(syntax());
+        model.install(cps, 0);
+        (model, stats)
+    }
+
+    /// Checks a parallel first parse against the sequential one and a full parse.
+    fn check_parallel(text: &String, config: &ParallelConfig) -> ParallelStats {
+        let (model, stats) = installed(text, config);
+        assert!(model.finished());
+        assert_same_checkpoints(&model.cps, &sequential(text).cps, text);
+        assert_eq!(model_spans(&model, text), full(text));
+        stats
+    }
+
+    /// C with include guards, nested `#if`/`#elif`/`#else`/`#endif` (some indented, some
+    /// continued with `\`), block comments and continued strings, all over the text.
+    fn nested_text(blocks: usize) -> String {
+        let mut text = String::from("#ifndef GUARD_H\n#define GUARD_H\n#if defined(A) \\\n    && defined(B)\n");
+        for index in 0..blocks {
+            text.push_str(SAMPLE);
+            text.push_str(&format!(
+                "#ifdef FEATURE_{index}\nstatic int a{index} = 1;\n#elif LEVEL > {index}\n# if INNER\nint b{index};\n#  else\nint c{index};\n# endif\n#else\n/* a comment\n   over lines */\nint d{index};\n#endif\nconst char *s{index} = \"abc \\\n   def\";\n"
+            ));
+        }
+        text.push_str("#endif\n#endif\n");
+        text
+    }
+
+    #[core::prelude::v1::test]
+    fn a_parallel_first_parse_is_the_sequential_one() {
+        let text = nested_text(120); // about 4,000 lines
+        for segments in [1, 2, 7, 16] {
+            let stats = check_parallel(&text, &config(segments, 4096));
+            assert!(stats.segments >= segments.min(2), "{stats:?}");
+            // Snapped to the top level and with the conditionals replayed, every guess is right.
+            assert_eq!(stats.fixups, 0, "{segments} segments: {stats:?}");
+        }
+        // Without snapping, segments start inside functions and comments: guesses are wrong and
+        // the fix-up runs, but the result is the same.
+        let stats = check_parallel(&text, &config(16, 0));
+        assert!(stats.fixups > 0, "{stats:?}");
+        // So it is with the C sample alone, in more segments than threads.
+        check_parallel(&SAMPLE.repeat(300), &config(13, 0));
+    }
+
+    #[core::prelude::v1::test]
+    fn a_wrong_guess_is_parsed_again_until_it_agrees() {
+        // Every line `}` is inside a comment, so each boundary snaps into one and
+        // the guessed state is wrong; the states agree again once the comment is closed.
+        let mut text = String::new();
+        for index in 0..1200 {
+            text.push_str(&format!("/* comment {index}\n}}\nint not_code_{index};\n*/\nint code_{index} = {index};\n"));
+        }
+        let lines = text.lines().count();
+        let stats = check_parallel(&text, &config(8, 4096));
+        assert!(stats.fixups >= 6, "{stats:?}");
+        assert!(stats.reparsed_lines < lines / 2, "the fix-ups did not stop early: {stats:?}");
+        // Every boundary inside a string continued with `\`.
+        let text = "const char *s = \"abc \\\n   def\";\n".repeat(1000);
+        let bounds = segment_bounds(&text, 8, 0);
+        assert_eq!(bounds.len(), 9);
+        assert!(bounds[1..8].iter().all(|&at| text[at..].starts_with("   def")), "{bounds:?}");
+        let stats = check_parallel(&text, &config(8, 0));
+        assert!(stats.fixups > 0, "{stats:?}");
+        // A comment that never ends: no guess is ever right, every segment is parsed again.
+        let text = format!("/* never closed\n{}", "int x = 1;\n}\n".repeat(2000));
+        let stats = check_parallel(&text, &config(8, 4096));
+        assert_eq!(stats.fixups, stats.segments - 1, "{stats:?}");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_parallel_parse_handles_the_edges() {
+        for text in ["", "int x;", "int x;\n", "}\n", "\n\n\n"] {
+            check_parallel(&text.to_owned(), &config(4, 4096));
+        }
+        check_parallel(&"int x = 1;\n}\nint y".repeat(500), &config(9, 64));
+        // A boundary exactly on a checkpoint line: 511 lines of 8 bytes cut in two at line 256.
+        let text = "int ab;\n".repeat(511);
+        assert_eq!(segment_bounds(&text, 2, 0), vec![0, 256 * 8, text.len()]);
+        check_parallel(&text, &config(2, 0));
+        // More segments than lines.
+        check_parallel(&SAMPLE.to_owned(), &config(64, 0));
+        // Long lines are skipped in both.
+        let text = format!("int a;\n{}\nint b;\n", "x".repeat(MAX_PARSED_LINE_BYTES + 1)).repeat(4);
+        check_parallel(&text, &config(5, 0));
+    }
+
+    #[core::prelude::v1::test]
+    fn a_parallel_parse_with_skipped_names_is_the_sequential_one() {
+        let text = nested_text(40);
+        let mask = NAMES
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.starts_with("punctuation") || **name == "operator")
+            .fold(0u64, |mask, (index, _)| mask | 1 << index);
+        let mut want = Model::new(syntax());
+        want.skip = mask;
+        finish(&mut want, &text);
+        // Parsed with the mask, or masked when installed (the theme was probed meanwhile).
+        let (cps, _) = parse_parallel(&text, syntax(), mask, &config(6, 4096), &|| false).unwrap();
+        assert_same_checkpoints(&cps, &want.cps, &text);
+        let (cps, _) = parallel(&text, &config(6, 4096));
+        let mut model = Model::new(syntax());
+        model.skip = mask;
+        model.install(cps, 0);
+        assert_same_checkpoints(&model.cps, &want.cps, &text);
+    }
+
+    #[core::prelude::v1::test]
+    fn an_abandoned_parallel_parse_returns_nothing() {
+        let text = nested_text(80);
+        assert!(parse_parallel(&text, syntax(), 0, &config(4, 4096), &|| true).is_none());
+    }
+
+    /// Random edits, each checked against a full parse.
+    fn random_edits(model: &mut Model, text: &mut String, mut seed: u64, rounds: usize) {
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let inserts = ["/*", "*/", "\n", "\"", "x", "{", "}", "//", "#if 0\n", "#endif\n", "#else\n", "'", "\\\n"];
+        for round in 0..rounds {
+            let mut start = next(text.len().max(1));
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = start;
+            if next(3) == 0 {
+                end = (start + 1 + next(30)).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end += 1;
+                }
+            }
+            let insert = if next(4) == 0 { "" } else { inserts[next(inserts.len())] };
+            text.replace_range(start..end, insert);
+            model.edit(start, end, start + insert.len());
+            if next(2) == 0 {
+                model.step(text, Instant::now() + Duration::from_micros(200));
+                let _ = model.collect(&(0..text.len()));
+            }
+            finish(model, text);
+            assert_eq!(model_spans(model, text), full(text), "round {round}: replaced {start}..{end} with {insert:?}");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn edits_after_a_parallel_first_parse_give_the_same_result_as_parsing_everything_again() {
+        let mut text = nested_text(60);
+        let (mut model, _) = installed(&text, &config(7, 4096));
+        random_edits(&mut model, &mut text, 0x1234_5678_9abc_def1, 120);
+        // Some of them after a parse that needed its fix-up.
+        let mut text = SAMPLE.repeat(150);
+        let (mut model, stats) = installed(&text, &config(9, 0));
+        assert!(stats.fixups > 0);
+        random_edits(&mut model, &mut text, 0x0f0f_1234_8765_abcd, 80);
+    }
+
+    fn shared(text: &str) -> Shared {
+        let mut shared = Shared { model: Model::new(syntax()), text: Rope::new(), version: 0 };
+        shared.apply(None, &Rope::from_str(text));
+        shared
+    }
+
+    /// What the worker does in one parallel attempt, with `meanwhile` run while the lock is
+    /// free. True when the result was installed.
+    fn attempt(shared: &mut Shared, config: &ParallelConfig, meanwhile: impl FnOnce(&mut Shared)) -> Option<bool> {
+        let job = shared.parallel_job(config)?;
+        let (cps, _) = parse_parallel(&job.text, job.syntax, job.skip, config, &|| false).unwrap();
+        meanwhile(shared);
+        Some(shared.finish_parallel(&job, cps))
+    }
+
+    fn type_at(shared: &mut Shared, at: usize, insert: &str) {
+        let mut text = shared.text.to_string();
+        text.insert_str(at, insert);
+        shared.apply(Some((at, at, at + insert.len())), &Rope::from_str(&text));
+    }
+
+    fn check_shared(shared: &mut Shared) {
+        let text = shared.text.to_string();
+        finish(&mut shared.model, &text);
+        assert_eq!(model_spans(&shared.model, &text), full(&text));
+    }
+
+    #[core::prelude::v1::test]
+    fn an_edit_during_a_parallel_parse_makes_it_try_again() {
+        let config = ParallelConfig { threads: 3, segments: 6, min_bytes: 10_000, snap_window: 4096 };
+        let mut shared = shared(&nested_text(60));
+        // The text changes while it parses: not installed, tried again on the new text.
+        assert_eq!(attempt(&mut shared, &config, |shared| type_at(shared, 5, "/*")), Some(false));
+        assert!(!shared.model.finished());
+        assert_eq!(attempt(&mut shared, &config, |_| {}), Some(true));
+        assert!(shared.model.finished());
+        check_shared(&mut shared);
+        let installed = shared.model.cps.iter().map(|cp| cp.byte).collect::<Vec<_>>();
+        let sequential = sequential(&shared.text.to_string()).cps.iter().map(|cp| cp.byte).collect::<Vec<_>>();
+        assert_eq!(installed, sequential);
+        // Once parsed, edits never start another parallel parse.
+        type_at(&mut shared, 3, "*/");
+        assert_eq!(attempt(&mut shared, &config, |_| {}), None);
+        check_shared(&mut shared);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_text_that_keeps_changing_falls_back_to_slices() {
+        let config = ParallelConfig { threads: 3, segments: 6, min_bytes: 10_000, snap_window: 4096 };
+        let mut shared = shared(&nested_text(60));
+        for at in [0, 1000, 20_000] {
+            assert_eq!(attempt(&mut shared, &config, |shared| type_at(shared, at, "\"")), Some(false));
+        }
+        assert_eq!(attempt(&mut shared, &config, |_| {}), None, "only {PARALLEL_TRIES} tries");
+        check_shared(&mut shared);
+        // A new text starts over, and a small one is parsed in slices from the start.
+        shared.apply(None, &Rope::from_str(&nested_text(60)));
+        assert_eq!(attempt(&mut shared, &config, |_| {}), Some(true));
+        check_shared(&mut shared);
+        shared.apply(None, &Rope::from_str(SAMPLE));
+        assert_eq!(attempt(&mut shared, &config, |_| {}), None);
+        check_shared(&mut shared);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_worker_installs_a_parallel_first_parse() {
+        let config = ParallelConfig { threads: 3, segments: 6, min_bytes: 10_000, snap_window: 4096 };
+        let text = nested_text(60);
+        let shared = Arc::new(Mutex::new(shared(&text)));
+        spawn_worker(&shared, config);
+        let started = Instant::now();
+        while !shared.lock().unwrap().model.finished() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the worker did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let guard = shared.lock().unwrap();
+        assert_eq!(guard.model.parallel_tries, PARALLEL_TRIES, "not installed from a parallel parse");
+        assert_eq!(model_spans(&guard.model, &text), full(&text));
+        assert_same_checkpoints(&guard.model.cps, &sequential(&text).cps, &text);
+    }
+
     /// Prints how long parsing a big file takes. Run with
     /// `NANOSUB_BIG_FILE=path cargo test --release -- --ignored --nocapture big_file`.
     #[core::prelude::v1::test]
@@ -1154,6 +1822,35 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let language = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("txt");
         let syntax = find_syntax(language).expect("a syntax");
+        let mut config = ParallelConfig::standard();
+        if let Some(segments) = std::env::var("NANOSUB_BIG_SEGMENTS").ok().and_then(|value| value.parse().ok()) {
+            config.segments = segments;
+        }
+        if let Some(threads) = std::env::var("NANOSUB_BIG_THREADS").ok().and_then(|value| value.parse().ok()) {
+            config.threads = threads;
+        }
+        // Each `_ONLY` switch runs one first parse, for measuring its peak memory on its own.
+        if std::env::var("NANOSUB_BIG_SEQUENTIAL_ONLY").is_ok() {
+            let mut model = Model::new(syntax);
+            let started = Instant::now();
+            while !model.step(&text, Instant::now() + Duration::from_secs(600)) {}
+            println!("incremental first parse alone: {:?} ({} checkpoints)", started.elapsed(), model.cps.len());
+            return;
+        }
+        let started = Instant::now();
+        let (cps, stats) = parse_parallel(&text, syntax, 0, &config, &|| false).unwrap();
+        println!(
+            "parallel first parse: {:?} on {} threads ({} segments, {} needed a fix-up, {} lines parsed again, {} checkpoints)",
+            started.elapsed(),
+            config.threads,
+            stats.segments,
+            stats.fixups,
+            stats.reparsed_lines,
+            cps.len()
+        );
+        if std::env::var("NANOSUB_BIG_PARALLEL_ONLY").is_ok() {
+            return;
+        }
         let started = Instant::now();
         let reference = parse_fresh(syntax, &text, 0, 0);
         println!("whole-file parse (what gpui-kit does after every edit): {:?}", started.elapsed());
@@ -1163,6 +1860,11 @@ mod tests {
         while !model.step(&text, Instant::now() + Duration::from_secs(600)) {}
         println!("incremental first parse: {:?} ({} checkpoints)", started.elapsed(), model.cps.len());
         assert_eq!(model_spans(&model, &text), normalise(reference));
+        assert_eq!(cps.len(), model.cps.len());
+        for (index, (got, want)) in cps.iter().zip(&model.cps).enumerate() {
+            assert!(got.byte == want.byte && got.state == want.state && got.spans == want.spans, "checkpoint {index}");
+        }
+        drop(cps);
         // One keystroke in the middle.
         let mut edited = text.clone();
         let at = edited.len() / 2;

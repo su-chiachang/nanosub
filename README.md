@@ -393,6 +393,8 @@ Dividers, not seen on screen, for the owner to try:
 
 The panes keep their shares when the window is resized, so a pane can end up narrower than 160 px in a small window. Only a drag applies the minimum.
 
+Looked at on screen (screen unlocked, input source irrelevant, mouse and `cmd-alt`/`ctrl` digit keys only): `cmd-alt-2` made two columns with "Group 2: no tabs" in the new one; `ctrl-alt-2` moved the tab there and the focus followed; a click on the left pane switched the focus (the status bar changed between Rust and Python); `ctrl-1`, `ctrl-2` and `f8` moved the focus; `cmd-alt-5` drew the 2x2 grid with "Group 3/4: no tabs"; `cmd-alt-1` went back to one pane with both tabs kept. Dividers: a real drag moved the column divider from the middle to about 400 px and the panes followed, dragging all the way left stopped the left pane at about 160 px (the minimum), a double click on the divider restored equal halves, and in the grid the vertical line dragged to 900 px and the horizontal line to 300 px, each running the full width or height. Not looked at: the focus line colour in a dark theme, a drag over a large-file viewer pane, and releasing the button outside the window.
+
 ## Vi mode
 
 An optional vi-style modal layer, a first subset of Sublime Text's Vintage mode. It is off by default. Turn it on with `"vi_mode": true` in the settings file, or with Preferences: Toggle Vi Mode in the command palette. The palette toggle lasts until quit and is not written to the file. Saving the settings file applies its `vi_mode` only when that value changed. A project file cannot turn vi mode on. When vi mode turns on, every tab starts in normal mode. The status bar shows the mode before the line and column: `NORMAL`, `-- INSERT --`, `-- VISUAL --` or `-- VISUAL LINE --`, followed by the keys of an unfinished command (`NORMAL    2d`).
@@ -702,3 +704,5 @@ What the self-test cannot show:
 - The process is stopped with `SIGKILL` to its group, with no grace period. A plugin that wants to clean up should do it when its input closes.
 - When a command starts while the plugin is idle, the first poll can be up to 100 ms away.
 - A plugin's standard error is not captured or shown in nanosub.
+
+Looked at on screen: with the README's Python example in a scratch plugins folder (`NANOSUB_PLUGINS_DIR`) and `{"keys": "f6", "command": "Word Count: Count Words"}` in `keymap.json`, pressing F6 in a 3-line Rust file made the status bar show `Word Count: 7 words in the file`. The palette rows, the "could not start" and "turned off" dialogs were not looked at.

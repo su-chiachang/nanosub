@@ -318,7 +318,7 @@ I could not take screenshots or click on this run, so none of this has been seen
 
 ### The find field on a 115 MB file, with real keys
 
-With the English input source: `cmd-f` opened the field; typing `SQLITE_SOURCE_ID` and Enter went to the first match (line 458) and marked the others; `cmd-g` moved the current match to line 460 and `cmd-shift-g` back to 458; dragging over text and `cmd-c` put exactly the selected 28 bytes on the clipboard. Escape did not close the field, but the test tool cannot send Escape to this app (checked earlier with other fields), so it stays unverified.
+With the English input source: `cmd-f` opened the field; typing `SQLITE_SOURCE_ID` and Enter went to the first match (line 458) and marked the others; `cmd-g` moved the current match to line 460 and `cmd-shift-g` back to 458; dragging over text and `cmd-c` put exactly the selected 28 bytes on the clipboard. Escape: the test tool cannot send it to this app, so I did not see it myself; the owner pressed `cmd-f` and then `Esc` in this same 115 MB window by hand and reported that the find field disappeared, so Escape closes it.
 
 ### The 256 MB confirmation
 

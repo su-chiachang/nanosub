@@ -39,7 +39,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Indexing, Goto Definition and Symbol | background symbol index | Goto Symbol in the active file (`cmd-r`) | partial (no project index, no Goto Definition) |
 | Build systems | `.sublime-build`, `file_regex`, output panel | `build_systems` in the project file, defaults, output panel, F4 | partial (no variants, no save-before-build) |
 | Distraction free | centered, no chrome | centred column, no chrome (`ctrl-cmd-shift-f`) | partial |
-| Vintage mode | vi subset | none | none (large) |
+| Vintage mode | vi subset | normal, insert, visual and visual-line modes; motions, operators and text objects with counts, `.`, one register, `* # n N`; `vi_mode` setting and Preferences: Toggle Vi Mode | partial (no `/` search, marks, macros, ex commands or block cursor; unit- and self-tested, not seen on screen) |
 | Spell checking | Hunspell | none | none |
 | Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light, dark, and a theme-set JSON file (`theme_file`) | partial (Sublime's own formats are not read) |
 | Minimap, plugin API (Python) | yes | no | **skip** |
@@ -60,7 +60,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 6: completions and snippets.** Word completion from the open file through gpui-kit's completion provider, then a snippet subset (tab stops, default text, mirrored fields, a few variables). Exit: typing and Tab in a scratch file.
 
-**Phase 7: decide with the user before starting.** Symbol index and Goto Definition (per-language extraction), build systems (run a command, `file_regex`, output panel), Vintage-style modal editing, split panes (built, see the README's Split panes section) and tab multi-select, spell checking, a colour-scheme file format. Each is a subsystem; cost and value should be weighed once phases 1 to 6 are in.
+**Phase 7: decide with the user before starting.** Symbol index and Goto Definition (per-language extraction), build systems (run a command, `file_regex`, output panel), Vintage-style modal editing (a first subset built, see the README's Vi mode section), split panes (built, see the README's Split panes section) and tab multi-select, spell checking, a colour-scheme file format. Each is a subsystem; cost and value should be weighed once phases 1 to 6 are in.
 
 **Never (for this prototype):** Python plugin host and API, Sublime Merge links, minimap, tab drag reorder unless gpui-kit adds it.
 

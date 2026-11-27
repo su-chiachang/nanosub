@@ -9,8 +9,11 @@ mod symbols;
 mod huge;
 mod paged;
 mod layout;
+mod vi;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -115,6 +118,7 @@ fn automation_running() -> bool {
     [
         "NANOSUB_SELFTEST",
         "NANOSUB_SELFTEST_GROUPS",
+        "NANOSUB_SELFTEST_VI",
         "NANOSUB_BENCH_SCROLL",
         "NANOSUB_BENCH_TYPE",
         "NANOSUB_BENCH_HUGE",
@@ -474,7 +478,147 @@ struct Nanosub {
     settings: Settings,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
+    /// Vi mode is on (from `vi_mode` in the settings, or Preferences: Toggle Vi Mode).
+    vi_enabled: bool,
+    /// Each editor tab's vi state, by tab id; filled in while vi mode is on.
+    vi_states: std::collections::HashMap<u64, ViBuffer>,
+    /// The register and the last change, shared by every tab.
+    vi_shared: vi::Shared,
+    /// The keystroke interceptor; it exists only while vi mode is on.
+    vi_interceptor: Option<Subscription>,
+    vi_probe: Rc<ViProbe>,
 }
+
+#[derive(Default)]
+struct ViBuffer {
+    engine: vi::Vi,
+    /// Read by the tab's input handler at the moment text arrives: true only in insert mode.
+    text_allowed: Rc<Cell<bool>>,
+}
+
+/// For `NANOSUB_SELFTEST_VI`: counts calls into the vi input handler, and can let one key go
+/// past the interceptor to show that the handler, not only the interceptor, keeps text out.
+#[derive(Default)]
+struct ViProbe {
+    handler_calls: Cell<usize>,
+    pass_next_key: Cell<bool>,
+}
+
+/// What the interceptor does after the engine has run: things that must happen outside the
+/// `Nanosub` update (dispatching the editor's own actions).
+struct ViAfter {
+    escape: bool,
+    undo: usize,
+    redo: usize,
+}
+
+/// The editor's own input handler with one change: outside insert mode it takes no text and
+/// tells the platform to send printable keys to key handling before an input method, so a vi
+/// command key never becomes text. gpui documents `prefers_ime_for_printable_keys` for exactly
+/// this (vim insert mode true, normal mode false). Every other call goes to the editor's own
+/// handler unchanged. `text_allowed` is read at the moment of the call, so a frame drawn
+/// before a mode change cannot leave a stale answer behind.
+struct ViInputHandler {
+    inner: ElementInputHandler<EditorState>,
+    text_allowed: Rc<Cell<bool>>,
+    probe: Rc<ViProbe>,
+}
+
+impl InputHandler for ViInputHandler {
+    fn selected_text_range(&mut self, ignore_disabled_input: bool, window: &mut Window, cx: &mut App) -> Option<UTF16Selection> {
+        self.inner.selected_text_range(ignore_disabled_input, window, cx)
+    }
+
+    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<std::ops::Range<usize>> {
+        self.inner.marked_text_range(window, cx)
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        self.inner.text_for_range(range_utf16, adjusted_range, window, cx)
+    }
+
+    fn replace_text_in_range(&mut self, replacement_range: Option<std::ops::Range<usize>>, text: &str, window: &mut Window, cx: &mut App) {
+        self.probe.handler_calls.set(self.probe.handler_calls.get() + 1);
+        if self.text_allowed.get() {
+            self.inner.replace_text_in_range(replacement_range, text, window, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.probe.handler_calls.set(self.probe.handler_calls.get() + 1);
+        if self.text_allowed.get() {
+            self.inner.replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range, window, cx);
+        }
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        self.inner.unmark_text(window, cx)
+    }
+
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+        if self.text_allowed.get() {
+            self.inner.paste(item, window, cx);
+        }
+    }
+
+    fn bounds_for_range(&mut self, range_utf16: std::ops::Range<usize>, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        self.inner.bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn selection_bounds_for_range(&mut self, range_utf16: std::ops::Range<usize>, window: &mut Window, cx: &mut App) -> Vec<Bounds<Pixels>> {
+        self.inner.selection_bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn character_index_for_point(&mut self, point: Point<Pixels>, window: &mut Window, cx: &mut App) -> Option<usize> {
+        self.inner.character_index_for_point(point, window, cx)
+    }
+
+    fn set_selected_text_range(&mut self, range_utf16: std::ops::Range<usize>, window: &mut Window, cx: &mut App) {
+        self.inner.set_selected_text_range(range_utf16, window, cx)
+    }
+
+    fn element_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
+        self.inner.element_bounds(window, cx)
+    }
+
+    fn text_length_utf16(&mut self, window: &mut Window, cx: &mut App) -> Option<usize> {
+        self.inner.text_length_utf16(window, cx)
+    }
+
+    fn apple_press_and_hold_enabled(&mut self) -> bool {
+        self.inner.apple_press_and_hold_enabled()
+    }
+
+    fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.inner.accepts_text_input(window, cx)
+    }
+
+    fn text_input_editable_range(&mut self, window: &mut Window, cx: &mut App) -> Option<std::ops::Range<usize>> {
+        self.inner.text_input_editable_range(window, cx)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.text_allowed.get() && self.inner.prefers_ime_for_printable_keys(window, cx)
+    }
+
+    fn text_input_configuration(&mut self, window: &mut Window, cx: &mut App) -> TextInputConfiguration {
+        self.inner.text_input_configuration(window, cx)
+    }
+}
+
 
 struct SnippetSession {
     editor: Entity<EditorState>,
@@ -560,6 +704,7 @@ enum PaletteCommand {
     FocusPreviousGroup,
     MoveTabToNextGroup,
     MoveTabToPreviousGroup,
+    ToggleViMode,
     Quit,
 }
 
@@ -628,6 +773,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("View: Move Tab to Next Group", "shift-f8", PaletteCommand::MoveTabToNextGroup),
     ("View: Move Tab to Previous Group", "shift-f7", PaletteCommand::MoveTabToPreviousGroup),
     ("Quit", "cmd-q", PaletteCommand::Quit),
+    ("Preferences: Toggle Vi Mode", "", PaletteCommand::ToggleViMode),
 ];
 
 /// Key bindings of the split-pane commands, taken from the shortcut column of `COMMANDS` so
@@ -1285,6 +1431,8 @@ struct Settings {
     theme_file: Option<PathBuf>,
     /// Files this size or larger open in the read-only viewer; 0 turns the viewer off.
     large_file_threshold_mb: u64,
+    /// Vi-style modal editing (see `vi.rs`); off unless the settings file turns it on.
+    vi_mode: bool,
 }
 
 impl Default for Settings {
@@ -1309,11 +1457,12 @@ impl Default for Settings {
             parallel_parse: true,
             theme_file: None,
             large_file_threshold_mb: 16,
+            vi_mode: false,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -1434,6 +1583,7 @@ impl Settings {
             for (key, field) in [
                 ("hot_exit", &mut settings.hot_exit),
                 ("sidebar_on_right", &mut settings.sidebar_on_right),
+                ("vi_mode", &mut settings.vi_mode),
             ] {
                 if let Some(flag) = value[key].as_bool() {
                     *field = flag;
@@ -1679,7 +1829,15 @@ impl Nanosub {
             waiters: Vec::new(),
             settings: Settings::load(),
             session_enabled: false,
+            vi_enabled: false,
+            vi_states: std::collections::HashMap::new(),
+            vi_shared: vi::Shared::default(),
+            vi_interceptor: None,
+            vi_probe: Rc::new(ViProbe::default()),
         };
+        if this.settings.vi_mode {
+            this.set_vi_enabled(true, cx);
+        }
         let weak_this = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak_this
@@ -1743,6 +1901,8 @@ impl Nanosub {
             this.start_self_test(window, cx);
         } else if let Ok(mode) = std::env::var("NANOSUB_SELFTEST_GROUPS") {
             this.start_groups_self_test(mode == "restore", window, cx);
+        } else if std::env::var_os("NANOSUB_SELFTEST_VI").is_some() {
+            this.start_vi_self_test(window, cx);
         }
         if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
             println!("tabs at start: {}", this.summary());
@@ -2697,8 +2857,12 @@ impl Nanosub {
             PaletteCommand::FocusPreviousGroup => self.focus_group_step(-1, window, cx),
             PaletteCommand::MoveTabToNextGroup => self.move_tab_step(1, window, cx),
             PaletteCommand::MoveTabToPreviousGroup => self.move_tab_step(-1, window, cx),
+            PaletteCommand::ToggleViMode => {
+                self.set_vi_enabled(!self.vi_enabled, cx);
+                self.refocus(window, cx);
+            }
             PaletteCommand::Quit => self.quit(&Quit, window, cx),
-                }
+        }
     }
 
     fn open_snippets(&mut self, _: &OpenSnippets, window: &mut Window, cx: &mut Context<Self>) {
@@ -3017,7 +3181,11 @@ impl Nanosub {
 
     /// Re-reads the user settings and every tab's project settings and applies them.
     fn refresh_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vi_before = self.settings.vi_mode;
         self.settings = Settings::load();
+        if self.settings.vi_mode != vi_before {
+            self.set_vi_enabled(self.settings.vi_mode, cx);
+        }
         self.settings.apply_theme(window, cx);
         for index in 0..self.buffers.len() {
             let settings = self.settings_for(self.buffers[index].path.as_deref());
@@ -3303,6 +3471,9 @@ impl Nanosub {
             Some((selected, next.end))
         });
         self.quick_add = state.map(|(anchor, last_end)| (editor, anchor, last_end));
+        if self.quick_add.is_some() {
+            self.vi_step_aside(cx);
+        }
     }
 
     /// Sublime's ctrl-cmd-g: selects every occurrence of the selected text (or word).
@@ -3310,13 +3481,13 @@ impl Nanosub {
         let Some(buffer) = self.active_buffer() else {
             return;
         };
-        buffer.editor.update(cx, |editor, cx| {
+        let selected_some = buffer.editor.update(cx, |editor, cx| {
             let text = editor.value().to_string();
             let mut selected = editor.selected_range();
             if selected.is_empty() {
                 match multi::word_range_at(&text, selected.start) {
                     Some(word) => selected = word,
-                    None => return,
+                    None => return false,
                 }
             }
             let occurrences = multi::all_occurrences(&text, &text[selected.clone()], 10_000);
@@ -3327,7 +3498,11 @@ impl Nanosub {
             for occurrence in occurrences {
                 editor.add_selection(occurrence, cx);
             }
+            true
         });
+        if selected_some {
+            self.vi_step_aside(cx);
+        }
     }
 
     /// Sublime's cmd-shift-l: a selection over several lines becomes one cursor at the end of
@@ -3336,11 +3511,11 @@ impl Nanosub {
         let Some(buffer) = self.active_buffer() else {
             return;
         };
-        buffer.editor.update(cx, |editor, cx| {
+        let split = buffer.editor.update(cx, |editor, cx| {
             let text = editor.value().to_string();
             let selected = editor.selected_range();
             if selected.is_empty() {
-                return;
+                return false;
             }
             let mut ends = multi::line_ends_within(&text, selected).into_iter();
             if let Some(first) = ends.next() {
@@ -3349,7 +3524,11 @@ impl Nanosub {
             for end in ends {
                 editor.add_selection(end..end, cx);
             }
+            true
         });
+        if split {
+            self.vi_step_aside(cx);
+        }
     }
 
     fn goto_symbol(&mut self, _: &GotoSymbol, window: &mut Window, cx: &mut Context<Self>) {
@@ -3795,6 +3974,420 @@ impl Nanosub {
         self.active_buffer().map(Buffer::title)
     }
 
+    /// Turns vi mode on or off. While it is on, a keystroke interceptor (which runs before any
+    /// key binding and before text input) feeds keys to the active tab's vi engine; while it is
+    /// off nothing is registered at all, so the editor behaves exactly as without vi.
+    fn set_vi_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.vi_enabled = on;
+        self.vi_states.clear();
+        self.vi_interceptor = None;
+        if on {
+            let weak = cx.weak_entity();
+            self.vi_interceptor = Some(cx.intercept_keystrokes(move |event, window, cx| {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                let Some(after) = this.update(cx, |this, cx| this.vi_keystroke(&event.keystroke, window, cx)) else {
+                    return; // not for vi: bindings and text input see the key as usual
+                };
+                // The editor's own actions, dispatched to the focused editor after this
+                // keystroke (deferred, so nothing here is re-entered).
+                if after.escape {
+                    window.dispatch_action(Box::new(gpui_kit::component::input::Escape), cx);
+                }
+                for _ in 0..after.undo {
+                    window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+                }
+                for _ in 0..after.redo {
+                    window.dispatch_action(Box::new(gpui_kit::component::input::Redo), cx);
+                }
+                if after.undo + after.redo > 0 {
+                    let weak = weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        weak.update(cx, |this, cx| this.vi_after_history(window, cx)).ok();
+                    });
+                }
+                // Stops key bindings, and makes the platform report the key as handled so it
+                // is not turned into text either.
+                cx.stop_propagation();
+            }));
+        }
+        cx.notify();
+    }
+
+    /// The active editor tab if it has the keyboard (not its find field, not a palette, not
+    /// the large-file viewer).
+    fn vi_target(&self, window: &Window, cx: &App) -> Option<(u64, Entity<EditorState>)> {
+        let buffer = self.active_buffer()?;
+        if buffer.huge.is_some() {
+            return None;
+        }
+        let editor = buffer.editor.clone();
+        editor.focus_handle(cx).is_focused(window).then_some((buffer.id, editor))
+    }
+
+    /// One keystroke while vi mode is on. None lets the key go on as if vi were off.
+    fn vi_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> Option<ViAfter> {
+        if !self.vi_enabled || keystroke.is_modifier_key() {
+            return None;
+        }
+        let (id, editor) = self.vi_target(window, cx)?;
+        if self.vi_probe.pass_next_key.take() {
+            return None;
+        }
+        let modifiers = keystroke.modifiers;
+        if modifiers.platform && modifiers.alt && matches!(keystroke.key.as_str(), "up" | "down") {
+            // The editor adds a cursor above or below: several cursors, so vi steps aside.
+            self.vi_step_aside(cx);
+            return None;
+        }
+        let key = vi::key_from(
+            &keystroke.key,
+            keystroke.key_char.as_deref(),
+            modifiers.control,
+            modifiers.alt,
+            modifiers.platform,
+            modifiers.shift,
+        )?;
+        let buffer = self.active_buffer()?;
+        let (tab_size, hard_tabs) = buffer.detected_indent.unwrap_or((buffer.settings.tab_size, !buffer.settings.translate_tabs_to_spaces));
+        let config = vi::Config {
+            indent: if hard_tabs { "\t".to_owned() } else { " ".repeat(tab_size) },
+            tab_size,
+            newline: if buffer.line_ending == "CRLF" { "\r\n" } else { "\n" },
+        };
+        let state = self.vi_states.entry(id).or_default();
+        if state.engine.mode() == vi::Mode::Insert && key != vi::Key::Esc {
+            return None; // insert mode: the key types or runs its binding as usual
+        }
+        let (text, selection, reversed) = {
+            let editor = editor.read(cx);
+            (editor.value().to_string(), editor.selected_range(), editor.is_selection_reversed())
+        };
+        let outcome = state.engine.key(&mut self.vi_shared, &text, selection, reversed, key, &config);
+        state.text_allowed.set(state.engine.mode() == vi::Mode::Insert);
+        editor.update(cx, |editor, cx| {
+            if let Some(edit) = &outcome.edit
+                && !(edit.range.is_empty() && edit.text.is_empty())
+            {
+                // One replacement per command, so one undo step.
+                editor.set_selected_range(edit.range.clone(), cx);
+                editor.replace(edit.text.clone(), window, cx);
+            }
+            editor.set_selected_range_with_direction(outcome.selection.clone(), outcome.reversed, cx);
+        });
+        cx.notify();
+        Some(ViAfter { escape: outcome.escape_editor, undo: outcome.undo, redo: outcome.redo })
+    }
+
+    /// After `u` or `ctrl-r` ran the editor's undo or redo: normal mode at the restored spot.
+    fn vi_after_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, editor)) = self.vi_target(window, cx) else {
+            return;
+        };
+        let (text, selection) = {
+            let editor = editor.read(cx);
+            (editor.value().to_string(), editor.selected_range())
+        };
+        let state = self.vi_states.entry(id).or_default();
+        let caret = state.engine.after_history(&text, selection);
+        state.text_allowed.set(false);
+        editor.update(cx, |editor, cx| editor.set_selected_range(caret, cx));
+        cx.notify();
+    }
+
+    /// Several cursors now exist in the active tab: vi switches to insert mode so typing edits
+    /// every cursor as usual; Escape collapses them and returns to normal mode.
+    fn vi_step_aside(&mut self, cx: &mut Context<Self>) {
+        if !self.vi_enabled {
+            return;
+        }
+        let Some(buffer) = self.active_buffer().filter(|buffer| buffer.huge.is_none()) else {
+            return;
+        };
+        let state = self.vi_states.entry(buffer.id).or_default();
+        state.engine.step_aside();
+        state.text_allowed.set(true);
+        cx.notify();
+    }
+
+    /// `NANOSUB_SELFTEST_VI=1` with `NANOSUB_SELFTEST_FILES=<scratch file>`: opens the file,
+    /// replaces its text in the buffer (the file is never saved), and sends keystrokes through
+    /// `Window::dispatch_keystroke`, the same dispatch a real key press goes through: the
+    /// interceptor, the key bindings, then the platform input handler for text. Checks the
+    /// text, the cursor and the mode after each step, prints the results and exits with the
+    /// number of failures as the status.
+    fn start_vi_self_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = std::env::var("NANOSUB_SELFTEST_FILES")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|path| !path.is_empty())
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))
+            .collect();
+        let file = files.first().cloned();
+        // Optional: a file of at least 1 MB, opened in the large-file viewer with vi on.
+        let big = files.get(1).cloned();
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(file) = file else {
+                println!("selftest vi: NANOSUB_SELFTEST_FILES needs a scratch file");
+                std::process::exit(2);
+            };
+            let on_disk = std::fs::read(&file).ok();
+            let failures = Rc::new(Cell::new(0usize));
+            const START: &str = "alpha beta gamma\ndelta epsilon\nzeta\n";
+            // The editor's text with `|` at the caret, the vi status and whether the tab is dirty.
+            let state = |this: &Nanosub, cx: &App| -> (String, String, bool) {
+                let Some(buffer) = this.active_buffer() else {
+                    return (String::new(), String::new(), false);
+                };
+                let editor = buffer.editor.read(cx);
+                let mut text = editor.value().to_string();
+                let range = editor.selected_range();
+                let caret = if editor.is_selection_reversed() { range.start } else { range.end };
+                text.insert(caret, '|');
+                let status = this.vi_states.get(&buffer.id).filter(|_| this.vi_enabled).map(|state| state.engine.status()).unwrap_or_default();
+                (text, status, buffer.dirty)
+            };
+            let check = {
+                let failures = failures.clone();
+                move |label: &str, ok: bool, detail: String| {
+                    if !ok {
+                        failures.set(failures.get() + 1);
+                    }
+                    println!("selftest vi {} {label}: {detail}", if ok { "ok  " } else { "FAIL" });
+                }
+            };
+            // Keys as typed: `<esc>`, `<cr>`, `<c-r>`, `<c-[>`, other characters as themselves
+            // (upper case and symbols with shift and the character in `key_char`, as macOS
+            // reports them).
+            let keystrokes = |spec: &str| -> Vec<Keystroke> {
+                let mut out = Vec::new();
+                let mut rest = spec;
+                while let Some(c) = rest.chars().next() {
+                    if c == '<'
+                        && let Some(close) = rest.find('>')
+                    {
+                        let name: Option<&'static str> = match &rest[1..close] {
+                            "esc" => Some("escape"),
+                            "cr" => Some("enter"),
+                            "c-r" => Some("ctrl-r"),
+                            "c-[" => Some("ctrl-["),
+                            "bs" => Some("backspace"),
+                            "down" => Some("down"),
+                            "cmd-f" => Some("cmd-f"),
+                            _ => None,
+                        };
+                        if let Some(keystroke) = name.and_then(|name| Keystroke::parse(name).ok()) {
+                            out.push(keystroke);
+                        }
+                        rest = &rest[close + 1..];
+                        continue;
+                    }
+                    let shifted = c.is_ascii_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(c);
+                    out.push(Keystroke {
+                        modifiers: Modifiers { shift: shifted, ..Modifiers::default() },
+                        key: if c == ' ' { "space".to_owned() } else { c.to_ascii_lowercase().to_string() },
+                        key_char: Some(c.to_string()),
+                    });
+                    rest = &rest[c.len_utf8()..];
+                }
+                out
+            };
+            macro_rules! pause {
+                () => {
+                    cx.background_executor().timer(step_pause())
+                };
+            }
+            macro_rules! press {
+                ($spec:expr) => {
+                    for keystroke in keystrokes($spec) {
+                        cx.update(|window, cx| {
+                            window.dispatch_keystroke(keystroke, cx);
+                        })
+                        .ok();
+                    }
+                    pause!().await;
+                };
+            }
+            macro_rules! expect {
+                ($label:expr, $text:expr, $status:expr) => {
+                    let (text, status, _) = this.update(cx, |this, cx| state(this, cx)).unwrap_or_default();
+                    check($label, text == $text && status == $status, format!("{text:?} {status:?}"));
+                };
+            }
+
+            pause!().await;
+            this.update_in(cx, |this, window, cx| {
+                this.open_paths(vec![file.clone()], window, cx);
+                if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_value(START, window, cx);
+                        editor.set_selected_range(0..0, cx);
+                    });
+                }
+                this.refocus(window, cx);
+            })
+            .ok();
+            pause!().await;
+            let off = this.update(cx, |this, _| !this.vi_enabled && this.vi_interceptor.is_none() && !this.settings.vi_mode).unwrap_or(false);
+            check("vi mode is off by default (no interceptor)", off, String::new());
+            let text_bounds = |this: &Nanosub, cx: &App| this.active_buffer().and_then(|buffer| buffer.editor.read(cx).text_bounds());
+            let bounds_off = this.update(cx, |this, cx| text_bounds(this, cx)).ok().flatten();
+            press!("jk");
+            expect!("with vi off, j and k are typed", "jk|alpha beta gamma\ndelta epsilon\nzeta\n", "");
+            this.update_in(cx, |this, window, cx| {
+                if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_value(START, window, cx);
+                        editor.set_selected_range(0..0, cx);
+                    });
+                }
+                this.buffers.iter_mut().for_each(|buffer| buffer.dirty = false);
+                this.run_palette_command(PaletteCommand::ToggleViMode, window, cx);
+            })
+            .ok();
+            pause!().await;
+            expect!("Toggle Vi Mode turns it on in normal mode", "|alpha beta gamma\ndelta epsilon\nzeta\n", "NORMAL");
+            let bounds_on = this.update(cx, |this, cx| text_bounds(this, cx)).ok().flatten();
+            check(
+                "the editor's text bounds are the same with vi on (the wrapper element changes no layout)",
+                bounds_off.is_some() && bounds_on == bounds_off,
+                format!("{bounds_off:?} / {bounds_on:?}"),
+            );
+            press!("zqQ!Z");
+            expect!("printable keys without a command are not typed", "|alpha beta gamma\ndelta epsilon\nzeta\n", "NORMAL");
+            press!("w");
+            expect!("w", "alpha |beta gamma\ndelta epsilon\nzeta\n", "NORMAL");
+            press!("2d");
+            expect!("a pending operator shows in the status bar", "alpha |beta gamma\ndelta epsilon\nzeta\n", "NORMAL    2d");
+            press!("<esc>dw");
+            let dirty = this.update(cx, |this, _| this.active_buffer().is_some_and(|buffer| buffer.dirty)).unwrap_or(false);
+            expect!("Escape cancels, then dw", "alpha |gamma\ndelta epsilon\nzeta\n", "NORMAL");
+            check("the edit marks the tab unsaved", dirty, String::new());
+            press!("u");
+            expect!("u undoes through the editor's own undo", "alpha |beta gamma\ndelta epsilon\nzeta\n", "NORMAL");
+            press!("<c-r>");
+            expect!("ctrl-r redoes", "alpha |gamma\ndelta epsilon\nzeta\n", "NORMAL");
+            let calls_before = this.update(cx, |this, _| this.vi_probe.handler_calls.get()).unwrap_or(0);
+            press!("ciwGAMMA<esc>");
+            let calls_after = this.update(cx, |this, _| this.vi_probe.handler_calls.get()).unwrap_or(0);
+            expect!("ciw, typing in insert mode, Escape", "alpha GAMM|A\ndelta epsilon\nzeta\n", "NORMAL");
+            check(
+                "insert-mode text went through the vi input handler (it is the one installed)",
+                calls_after >= calls_before + 5,
+                format!("{calls_before} -> {calls_after} calls"),
+            );
+            press!("i");
+            expect!("i shows insert mode", "alpha GAMM|A\ndelta epsilon\nzeta\n", "-- INSERT --");
+            press!("<c-[>");
+            expect!("ctrl-[ leaves insert mode like Escape", "alpha GAM|MA\ndelta epsilon\nzeta\n", "NORMAL");
+            press!("jdd");
+            expect!("j then dd", "alpha GAMMA\n|zeta\n", "NORMAL");
+            press!("P");
+            expect!("P puts the deleted line above", "alpha GAMMA\n|delta epsilon\nzeta\n", "NORMAL");
+            press!("$x.");
+            expect!("$, x and . repeat", "alpha GAMMA\ndelta epsi|l\nzeta\n", "NORMAL");
+            press!("ggvey");
+            expect!("visual e then y", "|alpha GAMMA\ndelta epsil\nzeta\n", "NORMAL");
+            press!("Vj");
+            expect!("visual line mode over two lines", "alpha GAMMA\ndelta epsil\n|zeta\n", "-- VISUAL LINE --");
+            press!(">");
+            expect!("> indents both lines", "    |alpha GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            // The input handler on its own: let one key past the interceptor. It reaches the
+            // platform input handler as text, which must drop it in normal mode.
+            let calls_before = this.update(cx, |this, _| {
+                this.vi_probe.pass_next_key.set(true);
+                this.vi_probe.handler_calls.get()
+            })
+            .unwrap_or(0);
+            press!("x");
+            let calls_after = this.update(cx, |this, _| this.vi_probe.handler_calls.get()).unwrap_or(0);
+            expect!("a key past the interceptor is dropped by the input handler", "    |alpha GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            check("the vi input handler saw that text", calls_after == calls_before + 1, format!("{calls_before} -> {calls_after} calls"));
+            // A palette has its own input: vi must leave it alone.
+            this.update_in(cx, |this, window, cx| this.open_palette(PaletteMode::Commands, window, cx)).ok();
+            pause!().await;
+            press!("jx");
+            let palette_query = this.update(cx, |this, cx| this.palette.as_ref().map(|palette| palette.input.read(cx).value().to_string())).unwrap_or_default();
+            expect!("keys in the command palette leave the document alone", "    |alpha GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            check("and are typed into the palette", palette_query.as_deref() == Some("jx"), format!("{palette_query:?}"));
+            this.update_in(cx, |this, window, cx| this.close_palette(window, cx)).ok();
+            pause!().await;
+            this.update_in(cx, |this, window, cx| this.quick_add_next(&QuickAddNext, window, cx)).ok();
+            pause!().await;
+            expect!("Quick Add Next makes vi step aside into insert mode", "    |alpha GAMMA\n    delta epsil\nzeta\n".replace("|alpha", "alpha|"), "-- INSERT --");
+            press!("<esc>");
+            expect!("Escape after stepping aside", "    alph|a GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            // The editor's own find field (cmd-f) has its own focus: vi leaves it alone.
+            press!("<cmd-f>");
+            let editor_focused = this
+                .update_in(cx, |this, window, cx| this.active_buffer().is_some_and(|buffer| buffer.editor.focus_handle(cx).is_focused(window)))
+                .unwrap_or(true);
+            press!("jx");
+            expect!("keys typed in the editor's find field leave the document alone", "    alph|a GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            check("the find field had the keyboard, not the editor", !editor_focused, String::new());
+            press!("<esc>");
+            this.update_in(cx, |this, window, cx| this.refocus(window, cx)).ok();
+            pause!().await;
+            // The large-file viewer: vi must not touch it.
+            if let Some(big) = &big {
+                let big_before = std::fs::read(big).ok();
+                let threshold = this.update(cx, |this, _| std::mem::replace(&mut this.settings.large_file_threshold_mb, 1)).unwrap_or(16);
+                this.update_in(cx, |this, window, cx| this.open_paths(vec![big.clone()], window, cx)).ok();
+                pause!().await;
+                let viewer_status = |this: &Nanosub, cx: &App| this.active_buffer().and_then(|buffer| buffer.huge.as_ref().map(|view| view.read(cx).status()));
+                let status_before = this.update(cx, |this, cx| viewer_status(this, cx)).ok().flatten();
+                press!("<down><down>jx");
+                let (status_after, has_vi_state) = this
+                    .update(cx, |this, cx| (viewer_status(this, cx), this.active_buffer().is_some_and(|buffer| this.vi_states.contains_key(&buffer.id))))
+                    .unwrap_or((None, true));
+                check(
+                    "the large-file viewer still gets its keys (down scrolls), with no vi state",
+                    status_before.is_some() && status_after != status_before && !has_vi_state,
+                    format!("{status_before:?} -> {status_after:?}"),
+                );
+                check("and the large file is unchanged", std::fs::read(big).ok() == big_before, String::new());
+                this.update_in(cx, |this, window, cx| {
+                    this.close_tab(&CloseTab, window, cx);
+                    this.settings.large_file_threshold_mb = threshold;
+                    this.refocus(window, cx);
+                })
+                .ok();
+                pause!().await;
+                expect!("back in the scratch tab, still in normal mode", "    alph|a GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            }
+            this.update_in(cx, |this, window, cx| this.run_palette_command(PaletteCommand::ToggleViMode, window, cx)).ok();
+            pause!().await;
+            let off = this.update(cx, |this, _| !this.vi_enabled && this.vi_interceptor.is_none()).unwrap_or(false);
+            check("Toggle Vi Mode again turns it off", off, String::new());
+            // Saving the settings file applies `vi_mode`. Only with NANOSUB_SETTINGS_FILE naming
+            // a file that does not exist yet, so a real settings file is never touched.
+            if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE").map(PathBuf::from).filter(|path| !path.exists()) {
+                let mut flags = Vec::new();
+                for on in [true, false] {
+                    std::fs::write(&path, format!("{{\"vi_mode\": {on}}}\n")).ok();
+                    this.update_in(cx, |this, window, cx| this.refresh_settings(window, cx)).ok();
+                    flags.push(this.update(cx, |this, _| this.vi_enabled && this.vi_interceptor.is_some()).unwrap_or(false));
+                }
+                std::fs::remove_file(&path).ok();
+                this.update_in(cx, |this, window, cx| {
+                    this.refresh_settings(window, cx);
+                    this.refocus(window, cx);
+                })
+                .ok();
+                pause!().await;
+                check("saving vi_mode true, then false, in the settings file turns it on, then off", flags == [true, false], format!("{flags:?}"));
+            }
+            press!("k");
+            expect!("with vi off again, k is typed", "    alphk|a GAMMA\n    delta epsil\nzeta\n", "");
+            let unchanged = std::fs::read(&file).ok() == on_disk;
+            check("the scratch file on disk was never written", unchanged, String::new());
+            println!("selftest vi: {} failure(s)", failures.get());
+            std::process::exit(failures.get().min(100) as i32);
+        })
+        .detach();
+    }
+
     /// `NANOSUB_SELFTEST_GROUPS=1`: opens the five files of `NANOSUB_SELFTEST_FILES` into split
     /// panes through the same methods the commands and key bindings call, checks the groups
     /// after every step, saves the session to `NANOSUB_SESSION_FILE` (only when that is set)
@@ -4199,7 +4792,30 @@ impl Nanosub {
         if let Some(family) = &buffer.settings.font_family {
             editor = editor.font_family(family.clone());
         }
-        Some(editor.into_any_element())
+        let Some(vi) = self.vi_states.get(&buffer.id).filter(|_| self.vi_enabled) else {
+            return Some(editor.into_any_element());
+        };
+        // Vi mode: after the editor has registered its input handler, an element painted after
+        // it registers the vi wrapper, which then wins (gpui keeps the last one registered for
+        // the focused element).
+        let state = buffer.editor.clone();
+        let text_allowed = vi.text_allowed.clone();
+        let probe = self.vi_probe.clone();
+        let wrapper = canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let focus = state.focus_handle(cx);
+                // The bounds the editor gave its own handler, so IME windows land in the same place.
+                let Some(bounds) = state.read(cx).text_bounds() else {
+                    return;
+                };
+                let inner = ElementInputHandler::new(bounds, state.clone());
+                window.handle_input(&focus, ViInputHandler { inner, text_allowed, probe }, cx);
+            },
+        )
+        .absolute()
+        .size_full();
+        Some(div().relative().size_full().child(editor).child(wrapper).into_any_element())
     }
 }
 
@@ -4266,6 +4882,13 @@ impl Render for Nanosub {
             }
         }
 
+        if self.vi_enabled {
+            let ids: Vec<u64> = self.buffers.iter().filter(|buffer| buffer.huge.is_none()).map(|buffer| buffer.id).collect();
+            self.vi_states.retain(|id, _| ids.contains(id));
+            for id in ids {
+                self.vi_states.entry(id).or_default();
+            }
+        }
         let distraction_free = self.distraction_free;
         let this = cx.entity();
         let multi = self.groups.groups().len() > 1;
@@ -4341,6 +4964,10 @@ impl Render for Nanosub {
             };
             let left = match &self.branch {
                 Some(branch) => format!("{left}    {branch}"),
+                None => left,
+            };
+            let left = match self.vi_states.get(&buffer.id).filter(|_| self.vi_enabled) {
+                Some(vi) => format!("{}    {left}", vi.engine.status()),
                 None => left,
             };
             let language = state.language_name();
@@ -5009,6 +5636,21 @@ mod tests {
         assert!(load_project_at(&root).is_none());
         assert_eq!(project_files(&root).len(), 3);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn vi_mode_is_off_by_default_and_only_the_user_settings_turn_it_on() {
+        assert!(!Settings::default().vi_mode);
+        let defaults: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS_JSON).unwrap();
+        assert_eq!(defaults["vi_mode"], serde_json::Value::Bool(false), "the default settings file lists it, off");
+        let mut settings = Settings::default();
+        settings.overlay(&serde_json::json!({"vi_mode": true}), true);
+        assert!(!settings.vi_mode, "a project cannot turn on vi mode");
+        settings.overlay(&serde_json::json!({"vi_mode": "yes"}), false);
+        assert!(!settings.vi_mode, "a wrong type is ignored");
+        settings.overlay(&serde_json::json!({"vi_mode": true}), false);
+        assert!(settings.vi_mode);
+        assert!(COMMANDS.iter().any(|(title, keys, _)| *title == "Preferences: Toggle Vi Mode" && keys.is_empty()), "a palette command with no key");
     }
 
     #[core::prelude::v1::test]

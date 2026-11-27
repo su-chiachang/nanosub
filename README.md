@@ -320,6 +320,10 @@ I could not take screenshots or click on this run, so none of this has been seen
 
 With the English input source: `cmd-f` opened the field; typing `SQLITE_SOURCE_ID` and Enter went to the first match (line 458) and marked the others; `cmd-g` moved the current match to line 460 and `cmd-shift-g` back to 458; dragging over text and `cmd-c` put exactly the selected 28 bytes on the clipboard. Escape: the test tool cannot send it to this app, so I did not see it myself; the owner pressed `cmd-f` and then `Esc` in this same 115 MB window by hand and reported that the find field disappeared, so Escape closes it.
 
+### Cold page cache
+
+Measured after the owner ran `sudo purge`, on the 115 MB, 3,253,572-line copy, with `NANOSUB_BENCH_HUGE=1`: first frame 384 ms after process start (228 ms when run again at once), full line index 23.7 ms (3.3 ms warm), RSS 71 MB after the first frame and 98 MB after the index in both runs. So a cold cache adds about 150 ms to opening a large file and stays well under the 0.5 s target. Two cautions: the index finished in 24 ms for 115 MB, about 4.8 GB/s, which is very fast for a cold read, so either this SSD is that fast or `purge` did not drop every page of this file; and I measured the viewer on one file once, not the editor path for a mid-size file, nor a 1 GB file cold.
+
 ### The 256 MB confirmation
 
 `File: Open in Editor Anyway` on a 274 MB copy of sqlite3.c (8,133,930 lines), bound to F6 through `keymap.json`, showed the dialog "The editor keeps the whole file in memory, about 9 bytes for every byte of text: roughly 2.6 GB for this 274 MB file. Opening can take a long time." with `Open in Editor` and `Cancel` (Cancel is the default button). Cancel closed it and the viewer kept working (arrow keys scrolled). Not pressed: `Open in Editor` on that size (it would use about 2.6 GB), and the editor tab that grows past the threshold and turns into a viewer tab.

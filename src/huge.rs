@@ -92,6 +92,8 @@ struct FindBar {
 /// `NANOSUB_BENCH_HUGE_SWEEP`: moves the view through the whole file in equal byte steps, one
 /// per frame (like dragging the thumb from top to bottom), then reports and quits.
 struct Sweep {
+    /// A next-frame callback is waiting (so render does not add a second one).
+    scheduled: bool,
     step: usize,
     steps: usize,
     last: Option<Instant>,
@@ -150,6 +152,20 @@ impl Focusable for HugeView {
     }
 }
 
+/// Advances the sweep benchmark after each frame. The callback schedules the next one itself,
+/// so the chain does not depend on this view being rendered in every frame.
+fn schedule_sweep(entity: Entity<HugeView>, window: &Window) {
+    window.on_next_frame(move |window, cx| {
+        let again = entity.update(cx, |this, cx| {
+            this.advance_sweep(cx);
+            this.sweep.is_some()
+        });
+        if again {
+            schedule_sweep(entity, window);
+        }
+    });
+}
+
 /// `NANOSUB_BENCH_HUGE` quits by itself once the index (and `NANOSUB_BENCH_FIND`) are done,
 /// unless a scroll benchmark is running too.
 fn bench_quits() -> bool {
@@ -202,6 +218,7 @@ pub fn flatten_styles(len: usize, layers: &[(Range<usize>, HighlightStyle)]) -> 
 impl HugeView {
     pub fn new(text: PagedText, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sweep = std::env::var_os("NANOSUB_BENCH_HUGE_SWEEP").map(|_| Sweep {
+            scheduled: false,
             step: 0,
             steps: 600,
             last: None,
@@ -442,6 +459,8 @@ impl HugeView {
         if !self.ensure_safe(cx) || !rows.is_finite() {
             return;
         }
+        // The go-to-line mark (and the line the status bar shows for it) lasts until the view moves.
+        self.marked = None;
         let total = self.fraction + rows.clamp(-100_000.0, 100_000.0);
         let whole = total.floor();
         self.fraction = total - whole;
@@ -492,6 +511,7 @@ impl HugeView {
         if !self.ensure_safe(cx) {
             return;
         }
+        self.marked = None;
         let max_top = self.max_top();
         let target = (fraction.clamp(0.0, 1.0) * max_top as f64) as u64;
         self.top = self.text.line_start(target).min(max_top);
@@ -583,6 +603,7 @@ impl HugeView {
     }
 
     fn file_start(&mut self, _: &FileStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
         self.top = 0;
         self.fraction = 0.0;
         cx.notify();
@@ -590,6 +611,7 @@ impl HugeView {
 
     fn file_end(&mut self, _: &FileEnd, _: &mut Window, cx: &mut Context<Self>) {
         if self.ensure_safe(cx) {
+            self.marked = None;
             self.top = self.max_top();
             self.fraction = 0.0;
             cx.notify();
@@ -1074,8 +1096,10 @@ impl Render for HugeView {
         let dragging = self.drag.is_some();
         if let Some(sweep) = self.sweep.as_mut() {
             sweep.render_ms.push(render_started.elapsed().as_secs_f64() * 1000.0);
-            let entity = cx.entity();
-            window.on_next_frame(move |_, cx| entity.update(cx, |this, cx| this.advance_sweep(cx)));
+            if !sweep.scheduled {
+                sweep.scheduled = true;
+                schedule_sweep(cx.entity(), window);
+            }
         }
 
         let text_area = div()

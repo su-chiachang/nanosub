@@ -11,6 +11,7 @@ mod paged;
 mod layout;
 mod vi;
 mod plugin;
+mod minimap;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};

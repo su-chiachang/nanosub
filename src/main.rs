@@ -9,6 +9,8 @@ mod symbols;
 mod huge;
 mod paged;
 mod layout;
+#[allow(dead_code)] // wired into the editor in the next commit
+mod vi;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

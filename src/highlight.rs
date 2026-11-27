@@ -53,13 +53,66 @@ const PROVISIONAL_CONTEXT: usize = 4 * 1024;
 
 type Spans = Vec<(Range<usize>, &'static str)>;
 
+/// Every highlight name `semantic_name` can return. A stored span keeps an index into this
+/// instead of a string pointer, and a name's bit (at most 64 names) lets the parser skip names
+/// the theme does not colour.
+const NAMES: &[&str] = &[
+    "comment.doc", "comment", "string.escape", "string.regex", "string", "number", "boolean",
+    "constant", "operator", "preproc", "keyword", "type", "function", "tag", "attribute", "label",
+    "title", "variable.special", "property", "variable", "emphasis.strong", "emphasis",
+    "link_uri", "text.literal", "punctuation.list_marker", "punctuation.bracket",
+    "punctuation.delimiter", "punctuation",
+];
+
+fn name_index(scope: Scope) -> Option<u8> {
+    let name = semantic_name(scope)?;
+    let index = NAMES.iter().position(|known| *known == name);
+    debug_assert!(index.is_some(), "{name} is missing from NAMES");
+    index.map(|index| index as u8)
+}
+
+/// A colour span in 12 bytes, relative to the start of its interval.
+#[derive(Clone, Copy)]
+struct Compact {
+    start: u32,
+    len: u32,
+    name: u8,
+}
+
+/// Where `parse_line` puts the spans it finds.
+trait Sink {
+    fn push(&mut self, range: Range<usize>, name: u8);
+}
+
+impl Sink for Vec<Compact> {
+    fn push(&mut self, range: Range<usize>, name: u8) {
+        let (Ok(start), Ok(len)) = (u32::try_from(range.start), u32::try_from(range.end - range.start)) else {
+            return;
+        };
+        match self.last_mut() {
+            Some(last) if last.name == name && last.start + last.len == start => last.len += len,
+            _ => Vec::push(self, Compact { start, len, name }),
+        }
+    }
+}
+
+impl Sink for Spans {
+    fn push(&mut self, range: Range<usize>, name: u8) {
+        let name = NAMES[name as usize];
+        match self.last_mut() {
+            Some((last, last_name)) if last.end == range.start && *last_name == name => last.end = range.end,
+            _ => Vec::push(self, (range, name)),
+        }
+    }
+}
+
 struct Checkpoint {
     /// Offset of the first byte of this interval (always the start of a line).
     byte: usize,
     /// Parser state at `byte`.
     state: (ParseState, ScopeStack),
     /// Colour spans of this interval, relative to `byte`.
-    spans: Spans,
+    spans: Vec<Compact>,
     /// The interval was parsed to its end with a state that is known to be right.
     complete: bool,
 }
@@ -132,7 +185,10 @@ pub struct Model {
     stale: Vec<Checkpoint>,
     stale_pos: usize,
     cursor: Option<Cursor>,
-    names: HashMap<Scope, Option<&'static str>>,
+    names: HashMap<Scope, Option<u8>>,
+    /// Names (bit per `NAMES` entry) the theme draws in the default style; not stored.
+    skip: u64,
+    skip_probed: bool,
 }
 
 impl Model {
@@ -144,6 +200,8 @@ impl Model {
             stale_pos: 0,
             cursor: None,
             names: HashMap::new(),
+            skip: 0,
+            skip_probed: false,
         };
         model.reset();
         model
@@ -261,6 +319,7 @@ impl Model {
                 }
                 if cur.lines == INTERVAL_LINES {
                     self.cps[cur.cp].complete = true;
+                    self.cps[cur.cp].spans.shrink_to_fit();
                     self.cps.push(Checkpoint {
                         byte: cur.byte,
                         state: (cur.state.clone(), cur.scopes.clone()),
@@ -277,6 +336,7 @@ impl Model {
                     line,
                     base,
                     &mut self.names,
+                    self.skip,
                     &mut self.cps[cur.cp].spans,
                 );
                 cur.byte += line.len();
@@ -311,8 +371,9 @@ fn collect_from(cps: &[Checkpoint], range: &Range<usize>, out: &mut Spans) {
         if cp.byte >= range.end {
             break;
         }
-        for (relative, name) in &cp.spans {
-            let (start, end) = (cp.byte + relative.start, cp.byte + relative.end);
+        for compact in &cp.spans {
+            let (start, end) = (cp.byte + compact.start as usize, cp.byte + (compact.start + compact.len) as usize);
+            let name = NAMES[compact.name as usize];
             if end <= range.start {
                 continue;
             }
@@ -321,7 +382,7 @@ fn collect_from(cps: &[Checkpoint], range: &Range<usize>, out: &mut Spans) {
             }
             let span = start.max(range.start)..end.min(range.end);
             match out.last_mut() {
-                Some((last, last_name)) if last.end == span.start && last_name == name => {
+                Some((last, last_name)) if last.end == span.start && *last_name == name => {
                     last.end = span.end;
                 }
                 Some((last, _)) if last.end > span.start => {} // already covered
@@ -336,51 +397,51 @@ fn parse_line(
     scopes: &mut ScopeStack,
     line: &str,
     base: usize,
-    names: &mut HashMap<Scope, Option<&'static str>>,
-    spans: &mut Spans,
+    names: &mut HashMap<Scope, Option<u8>>,
+    skip: u64,
+    spans: &mut impl Sink,
 ) {
     if line.len() > MAX_PARSED_LINE_BYTES {
         return;
     }
-    let mut push = |range: Range<usize>, scopes: &ScopeStack, spans: &mut Spans| {
+    let mut push = |range: Range<usize>, scopes: &ScopeStack, spans: &mut dyn FnMut(Range<usize>, u8)| {
         if range.is_empty() {
             return;
         }
+        // The innermost scope that names something decides, even if that name is then skipped.
         let name = scopes
             .scopes
             .iter()
             .rev()
-            .find_map(|scope| *names.entry(*scope).or_insert_with(|| semantic_name(*scope)));
-        if let Some(name) = name {
-            match spans.last_mut() {
-                Some((last, last_name)) if last.end == range.start && *last_name == name => {
-                    last.end = range.end;
-                }
-                _ => spans.push((range, name)),
-            }
+            .find_map(|scope| *names.entry(*scope).or_insert_with(|| name_index(*scope)));
+        if let Some(name) = name
+            && skip & (1 << name) == 0
+        {
+            spans(range, name);
         }
     };
+    let mut emit = |range: Range<usize>, name: u8| spans.push(range, name);
     // A line syntect cannot parse keeps the scopes it started with.
     if let Ok(operations) = state.parse_line(line, &SYNTAXES) {
         let mut cursor = 0;
         for (index, operation) in operations {
-            push(base + cursor..base + index, scopes, spans);
+            push(base + cursor..base + index, scopes, &mut emit);
             let _ = scopes.apply(&operation);
             cursor = index;
         }
-        push(base + cursor..base + line.len(), scopes, spans);
+        push(base + cursor..base + line.len(), scopes, &mut emit);
     }
 }
 
 /// Parses `text` from a fresh state; offsets are shifted by `offset`.
-fn parse_fresh(syntax: &'static SyntaxReference, text: &str, offset: usize) -> Spans {
+fn parse_fresh(syntax: &'static SyntaxReference, text: &str, offset: usize, skip: u64) -> Spans {
     let mut state = ParseState::new(syntax);
     let mut scopes = ScopeStack::new();
     let mut names = HashMap::new();
     let mut spans = Spans::new();
     let mut at = 0;
     for line in LinesWithEndings::from(text) {
-        parse_line(&mut state, &mut scopes, line, offset + at, &mut names, &mut spans);
+        parse_line(&mut state, &mut scopes, line, offset + at, &mut names, skip, &mut spans);
         at += line.len();
     }
     spans
@@ -518,7 +579,7 @@ impl IncrementalHighlighter {
         let skip = if want.start == 0 { 0 } else { text.find('\n').map_or(text.len(), |at| at + 1) };
         let end = if want.end == len { text.len() } else { text.rfind('\n').map_or(skip, |at| at + 1) };
         let window = want.start + skip..want.start + end.max(skip);
-        let spans = parse_fresh(self.syntax, &text[skip..end.max(skip)], window.start);
+        let spans = parse_fresh(self.syntax, &text[skip..end.max(skip)], window.start, shared.model.skip);
         let mut out = Spans::new();
         collect_spans(&spans, range, &mut out);
         *cache = Some(Provisional { window, spans });
@@ -646,7 +707,21 @@ impl InputHighlighter for IncrementalHighlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let shared = self.shared.lock().expect("highlight state");
+        let mut shared = self.shared.lock().expect("highlight state");
+        if !shared.model.skip_probed {
+            // Names the theme draws in the default style never need a stored span. Skipped
+            // when the theme answers for none of them (it may not be loaded yet).
+            let default = HighlightStyle::default();
+            let mask = NAMES
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| resolver.style(name).is_none_or(|style| style == default))
+                .fold(0u64, |mask, (index, _)| mask | 1 << index);
+            if mask.count_ones() < NAMES.len() as u32 {
+                shared.model.skip = mask;
+                shared.model.skip_probed = true;
+            }
+        }
         let frontier = shared.model.frontier().unwrap_or(usize::MAX);
         let mut spans = Spans::new();
         if range.start < frontier {
@@ -833,7 +908,7 @@ mod tests {
 
     /// Straightforward whole-text parse, independent of the checkpoint machinery.
     fn full(text: &str) -> Spans {
-        normalise(parse_fresh(syntax(), text, 0))
+        normalise(parse_fresh(syntax(), text, 0, 0))
     }
 
     fn normalise(spans: Spans) -> Spans {
@@ -853,6 +928,69 @@ mod tests {
 
     fn model_spans(model: &Model, text: &String) -> Spans {
         normalise(model.collect(&(0..text.len())))
+    }
+
+    #[core::prelude::v1::test]
+    fn every_name_the_parser_can_produce_is_in_the_table() {
+        let samples = [
+            ("c", SAMPLE),
+            ("rs", "use std::io;\n/// doc\nfn main() -> Result<(), String> {\n    let x: Vec<u8> = vec![1, 2];\n    println!(\"{x:?}\\n\"); 'a: loop { break 'a; }\n    Ok(())\n}\n#[derive(Debug)] struct S { a: i32 }\n"),
+            ("py", "import os\n@decorator\nclass A(B):\n    def f(self, x: int = 3) -> None:\n        '''doc'''\n        return lambda y: y + 1 if x else None\n"),
+            ("md", "# T\n\n*a* **b** `c` [d](http://e) \n\n- x\n\n```c\nint x;\n```\n"),
+            ("json", "{\"a\": [1, 2.5e3, true, null], \"b\": \"s\\n\"}\n"),
+            ("html", "<!DOCTYPE html><div class=\"a\" id=x>text &amp; <b>more</b></div><script>var a = 1;</script>\n"),
+            ("sh", "#!/bin/sh\nfor i in 1 2; do echo \"$i\" | grep -q x && exit 1; done\n"),
+            ("yml", "a: 1\nb:\n  - c\n  - {d: e}\n"),
+            ("toml", "[a]\nb = 1\nc = \"d\"\n"),
+            ("js", "const f = (a, b) => { return `x${a}` + /re/g.test(b); };\nclass A extends B {}\n"),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (language, text) in samples {
+            let syntax = find_syntax(language).unwrap_or_else(|| panic!("no syntax for {language}"));
+            let mut state = ParseState::new(syntax);
+            let mut scopes = ScopeStack::new();
+            for line in LinesWithEndings::from(text) {
+                for (_, operation) in state.parse_line(line, &SYNTAXES).unwrap() {
+                    let _ = scopes.apply(&operation);
+                    for scope in &scopes.scopes {
+                        if let Some(name) = semantic_name(*scope) {
+                            assert!(NAMES.contains(&name), "{name} (from {}) is not in NAMES", scope.build_string());
+                            seen.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen.len() > 12, "only {} names were exercised: {seen:?}", seen.len());
+        assert!(NAMES.len() <= 64);
+    }
+
+    #[core::prelude::v1::test]
+    fn skipped_names_are_exactly_the_names_left_out() {
+        let text = SAMPLE.repeat(30);
+        let skipped = ["punctuation", "punctuation.delimiter", "punctuation.bracket", "operator"];
+        let mask = NAMES
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| skipped.contains(name))
+            .fold(0u64, |mask, (index, _)| mask | 1 << index);
+        let mut model = Model::new(syntax());
+        model.skip = mask;
+        finish(&mut model, &text);
+        let got = model_spans(&model, &text);
+        assert!(got.iter().all(|(_, name)| !skipped.contains(name)));
+        assert_eq!(got, normalise(parse_fresh(syntax(), &text, 0, mask)));
+        // And it is a strict subset of the unfiltered result: skipping removes spans, it never moves them.
+        let everything = full(&text);
+        assert!(got.len() < everything.len());
+        for span in &got {
+            assert!(everything.contains(span), "{span:?} is not in the unfiltered result");
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn a_span_takes_twelve_bytes() {
+        assert_eq!(std::mem::size_of::<Compact>(), 12);
     }
 
     #[core::prelude::v1::test]
@@ -1017,7 +1155,7 @@ mod tests {
         let language = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("txt");
         let syntax = find_syntax(language).expect("a syntax");
         let started = Instant::now();
-        let reference = parse_fresh(syntax, &text, 0);
+        let reference = parse_fresh(syntax, &text, 0, 0);
         println!("whole-file parse (what gpui-kit does after every edit): {:?}", started.elapsed());
         let text = text.to_owned();
         let mut model = Model::new(syntax);

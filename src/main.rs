@@ -478,6 +478,8 @@ struct Nanosub {
     /// Where the split panes were last drawn (window coordinates), to turn the mouse position
     /// of a divider drag into a share of their area.
     pane_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// How many times the window has been rendered, for the self-tests' notes.
+    renders: u64,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
     recent_paths: Vec<PathBuf>,
     /// `--wait` clients: the files they wait for and the connection to close afterwards.
@@ -1901,6 +1903,7 @@ impl Nanosub {
             sidebar_resizing: false,
             pane_drag: None,
             pane_bounds: Rc::new(Cell::new(Bounds::default())),
+            renders: 0,
             recent_paths: Vec::new(),
             waiters: Vec::new(),
             settings: Settings::load(),
@@ -4665,16 +4668,25 @@ impl Nanosub {
                 steps.push(Box::new(move |this, window, cx| {
                     // Once the two columns are drawn their area is known. Move the divider
                     // through the method the mouse handlers call, with window coordinates.
-                    if this.pane_bounds.get().size.width.as_f32() <= 0.0 {
+                    let painted = this.pane_bounds.get().size.width.as_f32() > 0.0;
+                    if painted {
+                        println!("selftest groups note: {} renders, the panes were painted at {:?}", this.renders, this.pane_bounds.get());
+                        let window_width = window.viewport_size().width.as_f32();
+                        let bounds = this.pane_bounds.get();
+                        check(
+                            "the recorded pane area lies inside the window",
+                            bounds.size.width.as_f32() <= window_width && bounds.origin.x.as_f32() >= 0.0,
+                            this,
+                        );
+                    } else {
                         // Nothing is painted while the screen is locked; stand in the window's
                         // own area so the drag arithmetic and the session still get checked.
                         this.pane_bounds.set(Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()));
                         println!(
-                            "selftest groups note: the panes were never painted (screen locked?), using the window area {:?} instead",
+                            "selftest groups note: {} renders but the panes were never painted (screen locked?), using the window area {:?} instead",
+                            this.renders,
                             window.viewport_size()
                         );
-                    } else {
-                        println!("selftest groups note: the panes were painted at {:?}", this.pane_bounds.get());
                     }
                     let bounds = this.pane_bounds.get();
                     let width = bounds.size.width.as_f32();
@@ -4682,7 +4694,6 @@ impl Nanosub {
                     let first = layout::Divider { axis: layout::Axis::Columns, index: 0 };
                     let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
                     let columns = |this: &Nanosub| this.groups.sizes().columns().to_vec();
-                    check("the panes have an area", width > 0.0 && this.groups.cells().len() == 2, this);
                     this.drag_pane_divider(first, at(0.3), cx);
                     check("divider dragged to 30%", near(columns(this)[0], 0.3) && near(columns(this)[1], 0.7), this);
                     this.drag_pane_divider(first, at(-0.5), cx);
@@ -5872,6 +5883,7 @@ impl Nanosub {
 
 impl Render for Nanosub {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
         if let Some(bench) = &mut self.bench {
             let now = Instant::now();
             if let Some(last_frame) = bench.last_frame {
@@ -6334,6 +6346,13 @@ impl Render for Nanosub {
             .flex()
             .flex_col()
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    // Also ends a divider drag whose panes stopped being drawn mid-drag (a
+                    // layout change or distraction-free mode), so no listener saw the release.
+                    if this.pane_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }
                 if !this.sidebar_resizing || event.pressed_button != Some(MouseButton::Left) {
                     this.sidebar_resizing = false;
                     return;
@@ -6346,7 +6365,12 @@ impl Render for Nanosub {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.sidebar_resizing = false),
+                cx.listener(|this, _, _, cx| {
+                    this.sidebar_resizing = false;
+                    if this.pane_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
             )
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))

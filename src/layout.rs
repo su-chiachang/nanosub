@@ -803,6 +803,14 @@ mod tests {
             assert_eq!(restored.sizes(), &equal, "{sizes}");
             assert_eq!(restored.groups().len(), 2, "the groups themselves still restore");
         }
+        // A NaN size (were one ever to get in) is written as null and read back as equal panes.
+        let mut groups = Groups::new();
+        groups.set_layout(Layout::Columns(2));
+        groups.sizes.columns[0] = f32::NAN;
+        let text = groups.to_session(|_| None).to_string();
+        assert!(text.contains(r#""columns":[null,0.5]"#), "{text}");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(Groups::from_session(&parsed, &[]).sizes(), &equal);
         // NaN cannot be written as JSON (serde_json writes null), but text with NaN or
         // Infinity in it does not parse at all, so the whole file is unreadable, not just this.
         assert!(serde_json::from_str::<Value>(r#"{"columns": [NaN, 1]}"#).is_err());

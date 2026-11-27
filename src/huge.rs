@@ -134,7 +134,15 @@ pub struct HugeView {
     index_task: Option<Task<()>>,
     first_frame_reported: bool,
     sweep: Option<Sweep>,
+    /// The file's language, for colouring the visible rows.
+    language: Option<String>,
+    /// Colour spans of a window of the file (absolute offsets), parsed from a fresh state.
+    colours: Option<(Range<u64>, Colours)>,
+    /// The window being parsed in the background.
+    colour_job: Option<(Range<u64>, Task<()>)>,
 }
+
+type Colours = Arc<Vec<(Range<u64>, &'static str)>>;
 
 impl Focusable for HugeView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -229,6 +237,9 @@ impl HugeView {
             index_task: None,
             first_frame_reported: false,
             sweep,
+            language: None,
+            colours: None,
+            colour_job: None,
         };
         if !view.text.encoding().supported() {
             view.broken = Some(
@@ -239,6 +250,61 @@ impl HugeView {
         }
         view.watch_index(window, cx);
         view
+    }
+
+    /// Colours the visible rows with this language's grammar (a fresh parse of a window
+    /// around them, so a construct that began far above can be coloured wrongly).
+    pub fn set_language(&mut self, language: String, cx: &mut Context<Self>) {
+        self.language = Some(language);
+        self.colours = None;
+        self.colour_job = None;
+        cx.notify();
+    }
+
+    /// Colour spans for the rows in `visible`: those of the last parsed window, and when that
+    /// does not cover them, a new window is parsed on a background thread (syntect needs about
+    /// a millisecond per kilobyte, too slow for a frame).
+    fn colour_spans(&mut self, visible: Range<u64>, cx: &mut Context<Self>) -> Colours {
+        const BEFORE: u64 = 8 * 1024;
+        const AFTER: u64 = 24 * 1024;
+        const MAX_WINDOW: u64 = 256 * 1024;
+        let covers = |window: &Range<u64>| window.start <= visible.start && visible.end <= window.end;
+        let ready = self.colours.as_ref().is_some_and(|(window, _)| covers(window));
+        let pending = self.colour_job.as_ref().is_some_and(|(window, _)| covers(window));
+        if !ready && !pending && let Some(language) = self.language.clone() {
+            let start = self.text.line_start(visible.start.saturating_sub(BEFORE));
+            let start = if start + 2 * BEFORE < visible.start { visible.start } else { start };
+            let end = self.text.next_line(visible.end + AFTER).unwrap_or(self.text.len()).max(start);
+            let text = (end - start <= MAX_WINDOW)
+                .then(|| std::str::from_utf8(self.text.bytes(start..end)).ok().map(str::to_owned))
+                .flatten();
+            match text {
+                Some(text) => {
+                    let task = cx.spawn(async move |this, cx| {
+                        let spans = cx
+                            .background_executor()
+                            .spawn(async move { crate::highlight::window_spans(&language, &text).unwrap_or_default() })
+                            .await;
+                        this.update(cx, |this, cx| {
+                            if this.colour_job.as_ref().is_some_and(|(window, _)| *window == (start..end)) {
+                                let spans = spans
+                                    .into_iter()
+                                    .map(|(range, name)| (start + range.start as u64..start + range.end as u64, name))
+                                    .collect();
+                                this.colours = Some((start..end, Arc::new(spans)));
+                                this.colour_job = None;
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    });
+                    self.colour_job = Some((start..end, task));
+                }
+                // Not UTF-8 or too long a window: leave it plain, and do not try again each frame.
+                None => self.colours = Some((start..end, Arc::new(Vec::new()))),
+            }
+        }
+        self.colours.as_ref().map(|(_, spans)| spans.clone()).unwrap_or_default()
     }
 
     pub fn set_text_settings(&mut self, family: Option<String>, size: Option<f32>, tab_size: usize, cx: &mut Context<Self>) {
@@ -267,7 +333,9 @@ impl HugeView {
                         if let Some(line) = this.pending_goto.take() {
                             this.goto_line(line, cx);
                         }
-                        if bench_quits() {
+                        if bench_quits() && this.broken.is_some() {
+                            cx.quit();
+                        } else if bench_quits() {
                             match std::env::var("NANOSUB_BENCH_FIND") {
                                 Ok(needle) => this.search_for(&needle, false, false, cx),
                                 Err(_) => cx.quit(),
@@ -319,6 +387,8 @@ impl HugeView {
                 self.selection = None;
                 self.marked = None;
                 self.rows.clear();
+                self.colours = None;
+                self.colour_job = None;
                 self.message = Some("Reloaded: the file changed on disk".to_owned());
                 if std::env::var_os("NANOSUB_BENCH_HUGE").is_some() {
                     println!("huge remap: {} bytes, top {}", self.text.len(), self.top);
@@ -907,12 +977,42 @@ impl Render for HugeView {
             }
         }
 
+        let colour_layers: Vec<Vec<(Range<usize>, HighlightStyle)>> = match (self.language.is_some() && safe, self.rows.first(), self.rows.last()) {
+            (true, Some(first), Some(last)) => {
+                let visible = first.range.start..last.range.end;
+                let spans = self.colour_spans(visible, cx);
+                let highlight_theme = cx.theme().highlight_theme.clone();
+                self.rows
+                    .iter()
+                    .map(|row| {
+                        let from = spans.partition_point(|(span, _)| span.end <= row.range.start);
+                        spans[from..]
+                            .iter()
+                            .take_while(|(span, _)| span.start < row.range.end)
+                            .filter_map(|(span, name)| {
+                                let style = highlight_theme.style(name)?;
+                                let start = (span.start.max(row.range.start) - row.range.start) as usize;
+                                let end = (span.end.min(row.range.end) - row.range.start) as usize;
+                                Some((row.display.text_range(start..end), style))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let selection = self.selection.map(|(anchor, head)| anchor.min(head)..anchor.max(head)).filter(|range| !range.is_empty());
         let matcher = self.matcher.clone();
         let current = self.current.clone();
         let marked = self.marked;
-        let rows = self.rows.iter().map(|row| {
-            let mut layers: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let view_width = match self.bounds.get().size.width.as_f32() {
+            width if width > 0.0 => width,
+            _ => window.viewport_size().width.as_f32(),
+        };
+        let first_column = ((self.scroll_x / char_width) as usize).saturating_sub(4);
+        let column_count = (view_width / char_width).ceil() as usize + 8;
+        let rows = self.rows.iter().enumerate().map(|(index, row)| {
+            let mut layers: Vec<(Range<usize>, HighlightStyle)> = colour_layers.get(index).cloned().unwrap_or_default();
             let shown = row.range.start..row.range.end.min(row.range.start + paged::MAX_DISPLAY_BYTES as u64);
             if let Some(matcher) = &matcher {
                 // Only the drawn bytes are searched (plus enough to see a match that starts there).
@@ -934,14 +1034,25 @@ impl Render for HugeView {
                 let end = selection.end.min(row.range.end) - row.range.start;
                 layers.push((row.display.text_range(start as usize..end as usize), selection_style));
             }
-            let highlights = flatten_styles(row.display.text.len(), &layers);
+            // Only the columns that can be on screen are shaped, so a 4,000-character row costs
+            // no more than a short one. (Columns are a monospace assumption.)
+            let window = row.display.columns_range(first_column..first_column + column_count);
+            let highlights: Vec<(Range<usize>, HighlightStyle)> = flatten_styles(row.display.text.len(), &layers)
+                .into_iter()
+                .filter_map(|(range, style)| {
+                    let start = range.start.max(window.start);
+                    let end = range.end.min(window.end);
+                    (start < end).then(|| (start - window.start..end - window.start, style))
+                })
+                .collect();
             div()
                 .h(px(line_height))
                 .w_full()
                 .flex_none()
                 .whitespace_nowrap()
+                .pl(px(first_column as f32 * char_width))
                 .when(marked == Some(row.range.start), |row| row.bg(marked_background))
-                .child(StyledText::new(row.display.text.clone()).with_highlights(highlights))
+                .child(StyledText::new(row.display.text[window].to_owned()).with_highlights(highlights))
         });
         let gutter_rows = gutter.into_iter().map(|label| {
             div()

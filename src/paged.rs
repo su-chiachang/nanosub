@@ -35,8 +35,9 @@ use memmap2::{Mmap, MmapOptions};
 
 /// Longest row: a longer line is shown as several rows.
 pub const SEGMENT: u64 = 64 * 1024;
-/// Granularity of the line index.
-pub const BLOCK: u64 = 64 * 1024;
+/// Granularity of the line index. Equal to `SEGMENT`, so every scan the row functions make
+/// lies inside one block and the index can tell that a block has no newline at all.
+pub const BLOCK: u64 = SEGMENT;
 /// Bytes of a row that are decoded and drawn; the rest is replaced by an ellipsis.
 pub const MAX_DISPLAY_BYTES: usize = 4000;
 /// Buffer each index thread reads the file into (a multiple of `BLOCK`). Small, because one
@@ -116,6 +117,8 @@ pub struct PagedText {
     /// Newlines per byte in the first megabyte, for line numbers before the index is ready.
     density: f64,
     build: Arc<IndexBuild>,
+    /// The index once it is complete, read without taking the lock.
+    ready: std::sync::OnceLock<Arc<LineIndex>>,
 }
 
 impl Drop for PagedText {
@@ -151,6 +154,11 @@ impl PagedText {
             // kept across frames, whole-file passes through `pread` instead of the mapping).
             Some(unsafe { MmapOptions::new().len(map_len).map(&file)? })
         };
+        if let Some(map) = &map {
+            // The viewer jumps around and reads a few kilobytes at a time: no read-ahead, so a
+            // jump does not pull in (and keep resident) the pages around it. Only a hint.
+            let _ = map.advise(memmap2::Advice::Random);
+        }
         let mut head = [0u8; 2];
         let encoding = match file.read_exact_at(&mut head, 0) {
             Ok(()) if head == [0xff, 0xfe] => Encoding::Utf16Le,
@@ -172,6 +180,7 @@ impl PagedText {
             encoding,
             density,
             build: Arc::new(IndexBuild::new()),
+            ready: std::sync::OnceLock::new(),
         })
     }
 
@@ -238,7 +247,26 @@ impl PagedText {
 
     /// No `\n` in the `SEGMENT` bytes before `at`.
     fn segment_has_no_newline_before(&self, at: u64) -> bool {
-        memchr::memchr(b'\n', self.bytes(at.saturating_sub(SEGMENT)..at)).is_none()
+        self.newline_in(at.saturating_sub(SEGMENT)..at, false).is_none()
+    }
+
+    /// Offset (within `range`) of the first or last `\n` in `range`, which lies inside one
+    /// block. Once the index is ready a block without newlines is skipped without reading it,
+    /// so moving through a very long line touches no pages.
+    fn newline_in(&self, range: Range<u64>, last: bool) -> Option<usize> {
+        if range.start >= range.end {
+            return None;
+        }
+        if let Some(index) = self.ready.get() {
+            let block = (range.start / BLOCK) as usize;
+            if let (Some(before), Some(after)) = (index.blocks.get(block), index.blocks.get(block + 1))
+                && before == after
+            {
+                return None;
+            }
+        }
+        let bytes = self.bytes(range);
+        if last { memchr::memrchr(b'\n', bytes) } else { memchr::memchr(b'\n', bytes) }
     }
 
     /// Start of the row that contains `at` (see the module comment for what a row is).
@@ -248,13 +276,13 @@ impl PagedText {
         }
         let at = at.min(self.len - 1);
         let low = at / SEGMENT * SEGMENT;
-        if let Some(found) = memchr::memrchr(b'\n', self.bytes(low..at)) {
+        if let Some(found) = self.newline_in(low..at, true) {
             return low + found as u64 + 1;
         }
         if low == 0 {
             return 0;
         }
-        match memchr::memrchr(b'\n', self.bytes(low - SEGMENT..low)) {
+        match self.newline_in(low - SEGMENT..low, true) {
             // The segment before has no newline, so `low` is a boundary.
             None => low,
             Some(found) => low - SEGMENT + found as u64 + 1,
@@ -270,7 +298,7 @@ impl PagedText {
             }
             let high = (position / SEGMENT + 1) * SEGMENT;
             let end = high.min(self.len);
-            if let Some(found) = memchr::memchr(b'\n', self.bytes(position..end)) {
+            if let Some(found) = self.newline_in(position..end, false) {
                 let next = position + found as u64 + 1;
                 return (next < self.len).then_some(next);
             }
@@ -297,7 +325,7 @@ impl PagedText {
 
     /// Whether the row starting at `start` begins a line (rather than continuing a long one).
     pub fn is_line_start(&self, start: u64) -> bool {
-        start == 0 || self.byte(start - 1) == b'\n'
+        start == 0 || self.newline_in(start - 1..start, false).is_some()
     }
 
     /// The row starting at `start`, without its line ending, and where the next one starts.
@@ -305,7 +333,7 @@ impl PagedText {
         let next = self.next_line(start);
         let end = next.unwrap_or(self.len);
         let mut content_end = end;
-        if content_end > start && self.byte(content_end - 1) == b'\n' {
+        if content_end > start && self.newline_in(content_end - 1..content_end, false).is_some() {
             content_end -= 1;
             if content_end > start && self.byte(content_end - 1) == b'\r' {
                 content_end -= 1;
@@ -338,8 +366,12 @@ impl PagedText {
     }
 
     pub fn index(&self) -> Option<Arc<LineIndex>> {
+        if let Some(index) = self.ready.get() {
+            return Some(index.clone());
+        }
         let slot = self.build.result.lock().ok()?;
-        slot.as_ref()?.as_ref().ok().cloned()
+        let index = slot.as_ref()?.as_ref().ok()?.clone();
+        Some(self.ready.get_or_init(|| index).clone())
     }
 
     /// Why indexing failed, if it did.
@@ -813,6 +845,13 @@ impl DisplayLine {
         }
     }
 
+    /// The part of `text` drawn in character columns `columns`.
+    pub fn columns_range(&self, columns: Range<usize>) -> Range<usize> {
+        let start = columns.start.min(self.chars.len());
+        let end = columns.end.clamp(start, self.chars.len());
+        self.text_offset(start)..self.text_offset(end)
+    }
+
     /// Character column where source offset `source` (relative to the row) is drawn.
     pub fn column_of_source(&self, source: usize) -> usize {
         self.char_at_source(source)
@@ -913,6 +952,14 @@ mod tests {
         }
         let index = text.wait_index().expect("index");
         assert_eq!(index.newlines(), naive_line(bytes, bytes.len()));
+        // Again with the index, which lets the row functions skip blocks without newlines.
+        assert_eq!(walk_forward(&text), expected, "forward walk with the index of {name}");
+        assert_eq!(walk_backward(&text), expected, "backward walk with the index of {name}");
+        for _ in 0..100 {
+            let at = rng.below(bytes.len() as u64 + 1);
+            let want = expected[expected.partition_point(|start| *start <= at.min(bytes.len().saturating_sub(1) as u64)).saturating_sub(1)];
+            assert_eq!(text.line_start(at), want, "line_start({at}) with the index of {name}");
+        }
         for _ in 0..200 {
             let at = rng.below(bytes.len() as u64 + 1);
             assert_eq!(text.byte_to_line(at), LinePos { line: naive_line(bytes, at as usize), exact: true });
@@ -1111,6 +1158,9 @@ mod tests {
         assert_eq!(cut.source_at_column(cut.columns() + 5, long.len()), MAX_DISPLAY_BYTES - 1);
         assert_eq!(cut.text_range(MAX_DISPLAY_BYTES - 1..long.len()).len(), "\u{2026}".len());
         assert_eq!(display_line(b"", 4).text, "");
+        assert_eq!(line.columns_range(1..4), 1..4);
+        assert_eq!(line.columns_range(6..100), 7..12);
+        assert_eq!(line.columns_range(50..60), 12..12);
     }
 
     #[core::prelude::v1::test]

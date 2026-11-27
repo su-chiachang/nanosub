@@ -1512,6 +1512,9 @@ impl Nanosub {
         let view = cx.new(|cx| {
             let mut view = huge::HugeView::new(text, window, cx);
             view.set_text_settings(settings.font_family.clone(), settings.font_size, settings.tab_size, cx);
+            if std::env::var_os("NANOSUB_STOCK_HL").is_none() {
+                view.set_language(language_for(&path), cx);
+            }
             view
         });
         let editor = cx.new(|cx| EditorState::new(window, cx));

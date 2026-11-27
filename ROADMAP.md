@@ -13,7 +13,8 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Area | Sublime Text | nanosub now | Status |
 |---|---|---|---|
 | Tabs | tabs, close button, reorder by drag, reopen closed file, open tabs after current | tabs, close button, keyboard reorder | partial; drag is **skip** (gpui-kit `Tab`) |
-| Tab multi-select | several tabs shown split | none | none (needs split panes) |
+| Split panes (layouts, groups) | layouts from the View menu, `alt-cmd-1..5`, focus and move to group (`ctrl-N`, `ctrl-shift-N`), draggable dividers, clone a view | single, 2 or 3 columns, 2 or 3 rows, 2x2 grid; a tab bar per group; focus and move tab to group N, next, previous; layout and groups kept in the session | partial (equal panes, no divider drag, no cloned views: one file is in one group) |
+| Tab multi-select | several tabs shown split | none | none (split panes now exist) |
 | Goto Anything | fuzzy file open, `:line`, symbol and word prefixes, preview, `goto_anything_exclude_gitignore` | fuzzy open, `name:line`, project root by `.git` | partial |
 | Command palette | all commands | 14 commands | partial |
 | Multiple selection | add line above/below (ctrl-shift-up/down), Quick Add Next (cmd-d), Skip, Find All, Split into lines, Undo Selection, Esc to one | cmd-alt-up/down, Quick Add Next (cmd-d), Find All (ctrl-cmd-g), Split into lines (cmd-shift-l) | partial (no Skip, no Undo Selection) |
@@ -41,7 +42,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Vintage mode | vi subset | none | none (large) |
 | Spell checking | Hunspell | none | none |
 | Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light, dark, and a theme-set JSON file (`theme_file`) | partial (Sublime's own formats are not read) |
-| Minimap, split panes, plugin API (Python) | yes | no | **skip** |
+| Minimap, plugin API (Python) | yes | no | **skip** |
 
 ## Implementation phases
 
@@ -59,7 +60,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 6: completions and snippets.** Word completion from the open file through gpui-kit's completion provider, then a snippet subset (tab stops, default text, mirrored fields, a few variables). Exit: typing and Tab in a scratch file.
 
-**Phase 7: decide with the user before starting.** Symbol index and Goto Definition (per-language extraction), build systems (run a command, `file_regex`, output panel), Vintage-style modal editing, split panes and tab multi-select, spell checking, a colour-scheme file format. Each is a subsystem; cost and value should be weighed once phases 1 to 6 are in.
+**Phase 7: decide with the user before starting.** Symbol index and Goto Definition (per-language extraction), build systems (run a command, `file_regex`, output panel), Vintage-style modal editing, split panes (built, see the README's Split panes section) and tab multi-select, spell checking, a colour-scheme file format. Each is a subsystem; cost and value should be weighed once phases 1 to 6 are in.
 
 **Never (for this prototype):** Python plugin host and API, Sublime Merge links, minimap, tab drag reorder unless gpui-kit adds it.
 

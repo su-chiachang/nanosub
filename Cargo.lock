@@ -4170,6 +4170,7 @@ dependencies = [
  "anyhow",
  "encoding_rs",
  "gpui-kit",
+ "libc",
  "lsp-types",
  "memchr",
  "memmap2",

@@ -10,6 +10,7 @@ mod huge;
 mod paged;
 mod layout;
 mod vi;
+mod plugin;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};

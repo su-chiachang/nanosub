@@ -8,6 +8,7 @@ mod multi;
 mod symbols;
 mod huge;
 mod paged;
+mod layout;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,11 +104,17 @@ fn memory_report() -> String {
     format!("RSS {:.1} MB, footprint {footprint}", rss_kb as f64 / 1024.0)
 }
 
+/// The pause between self-test steps, so every step is drawn before the next one runs.
+fn step_pause() -> Duration {
+    Duration::from_millis(300)
+}
+
 /// Every benchmark and self-test switch: none of them may read or write the real session or
 /// talk to a running nanosub.
 fn automation_running() -> bool {
     [
         "NANOSUB_SELFTEST",
+        "NANOSUB_SELFTEST_GROUPS",
         "NANOSUB_BENCH_SCROLL",
         "NANOSUB_BENCH_TYPE",
         "NANOSUB_BENCH_HUGE",
@@ -373,6 +380,8 @@ struct BuildRun {
 }
 
 struct Buffer {
+    /// Stable identity of the tab, used by the groups (indexes into `buffers` shift).
+    id: u64,
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
     encoding: Encoding,
@@ -428,8 +437,14 @@ impl Buffer {
 }
 
 struct Nanosub {
+    /// Every tab of the window, in no particular order; `groups` says which pane shows which
+    /// tab, in what order, and which tab is active. Use `active_buffer()` for the focused one.
     buffers: Vec<Buffer>,
-    active: usize,
+    groups: layout::Groups,
+    next_buffer_id: u64,
+    /// Focused when the focused group is empty, so the window's key bindings still work; it is
+    /// tracked by that group's empty pane (see `empty_pane`).
+    focus_handle: FocusHandle,
     next_untitled_number: usize,
     bench: Option<ScrollBench>,
     type_bench: Option<TypeBench>,
@@ -538,6 +553,13 @@ enum PaletteCommand {
     SelectAllOccurrences,
     SplitSelectionIntoLines,
     OpenInEditorAnyway,
+    SetLayout(layout::Layout),
+    FocusGroup(usize),
+    MoveTabToGroup(usize),
+    FocusNextGroup,
+    FocusPreviousGroup,
+    MoveTabToNextGroup,
+    MoveTabToPreviousGroup,
     Quit,
 }
 
@@ -587,8 +609,52 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Preferences: Open Key Bindings", "", PaletteCommand::OpenKeyBindings),
     ("Preferences: Open Snippets", "", PaletteCommand::OpenSnippets),
     ("Find: In Large File", "cmd-f", PaletteCommand::FindInLargeFile),
+    ("View: Layout: Single", "cmd-alt-1", PaletteCommand::SetLayout(layout::Layout::Single)),
+    ("View: Layout: Columns: 2", "cmd-alt-2", PaletteCommand::SetLayout(layout::Layout::Columns(2))),
+    ("View: Layout: Columns: 3", "cmd-alt-3", PaletteCommand::SetLayout(layout::Layout::Columns(3))),
+    ("View: Layout: Rows: 2", "cmd-alt-8", PaletteCommand::SetLayout(layout::Layout::Rows(2))),
+    ("View: Layout: Rows: 3", "cmd-alt-9", PaletteCommand::SetLayout(layout::Layout::Rows(3))),
+    ("View: Layout: Grid: 4", "cmd-alt-5", PaletteCommand::SetLayout(layout::Layout::Grid)),
+    ("View: Focus Group 1", "ctrl-1", PaletteCommand::FocusGroup(0)),
+    ("View: Focus Group 2", "ctrl-2", PaletteCommand::FocusGroup(1)),
+    ("View: Focus Group 3", "ctrl-3", PaletteCommand::FocusGroup(2)),
+    ("View: Focus Group 4", "ctrl-4", PaletteCommand::FocusGroup(3)),
+    ("View: Focus Next Group", "f8", PaletteCommand::FocusNextGroup),
+    ("View: Focus Previous Group", "f7", PaletteCommand::FocusPreviousGroup),
+    ("View: Move Tab to Group 1", "ctrl-alt-1", PaletteCommand::MoveTabToGroup(0)),
+    ("View: Move Tab to Group 2", "ctrl-alt-2", PaletteCommand::MoveTabToGroup(1)),
+    ("View: Move Tab to Group 3", "ctrl-alt-3", PaletteCommand::MoveTabToGroup(2)),
+    ("View: Move Tab to Group 4", "ctrl-alt-4", PaletteCommand::MoveTabToGroup(3)),
+    ("View: Move Tab to Next Group", "shift-f8", PaletteCommand::MoveTabToNextGroup),
+    ("View: Move Tab to Previous Group", "shift-f7", PaletteCommand::MoveTabToPreviousGroup),
     ("Quit", "cmd-q", PaletteCommand::Quit),
 ];
+
+/// Key bindings of the split-pane commands, taken from the shortcut column of `COMMANDS` so
+/// the palette shows what is bound. They go through `RunCommand`, as custom bindings do.
+/// Shifted digits are avoided on purpose: macOS reports ctrl-shift-1 as `ctrl-!` on a US
+/// layout (and as something else on others), so Sublime's ctrl-shift-N cannot be matched
+/// reliably; ctrl-alt-N moves a tab instead.
+fn group_key_bindings() -> Vec<KeyBinding> {
+    COMMANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, keys, command))| {
+            !keys.is_empty()
+                && matches!(
+                    command,
+                    PaletteCommand::SetLayout(_)
+                        | PaletteCommand::FocusGroup(_)
+                        | PaletteCommand::MoveTabToGroup(_)
+                        | PaletteCommand::FocusNextGroup
+                        | PaletteCommand::FocusPreviousGroup
+                        | PaletteCommand::MoveTabToNextGroup
+                        | PaletteCommand::MoveTabToPreviousGroup
+                )
+        })
+        .map(|(index, (_, keys, _))| KeyBinding::new(keys, RunCommand { index }, None))
+        .collect()
+}
 
 enum PaletteTarget {
     File(PathBuf, Option<u32>),
@@ -1589,7 +1655,9 @@ impl Nanosub {
         });
         let mut this = Self {
             buffers: Vec::new(),
-            active: 0,
+            groups: layout::Groups::new(),
+            next_buffer_id: 1,
+            focus_handle: cx.focus_handle(),
             next_untitled_number: 1,
             bench,
             type_bench: TypeBench::from_env(),
@@ -1673,6 +1741,8 @@ impl Nanosub {
         }
         if std::env::var_os("NANOSUB_SELFTEST").is_some() {
             this.start_self_test(window, cx);
+        } else if let Ok(mode) = std::env::var("NANOSUB_SELFTEST_GROUPS") {
+            this.start_groups_self_test(mode == "restore", window, cx);
         }
         if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
             println!("tabs at start: {}", this.summary());
@@ -1688,6 +1758,26 @@ impl Nanosub {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let buffer = self.make_buffer(path, text, encoding, window, cx);
+        self.buffers.push(buffer);
+        self.activate(self.buffers.len() - 1, window, cx);
+    }
+
+    fn take_buffer_id(&mut self) -> u64 {
+        let id = self.next_buffer_id;
+        self.next_buffer_id += 1;
+        id
+    }
+
+    /// A new editor tab, not yet in `buffers` or in any group.
+    fn make_buffer(
+        &mut self,
+        path: Option<PathBuf>,
+        text: String,
+        encoding: Encoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Buffer {
         let language = path
             .as_deref()
             .map(language_for)
@@ -1735,7 +1825,7 @@ impl Nanosub {
                 }
                 if !this.buffers[index].dirty {
                     this.buffers[index].dirty = true;
-                    if index == this.active {
+                    if Some(index) == this.active_index() {
                         window.set_window_title(&this.buffers[index].window_title());
                     }
                     cx.notify();
@@ -1760,7 +1850,8 @@ impl Nanosub {
         } else {
             0
         };
-        self.buffers.push(Buffer {
+        Buffer {
+            id: self.take_buffer_id(),
             editor,
             path,
             encoding,
@@ -1776,8 +1867,7 @@ impl Nanosub {
             huge: None,
             _subscription: subscription,
             _observation: observation,
-        });
-        self.activate(self.buffers.len() - 1, window, cx);
+        }
     }
 
     /// Files of at least this many bytes open in the viewer; None when the viewer is off.
@@ -1812,6 +1902,7 @@ impl Nanosub {
         let subscription = cx.subscribe_in(&editor, window, |_, _, _: &InputEvent, _, _| {});
         let observation = cx.observe(&view, |_, _, cx| cx.notify());
         Ok(Buffer {
+            id: self.take_buffer_id(),
             editor,
             stamp: disk_stamp(&path),
             path: Some(path),
@@ -1852,13 +1943,13 @@ impl Nanosub {
     }
 
     fn active_is_huge(&self) -> bool {
-        self.buffers.get(self.active).is_some_and(|buffer| buffer.huge.is_some())
+        self.active_buffer().is_some_and(|buffer| buffer.huge.is_some())
     }
 
     /// File: Open in Editor Anyway: replaces the active viewer tab with the normal editor,
     /// after a warning when the file is large enough for that to hurt.
     fn open_in_editor_anyway(&mut self, _: &OpenInEditorAnyway, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.buffers.get(self.active).filter(|buffer| buffer.huge.is_some()).and_then(|buffer| buffer.path.clone()) else {
+        let Some(path) = self.active_buffer().filter(|buffer| buffer.huge.is_some()).and_then(|buffer| buffer.path.clone()) else {
             show_error(window, "This tab is already in the normal editor", "File: Open in Editor Anyway only applies to files shown in the large-file viewer.", cx);
             return;
         };
@@ -1894,20 +1985,48 @@ impl Nanosub {
                 return;
             }
         };
-        self.buffers.remove(index);
-        self.new_buffer(Some(path.to_path_buf()), text, encoding, window, cx);
-        if let Some(buffer) = self.buffers.pop() {
-            let index = index.min(self.buffers.len());
-            self.buffers.insert(index, buffer);
-            self.activate(index, window, cx);
+        let mut buffer = self.make_buffer(Some(path.to_path_buf()), text, encoding, window, cx);
+        buffer.id = self.buffers[index].id; // same tab, same place in its group
+        self.buffers[index] = buffer;
+        self.activate(index, window, cx);
+    }
+
+    /// Index in `buffers` of the focused group's active tab; None when that group is empty.
+    fn active_index(&self) -> Option<usize> {
+        let id = self.groups.active()?;
+        self.buffers.iter().position(|buffer| buffer.id == id)
+    }
+
+    /// The tab that commands act on: the active tab of the focused group.
+    fn active_buffer(&self) -> Option<&Buffer> {
+        self.active_index().map(|index| &self.buffers[index])
+    }
+
+    fn index_of(&self, id: u64) -> Option<usize> {
+        self.buffers.iter().position(|buffer| buffer.id == id)
+    }
+
+    /// Gives the keyboard back to the focused group: its active tab, or the window itself
+    /// when the group is empty.
+    fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_index() {
+            Some(index) => self.activate(index, window, cx),
+            None => {
+                self.branch = None;
+                window.focus(&self.focus_handle, cx);
+                window.set_window_title("nanosub");
+                cx.notify();
+            }
         }
     }
 
+    /// Shows tab `index` and gives it the keyboard. A tab that is in no group yet (just
+    /// opened) joins the focused group; one in another group moves the focus to that group.
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.buffers.len() {
             return;
         }
-        self.active = index;
+        self.groups.activate(self.buffers[index].id);
         self.branch = self.buffers[index].path.as_deref().and_then(git_branch);
         if let Some(path) = self.buffers[index].path.clone() {
             self.recent_paths.retain(|recent| *recent != path);
@@ -1932,7 +2051,7 @@ impl Nanosub {
             if let Some(line) = request.line {
                 let target = format!("{line}:{}", request.column.unwrap_or(1));
                 let opened = std::fs::canonicalize(&request.path).unwrap_or(request.path);
-                if self.buffers.get(self.active).and_then(|buffer| buffer.path.as_deref()) == Some(opened.as_path()) {
+                if self.active_buffer().and_then(|buffer| buffer.path.as_deref()) == Some(opened.as_path()) {
                     self.jump_to(&target, window, cx);
                 }
             }
@@ -2023,7 +2142,7 @@ impl Nanosub {
     }
 
     fn save_active(&mut self, force_prompt: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         if buffer.huge.is_some() {
@@ -2198,7 +2317,7 @@ impl Nanosub {
             self.set_base_text(index, &text, window, cx);
             self.buffers[index].path = Some(std::fs::canonicalize(&path).unwrap_or(path));
             self.buffers[index].dirty = false;
-            if index == self.active {
+            if Some(index) == self.active_index() {
                 window.set_window_title(&self.buffers[index].window_title());
             }
             cx.notify();
@@ -2206,7 +2325,15 @@ impl Nanosub {
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_index(self.active, window, cx);
+        match self.active_index() {
+            Some(index) => self.close_index(index, window, cx),
+            // cmd-w in an empty pane closes the pane (unless it is the only one).
+            None => {
+                if self.groups.close_focused_if_empty() {
+                    self.refocus(window, cx);
+                }
+            }
+        }
     }
 
     fn close_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2243,6 +2370,8 @@ impl Nanosub {
 
     fn remove_buffer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let removed = self.buffers.remove(index);
+        // The group picks its next active tab, and closes if this was its last one.
+        self.groups.remove(removed.id);
         if let Some(path) = removed.path {
             self.release_waiters(&path);
             self.closed_paths.push(path);
@@ -2251,95 +2380,138 @@ impl Nanosub {
             self.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
             return;
         }
-        let next_active = if index < self.active || self.active >= self.buffers.len() {
-            self.active.saturating_sub(1)
-        } else {
-            self.active
-        };
-        self.activate(next_active, window, cx);
+        self.refocus(window, cx);
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.buffers.len();
-        if count > 1 {
-            self.activate((self.active + 1) % count, window, cx);
+        if let Some(index) = self.groups.cycle(1).and_then(|id| self.index_of(id)) {
+            self.activate(index, window, cx);
         }
     }
 
     fn previous_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.buffers.len();
-        if count > 1 {
-            self.activate((self.active + count - 1) % count, window, cx);
+        if let Some(index) = self.groups.cycle(-1).and_then(|id| self.index_of(id)) {
+            self.activate(index, window, cx);
         }
     }
 
-    fn move_tab_left(&mut self, _: &MoveTabLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active > 0 {
-            self.buffers.swap(self.active, self.active - 1);
-            self.activate(self.active - 1, window, cx);
+    fn move_tab_left(&mut self, _: &MoveTabLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.groups.active() {
+            self.groups.move_within(id, -1);
+            cx.notify();
         }
     }
 
-    fn move_tab_right(&mut self, _: &MoveTabRight, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active + 1 < self.buffers.len() {
-            self.buffers.swap(self.active, self.active + 1);
-            self.activate(self.active + 1, window, cx);
+    fn move_tab_right(&mut self, _: &MoveTabRight, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.groups.active() {
+            self.groups.move_within(id, 1);
+            cx.notify();
         }
+    }
+
+    /// View: Layout: switches between one pane, columns, rows and the grid.
+    fn set_layout(&mut self, layout: layout::Layout, window: &mut Window, cx: &mut Context<Self>) {
+        self.groups.set_layout(layout);
+        self.refocus(window, cx);
+    }
+
+    /// Focuses pane `group` (zero-based), if the layout has it.
+    fn focus_group(&mut self, group: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.groups.focus_group(group) {
+            self.refocus(window, cx);
+        }
+    }
+
+    fn focus_group_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.groups.focus_step(delta);
+        self.refocus(window, cx);
+    }
+
+    /// Moves the active tab to pane `group`, which gets the focus. A layout with one pane
+    /// first becomes two columns, as in Sublime Text.
+    fn move_tab_to_group(&mut self, group: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.groups.active() else {
+            return;
+        };
+        if self.groups.groups().len() == 1 && group == 1 {
+            self.groups.set_layout(layout::Layout::Columns(2));
+        }
+        if self.groups.move_to_group(id, group) {
+            self.refocus(window, cx);
+        }
+    }
+
+    /// Moves the active tab to the next (`delta` 1) or previous (-1) pane, wrapping around.
+    fn move_tab_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.groups.groups().len();
+        if count == 1 {
+            if delta > 0 {
+                self.move_tab_to_group(1, window, cx);
+            }
+            return;
+        }
+        let target = (self.groups.focused() as isize + delta).rem_euclid(count as isize) as usize;
+        self.move_tab_to_group(target, window, cx);
     }
 
     /// Writes every tab to the session file. Unsaved and untitled text is stored in full so
     /// quitting never loses it; clean files are stored by path and read from disk again.
     fn save_session(&self, cx: &App) -> Result<(), String> {
         let path = session_path().ok_or("no home directory")?;
+        let mut saved_ids: Vec<u64> = Vec::new();
         let buffers: Vec<serde_json::Value> = self
             .buffers
             .iter()
             .filter_map(|buffer| {
-                if buffer.huge.is_some() {
-                    // By path only, never text: restored in the viewer from the file on disk.
-                    return Some(serde_json::json!({
-                        "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
-                        "encoding": buffer.encoding.key(),
-                        "untitled_number": 0,
-                        "dirty": false,
-                        "huge": true,
-                    }));
-                }
-                let state = buffer.editor.read(cx);
-                let text = state.value();
-                if buffer.path.is_none() && !buffer.dirty && text.is_empty() {
-                    return None;
-                }
-                let cursor = state.cursor_position();
-                let mut entry = serde_json::json!({
-                    "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
-                    "encoding": buffer.encoding.key(),
-                    "untitled_number": buffer.untitled_number,
-                    "dirty": buffer.dirty,
-                    "cursor": [cursor.line, cursor.character],
-                });
-                if buffer.dirty || buffer.path.is_none() {
-                    entry["text"] = serde_json::Value::String(text.to_string());
-                }
+                let entry = Self::session_entry(buffer, cx)?;
+                saved_ids.push(buffer.id);
                 Some(entry)
             })
             .collect();
-        let active = self.buffers.get(self.active).and_then(|active| {
-            self.buffers
-                .iter()
-                .filter(|buffer| {
-                    buffer.path.is_some()
-                        || buffer.dirty
-                        || !buffer.editor.read(cx).value().is_empty()
-                })
-                .position(|buffer| buffer.editor == active.editor)
-        });
-        let session = serde_json::json!({ "active": active, "buffers": buffers, "sidebar_width": self.sidebar_width });
+        let position = |id: u64| saved_ids.iter().position(|saved| *saved == id);
+        // "active" is the focused tab, as before split panes, so an older nanosub can still
+        // read the file; "layout", "groups" and "active_group" are new.
+        let active = self.groups.active().and_then(position);
+        let mut session = serde_json::json!({ "active": active, "buffers": buffers, "sidebar_width": self.sidebar_width });
+        if let (Some(session), serde_json::Value::Object(groups)) = (session.as_object_mut(), self.groups.to_session(position)) {
+            session.extend(groups);
+        }
         let directory = path.parent().ok_or("bad session path")?;
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         let temporary = path.with_extension("json.tmp");
         std::fs::write(&temporary, session.to_string()).map_err(|error| error.to_string())?;
         std::fs::rename(&temporary, &path).map_err(|error| error.to_string())
+    }
+
+    /// One tab as stored in the session; None for an empty untitled tab, which is not kept.
+    fn session_entry(buffer: &Buffer, cx: &App) -> Option<serde_json::Value> {
+        if buffer.huge.is_some() {
+            // By path only, never text: restored in the viewer from the file on disk.
+            return Some(serde_json::json!({
+                "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                "encoding": buffer.encoding.key(),
+                "untitled_number": 0,
+                "dirty": false,
+                "huge": true,
+            }));
+        }
+        let state = buffer.editor.read(cx);
+        let text = state.value();
+        if buffer.path.is_none() && !buffer.dirty && text.is_empty() {
+            return None;
+        }
+        let cursor = state.cursor_position();
+        let mut entry = serde_json::json!({
+            "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            "encoding": buffer.encoding.key(),
+            "untitled_number": buffer.untitled_number,
+            "dirty": buffer.dirty,
+            "cursor": [cursor.line, cursor.character],
+        });
+        if buffer.dirty || buffer.path.is_none() {
+            entry["text"] = serde_json::Value::String(text.to_string());
+        }
+        Some(entry)
     }
 
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2412,15 +2584,17 @@ impl Nanosub {
         if let Some(width) = session["sidebar_width"].as_f64().filter(|width| (120.0..=640.0).contains(width)) {
             self.sidebar_width = width as f32;
         }
-        let wanted = session["active"].as_u64().map(|index| index as usize);
-        let target = restored_indexes
-            .iter()
-            .find(|(position, _)| Some(*position) == wanted)
-            .map(|(_, index)| *index)
-            .or_else(|| self.buffers.len().checked_sub(1));
-        if let Some(index) = target {
-            self.activate(index, window, cx);
+        // Which tab goes in which group: positions in the file become the new tabs' ids.
+        // A file without "layout" (written before split panes) gives one group, as before.
+        let mut ids: Vec<Option<u64>> = vec![None; entries.len()];
+        for (position, index) in &restored_indexes {
+            ids[*position] = Some(self.buffers[*index].id);
         }
+        // Tabs that were open before the restore (none today) must not drop out of the window.
+        let unlisted: Vec<Option<u64>> = self.buffers.iter().map(|buffer| Some(buffer.id)).filter(|id| !ids.contains(id)).collect();
+        ids.extend(unlisted);
+        self.groups = layout::Groups::from_session(&session, &ids);
+        self.refocus(window, cx);
     }
 
     /// Whether the app may exit now. The session is saved first; only if that fails do we fall
@@ -2438,9 +2612,7 @@ impl Nanosub {
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar.take().is_none() {
-            let active_file = self
-                .buffers
-                .get(self.active)
+            let active_file = self.active_buffer()
                 .and_then(|buffer| buffer.path.clone());
             if let Some(root) = project_root(active_file.as_deref()) {
                 let files = project_files(&root);
@@ -2518,6 +2690,13 @@ impl Nanosub {
             PaletteCommand::OpenInEditorAnyway => self.open_in_editor_anyway(&OpenInEditorAnyway, window, cx),
             PaletteCommand::NextChange => self.jump_to_change(true, window, cx),
             PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
+            PaletteCommand::SetLayout(layout) => self.set_layout(layout, window, cx),
+            PaletteCommand::FocusGroup(group) => self.focus_group(group, window, cx),
+            PaletteCommand::MoveTabToGroup(group) => self.move_tab_to_group(group, window, cx),
+            PaletteCommand::FocusNextGroup => self.focus_group_step(1, window, cx),
+            PaletteCommand::FocusPreviousGroup => self.focus_group_step(-1, window, cx),
+            PaletteCommand::MoveTabToNextGroup => self.move_tab_step(1, window, cx),
+            PaletteCommand::MoveTabToPreviousGroup => self.move_tab_step(-1, window, cx),
             PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
     }
@@ -2544,7 +2723,7 @@ impl Nanosub {
     /// Tab: expands the snippet whose trigger stands before the cursor, or moves to the next
     /// stop of the snippet being filled in. Anything else is left to the editor (indent).
     fn expand_snippet(&mut self, _: &ExpandSnippet, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             cx.propagate();
             return;
         };
@@ -2666,7 +2845,7 @@ impl Nanosub {
             self.refuse_read_only("Convert Line Endings", window, cx);
             return;
         }
-        let Some(buffer) = self.buffers.get_mut(self.active) else {
+        let Some(buffer) = self.active_index().map(|index| &mut self.buffers[index]) else {
             return;
         };
         let editor = buffer.editor.clone();
@@ -2679,7 +2858,7 @@ impl Nanosub {
             editor.set_value(text, window, cx);
             editor.set_cursor_position(cursor, window, cx);
         });
-        self.activate(self.active, window, cx);
+        self.refocus(window, cx);
     }
 
     fn convert_indentation_command(&mut self, to_tabs: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2687,7 +2866,7 @@ impl Nanosub {
             self.refuse_read_only("Convert Indentation", window, cx);
             return;
         }
-        let Some(buffer) = self.buffers.get_mut(self.active) else {
+        let Some(buffer) = self.active_index().map(|index| &mut self.buffers[index]) else {
             return;
         };
         let editor = buffer.editor.clone();
@@ -2702,7 +2881,7 @@ impl Nanosub {
                 editor.set_cursor_position(cursor, window, cx);
             });
         }
-        self.activate(self.active, window, cx);
+        self.refocus(window, cx);
     }
 
     /// Called every two seconds. A clean tab whose file changed is reloaded; a tab with unsaved
@@ -2713,7 +2892,7 @@ impl Nanosub {
             self.refresh_git_status(window, cx);
         }
         let mut changed = false;
-        let branch = self.buffers.get(self.active).and_then(|buffer| buffer.path.as_deref()).and_then(git_branch);
+        let branch = self.active_buffer().and_then(|buffer| buffer.path.as_deref()).and_then(git_branch);
         if branch != self.branch {
             self.branch = branch;
             changed = true;
@@ -2736,9 +2915,10 @@ impl Nanosub {
             if !self.buffers[index].dirty && self.should_view(&path) {
                 // A clean tab whose file grew past the threshold: show it in the viewer
                 // instead of reading it all into the editor.
-                if let Ok(buffer) = self.make_huge_buffer(path.clone(), window, cx) {
+                if let Ok(mut buffer) = self.make_huge_buffer(path.clone(), window, cx) {
+                    buffer.id = self.buffers[index].id; // same tab, same place in its group
                     self.buffers[index] = buffer;
-                    if index == self.active {
+                    if Some(index) == self.active_index() {
                         self.activate(index, window, cx);
                     }
                     changed = true;
@@ -2776,7 +2956,7 @@ impl Nanosub {
             changed = true;
         }
         if changed {
-            if let Some(buffer) = self.buffers.get(self.active) {
+            if let Some(buffer) = self.active_buffer() {
                 window.set_window_title(&buffer.window_title());
             }
             cx.notify();
@@ -2786,7 +2966,7 @@ impl Nanosub {
     /// Reads the active tab's file again with the chosen encoding. Refused while the tab has
     /// unsaved changes, so nothing typed is thrown away.
     fn reopen_with_encoding(&mut self, encoding: Encoding, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         if buffer.huge.is_some() {
@@ -2812,15 +2992,18 @@ impl Nanosub {
                 return;
             }
         };
-        let buffer = &mut self.buffers[self.active];
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let buffer = &mut self.buffers[index];
         buffer.encoding = encoding;
         buffer.line_ending = line_ending_label(&text);
         buffer.stamp = disk_stamp(&path);
         let editor = buffer.editor.clone();
         let reopened = text.clone();
         editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
-        self.set_base_text(self.active, &reopened, window, cx);
-        self.activate(self.active, window, cx);
+        self.set_base_text(index, &reopened, window, cx);
+        self.refocus(window, cx);
     }
 
     /// User settings, with the settings of the project that contains `path` on top.
@@ -2927,7 +3110,7 @@ impl Nanosub {
     }
 
     fn jump_to_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         let Some(marks) = buffer.marks.as_ref().filter(|marks| !marks.hunk_lines.is_empty()) else {
@@ -2948,7 +3131,7 @@ impl Nanosub {
     /// The project folder and the build systems available for the active file: the ones in
     /// `.nanosub-project` first, then those the files in the folder suggest.
     fn build_systems(&self) -> (PathBuf, Vec<build::BuildSystem>) {
-        let active = self.buffers.get(self.active).and_then(|buffer| buffer.path.as_deref());
+        let active = self.active_buffer().and_then(|buffer| buffer.path.as_deref());
         let root = project_root(active)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
@@ -2974,7 +3157,7 @@ impl Nanosub {
         if let Some(previous) = self.build.as_ref().and_then(|build| build.running.as_ref()) {
             previous.cancel();
         }
-        let file = self.buffers.get(self.active).and_then(|buffer| buffer.path.clone());
+        let file = self.active_buffer().and_then(|buffer| buffer.path.clone());
         let context = build::Context { file: file.as_deref(), project: &root };
         let command: Vec<String> = system.command.iter().map(|part| build::expand(part, &context)).collect();
         let dir = system
@@ -3096,7 +3279,7 @@ impl Nanosub {
     /// Sublime's cmd-d: with nothing selected, selects the word under the cursor; otherwise adds
     /// the next occurrence of the selected text (wrapping around) as another selection.
     fn quick_add_next(&mut self, _: &QuickAddNext, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         let editor = buffer.editor.clone();
@@ -3124,7 +3307,7 @@ impl Nanosub {
 
     /// Sublime's ctrl-cmd-g: selects every occurrence of the selected text (or word).
     fn select_all_occurrences(&mut self, _: &SelectAllOccurrences, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         buffer.editor.update(cx, |editor, cx| {
@@ -3150,7 +3333,7 @@ impl Nanosub {
     /// Sublime's cmd-shift-l: a selection over several lines becomes one cursor at the end of
     /// each line.
     fn split_selection_into_lines(&mut self, _: &SplitSelectionIntoLines, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         buffer.editor.update(cx, |editor, cx| {
@@ -3170,7 +3353,7 @@ impl Nanosub {
     }
 
     fn goto_symbol(&mut self, _: &GotoSymbol, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         let Some(path) = buffer.path.clone() else {
@@ -3241,9 +3424,7 @@ impl Nanosub {
             return;
         }
         self.goto = None;
-        let active_file = self
-            .buffers
-            .get(self.active)
+        let active_file = self.active_buffer()
             .and_then(|buffer| buffer.path.as_deref());
         let (root, files) = match mode {
             PaletteMode::Commands | PaletteMode::Encodings | PaletteMode::Builds | PaletteMode::Symbols => {
@@ -3369,7 +3550,7 @@ impl Nanosub {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
-        self.activate(self.active, window, cx);
+        self.refocus(window, cx);
     }
 
     fn refilter(palette: &mut Palette) {
@@ -3464,26 +3645,26 @@ impl Nanosub {
                     self.jump_to(&line, window, cx);
                 }
             }
-            Some(PaletteTarget::Message) => self.activate(self.active, window, cx),
+            Some(PaletteTarget::Message) => self.refocus(window, cx),
             Some(PaletteTarget::Build(system, root)) => {
-                self.activate(self.active, window, cx);
+                self.refocus(window, cx);
                 self.start_build(system.clone(), root.clone(), window, cx);
             }
             Some(PaletteTarget::Encoding(encoding)) => {
-                self.activate(self.active, window, cx);
+                self.refocus(window, cx);
                 self.reopen_with_encoding(*encoding, window, cx);
             }
             Some(PaletteTarget::ApplyReplace) => {
-                self.activate(self.active, window, cx);
+                self.refocus(window, cx);
                 self.apply_replace(&palette.plan, window, cx);
             }
             Some(PaletteTarget::Command(command)) => {
-                self.activate(self.active, window, cx);
+                self.refocus(window, cx);
                 self.run_palette_command(*command, window, cx);
             }
             None => {
                 // Nothing matched; a bare ":12" still means go to line 12 here.
-                self.activate(self.active, window, cx);
+                self.refocus(window, cx);
                 if let Some(line) = line {
                     self.jump_to(&line, window, cx);
                 }
@@ -3519,7 +3700,7 @@ impl Nanosub {
 
     fn close_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.goto = None;
-        self.activate(self.active, window, cx);
+        self.refocus(window, cx);
     }
 
     /// Accepts "line" or "line:column", both 1-based; values past the end clamp.
@@ -3532,7 +3713,7 @@ impl Nanosub {
             .next()
             .and_then(|part| part.trim().parse::<u32>().ok())
             .unwrap_or(1);
-        let Some(buffer) = self.buffers.get(self.active) else {
+        let Some(buffer) = self.active_buffer() else {
             return;
         };
         if let Some(view) = buffer.huge.clone() {
@@ -3577,7 +3758,214 @@ impl Nanosub {
 
     fn summary(&self) -> String {
         let titles: Vec<String> = self.buffers.iter().map(Buffer::title).collect();
-        format!("tabs={} active={} titles={titles:?}", titles.len(), self.active)
+        let active = self.active_index().map_or_else(|| "none".to_owned(), |index| index.to_string());
+        let mut summary = format!("tabs={} active={active} titles={titles:?}", titles.len());
+        if self.groups.groups().len() > 1 || std::env::var_os("NANOSUB_SELFTEST_GROUPS").is_some() {
+            let title_of = |id: u64| self.index_of(id).map_or_else(|| format!("#{id}?"), |index| self.buffers[index].title());
+            let groups: Vec<String> = self
+                .groups
+                .groups()
+                .iter()
+                .map(|group| {
+                    let tabs: Vec<String> = group.tabs.iter().map(|id| title_of(*id)).collect();
+                    let active = group.active.map_or_else(|| "-".to_owned(), title_of);
+                    format!("{tabs:?} active {active}")
+                })
+                .collect();
+            summary.push_str(&format!(
+                " layout={} focused={} groups=[{}]",
+                self.groups.layout().key(),
+                self.groups.focused(),
+                groups.join("; ")
+            ));
+        }
+        summary
+    }
+
+    /// The tab titles of every group, for the split-pane self-test.
+    fn group_titles(&self) -> Vec<Vec<String>> {
+        self.groups
+            .groups()
+            .iter()
+            .map(|group| group.tabs.iter().filter_map(|id| self.index_of(*id)).map(|index| self.buffers[index].title()).collect())
+            .collect()
+    }
+
+    fn active_title(&self) -> Option<String> {
+        self.active_buffer().map(Buffer::title)
+    }
+
+    /// `NANOSUB_SELFTEST_GROUPS=1`: opens the five files of `NANOSUB_SELFTEST_FILES` into split
+    /// panes through the same methods the commands and key bindings call, checks the groups
+    /// after every step, saves the session to `NANOSUB_SESSION_FILE` (only when that is set)
+    /// and quits. `NANOSUB_SELFTEST_GROUPS=restore` reads that session back the way a normal
+    /// start does, prints the groups and quits, so the two summaries can be compared.
+    fn start_groups_self_test(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = std::env::var("NANOSUB_SELFTEST_FILES")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|path| !path.is_empty())
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(step_pause()).await;
+            if restore && std::env::var_os("NANOSUB_SESSION_FILE").is_none() {
+                println!("selftest groups: restore needs NANOSUB_SESSION_FILE (the real session is never read)");
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
+            if restore {
+                this.update_in(cx, |this, window, cx| {
+                    // A normal start restores into a window that has no tabs yet.
+                    while let Some(index) = this.buffers.len().checked_sub(1) {
+                        let removed = this.buffers.remove(index);
+                        this.groups.remove(removed.id);
+                    }
+                    this.restore_session(window, cx);
+                    println!("selftest groups restored: {}", this.summary());
+                })
+                .ok();
+                cx.background_executor().timer(step_pause()).await;
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
+            if files.len() < 5 {
+                println!("selftest groups: NANOSUB_SELFTEST_FILES needs five files");
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
+            let failures = std::rc::Rc::new(std::cell::Cell::new(0));
+            let check = {
+                let failures = failures.clone();
+                move |label: &str, ok: bool, this: &Nanosub| {
+                    if !ok {
+                        failures.set(failures.get() + 1);
+                    }
+                    println!("selftest groups {} {label}: {}", if ok { "ok  " } else { "FAIL" }, this.summary());
+                }
+            };
+            let name = |index: usize| files[index].file_name().unwrap().to_string_lossy().into_owned();
+            let (a, b, c, d, e) = (name(0), name(1), name(2), name(3), name(4));
+            let titles = |names: &[&String]| names.iter().map(|name| name.to_string()).collect::<Vec<String>>();
+            type Step = Box<dyn FnMut(&mut Nanosub, &mut Window, &mut Context<Nanosub>)>;
+            let mut steps: Vec<Step> = Vec::new();
+            {
+                let (files, check, a, b, c) = (files.clone(), check.clone(), a.clone(), b.clone(), c.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    // Start like a normal start: one empty untitled tab; open three files, close it.
+                    this.open_paths(files[..3].to_vec(), window, cx);
+                    if let Some(index) = this.buffers.iter().position(|buffer| buffer.path.is_none()) {
+                        this.remove_buffer(index, window, cx);
+                    }
+                    this.open_paths(vec![files[2].clone()], window, cx);
+                    check("three files in one group", this.group_titles() == vec![titles(&[&a, &b, &c])] && this.active_title() == Some(c.clone()), this);
+                }));
+            }
+            {
+                let (check, a, b, c) = (check.clone(), a.clone(), b.clone(), c.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Columns(2)), window, cx);
+                    check("two columns, the new group is empty", this.group_titles() == vec![titles(&[&a, &b, &c]), vec![]] && this.groups.focused() == 0, this);
+                    this.run_palette_command(PaletteCommand::MoveTabToNextGroup, window, cx);
+                    check(
+                        "the active tab moved to group 2 with the focus",
+                        this.group_titles() == vec![titles(&[&a, &b]), titles(&[&c])] && this.groups.focused() == 1 && this.active_title() == Some(c.clone()),
+                        this,
+                    );
+                }));
+            }
+            {
+                let (files, check, a, b, c, d) = (files.clone(), check.clone(), a.clone(), b.clone(), c.clone(), d.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::FocusGroup(0), window, cx);
+                    check("focus group 1", this.groups.focused() == 0 && this.active_title() == Some(b.clone()), this);
+                    this.open_paths(vec![files[3].clone()], window, cx);
+                    check(
+                        "a file opens in the focused group",
+                        this.group_titles() == vec![titles(&[&a, &b, &d]), titles(&[&c])] && this.active_title() == Some(d.clone()),
+                        this,
+                    );
+                    this.open_paths(vec![files[2].clone()], window, cx);
+                    check(
+                        "opening a file open in another group only focuses it",
+                        this.buffers.len() == 4 && this.groups.focused() == 1 && this.active_title() == Some(c.clone()),
+                        this,
+                    );
+                }));
+            }
+            {
+                let (check, c) = (check.clone(), c.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.new_file(&NewFile, window, cx);
+                    if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                        editor.update(cx, |editor, cx| editor.insert("text in group 2", window, cx));
+                    }
+                    let untitled = this.active_buffer().is_some_and(|buffer| buffer.path.is_none());
+                    check("a new tab opens in group 2", untitled && this.group_titles()[1].len() == 2, this);
+                    this.move_tab_left(&MoveTabLeft, window, cx);
+                    check("move tab left stays inside the group", this.group_titles()[1].get(1) == Some(&c) && this.groups.focused() == 1, this);
+                    this.next_tab(&NextTab, window, cx);
+                    check("next tab stays inside the group", this.active_title() == Some(c.clone()), this);
+                    this.previous_tab(&PreviousTab, window, cx);
+                    // (The unsaved marker comes with the editor's change event, a frame later.)
+                    let untitled = this.active_buffer().is_some_and(|buffer| buffer.path.is_none());
+                    check("previous tab, back to the typed tab", untitled, this);
+                }));
+            }
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Grid), window, cx);
+                    this.run_palette_command(PaletteCommand::FocusGroup(3), window, cx);
+                    let typed_is_dirty = this.buffers.iter().any(|buffer| buffer.path.is_none() && buffer.dirty);
+                    check("grid, empty group 4 focused", this.groups.groups().len() == 4 && this.active_index().is_none() && typed_is_dirty, this);
+                    // With no active tab, commands do nothing (and do not act on another group).
+                    let before = this.group_titles();
+                    this.save(&Save, window, cx);
+                    this.next_tab(&NextTab, window, cx);
+                    this.move_tab_right(&MoveTabRight, window, cx);
+                    this.run_palette_command(PaletteCommand::MoveTabToNextGroup, window, cx);
+                    this.convert_line_endings(true, window, cx);
+                    this.quick_add_next(&QuickAddNext, window, cx);
+                    this.jump_to("2", window, cx);
+                    let clean = this.buffers.iter().all(|buffer| buffer.path.is_none() || !buffer.dirty);
+                    check("commands in an empty group change nothing", this.group_titles() == before && clean, this);
+                    this.close_tab(&CloseTab, window, cx);
+                    check("cmd-w in an empty group closes it", this.groups.layout() == layout::Layout::Columns(3) && this.groups.focused() == 2, this);
+                }));
+            }
+            {
+                let (files, check, e) = (files.clone(), check.clone(), e.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.open_paths(vec![files[4].clone()], window, cx);
+                    check("a file opens in group 3", this.group_titles()[2] == titles(&[&e]), this);
+                    this.close_tab(&CloseTab, window, cx);
+                    check("closing its only tab closes group 3", this.groups.layout() == layout::Layout::Columns(2) && this.groups.focused() == 1, this);
+                    this.reopen_closed_tab(&ReopenClosedTab, window, cx);
+                    check("reopen closed tab opens it in the focused group", this.group_titles()[1].last() == Some(&e) && this.groups.focused() == 1, this);
+                }));
+            }
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Rows(3)), window, cx);
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Columns(2)), window, cx);
+                    check("three rows and back keeps every tab", this.groups.groups().len() == 2 && this.group_titles()[1].len() == 3, this);
+                    if std::env::var_os("NANOSUB_SESSION_FILE").is_some() {
+                        let saved = this.save_session(cx);
+                        check("session saved", saved.is_ok(), this);
+                    }
+                }));
+            }
+            for mut step in steps {
+                this.update_in(cx, |this, window, cx| step(this, window, cx)).ok();
+                cx.background_executor().timer(step_pause()).await;
+            }
+            println!("selftest groups final: {}", this.update(cx, |this, _| this.summary()).unwrap_or_default());
+            println!("selftest groups: {} failure(s)", failures.get());
+            cx.update(|_, cx| cx.quit()).ok();
+        })
+        .detach();
     }
 
     /// Drives the same code paths as the menu and key bindings so the tab logic can be
@@ -3639,7 +4027,9 @@ impl Nanosub {
                     if let Some(index) = this.buffers.iter().position(|buffer| buffer.huge.is_some()) {
                         this.activate(index, window, cx);
                         this.open_in_editor_anyway(&OpenInEditorAnyway, window, cx);
-                        let buffer = &this.buffers[this.active];
+                        let Some(buffer) = this.active_buffer() else {
+                            return;
+                        };
                         println!(
                             "selftest open in editor anyway: viewer={} editor holds {} bytes, file has {} bytes",
                             buffer.huge.is_some(),
@@ -3693,7 +4083,9 @@ impl Nanosub {
             cx.background_executor().timer(step).await;
             report("after new file", &this, cx);
             this.update_in(cx, |this, window, cx| {
-                let editor = this.buffers[this.active].editor.clone();
+                let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) else {
+                    return;
+                };
                 editor.update(cx, |editor, cx| editor.insert("typed text", window, cx));
             })
             .ok();
@@ -3708,7 +4100,9 @@ impl Nanosub {
             cx.background_executor().timer(step).await;
             report("after next tab", &this, cx);
             this.update_in(cx, |this, window, cx| {
-                this.remove_buffer(this.active, window, cx)
+                if let Some(index) = this.active_index() {
+                    this.remove_buffer(index, window, cx)
+                }
             })
             .ok();
             cx.background_executor().timer(step).await;
@@ -3721,6 +4115,91 @@ impl Nanosub {
             cx.update(|_, cx| cx.quit()).ok();
         })
         .detach();
+    }
+}
+
+impl Nanosub {
+    /// The tab bar of pane `group`.
+    fn group_tab_bar(&self, group: usize, cx: &mut Context<Self>) -> TabBar {
+        let this = cx.entity();
+        let shown = &self.groups.groups()[group];
+        let ids: Vec<u64> = shown.tabs.iter().copied().filter(|id| self.index_of(*id).is_some()).collect();
+        let selected = ids.iter().position(|id| Some(*id) == shown.active);
+        let tabs: Vec<Tab> = ids
+            .iter()
+            .filter_map(|id| self.index_of(*id).map(|index| (*id, &self.buffers[index])))
+            .map(|(id, buffer)| {
+                let this = this.clone();
+                let close_button = div()
+                    .id(("close-tab", id as usize))
+                    .size(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.0))
+                    .cursor_pointer()
+                    .opacity(0.5)
+                    .hover(|style| style.opacity(1.0))
+                    .child("\u{00d7}")
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        this.update(cx, |this, cx| {
+                            if let Some(index) = this.index_of(id) {
+                                this.close_index(index, window, cx);
+                            }
+                        });
+                    });
+                Tab::new().label(buffer.title()).suffix(close_button)
+            })
+            .collect();
+        let bar = TabBar::new(("tabs", group)).children(tabs).on_click(move |position, window, cx| {
+            let Some(id) = ids.get(*position).copied() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(index) = this.index_of(id) {
+                    this.activate(index, window, cx);
+                }
+            });
+        });
+        match selected {
+            Some(selected) => bar.selected_index(selected),
+            None => bar,
+        }
+    }
+
+    /// What an empty pane shows. The focused one holds the window's focus handle, so key
+    /// bindings still reach the window. Only that element tracks the handle: gpui moves the
+    /// focus to a tracking element on every click inside it, so tracking it on the root would
+    /// take the keyboard away from the editor whenever the sidebar or a status bar is clicked.
+    fn empty_pane(&self, group: usize, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(cx.theme().muted_foreground)
+            .when(group == self.groups.focused(), |pane| pane.track_focus(&self.focus_handle))
+            .child(format!("Group {}: no tabs", group + 1))
+            .into_any_element()
+    }
+
+    /// The editor (or large-file viewer) of pane `group`'s active tab; None for an empty pane.
+    fn group_editor(&self, group: usize) -> Option<AnyElement> {
+        let id = self.groups.groups().get(group)?.active?;
+        let buffer = &self.buffers[self.index_of(id)?];
+        if let Some(view) = &buffer.huge {
+            return Some(div().size_full().child(view.clone()).into_any_element());
+        }
+        let mut editor = Editor::new(&buffer.editor).h(relative(1.0)).bordered(false);
+        if let Some(size) = buffer.settings.font_size {
+            editor = editor.text_size(px(size));
+        }
+        if let Some(family) = &buffer.settings.font_family {
+            editor = editor.font_family(family.clone());
+        }
+        Some(editor.into_any_element())
     }
 }
 
@@ -3740,7 +4219,7 @@ impl Render for Nanosub {
                     println!("after the scroll bench: {}", memory_report());
                 }
                 cx.quit();
-            } else if let Some(buffer) = self.buffers.get(self.active) {
+            } else if let Some(buffer) = self.active_buffer() {
                 if let Some(view) = buffer.huge.clone() {
                     view.update(cx, |view, cx| view.bench_scroll(BENCH_SCROLL_PIXELS as f32, cx));
                 } else {
@@ -3753,6 +4232,7 @@ impl Render for Nanosub {
         }
 
         let active_is_huge = self.active_is_huge();
+        let active_editor = self.active_buffer().map(|buffer| buffer.editor.clone());
         if let Some(type_bench) = &mut self.type_bench {
             let now = Instant::now();
             if active_is_huge {
@@ -3760,12 +4240,11 @@ impl Render for Nanosub {
                 cx.quit();
             } else if now < type_bench.start_at {
                 window.request_animation_frame();
-            } else if let Some(buffer) = self.buffers.get(self.active) {
+            } else if let Some(editor) = active_editor {
                 if let Some(last) = type_bench.last_frame {
                     type_bench.frame_ms.push(now.duration_since(last).as_secs_f64() * 1000.0);
                 }
                 type_bench.last_frame = Some(now);
-                let editor = buffer.editor.clone();
                 if !type_bench.jumped {
                     type_bench.jumped = true;
                     let line = type_bench.line.saturating_sub(1);
@@ -3789,54 +4268,48 @@ impl Render for Nanosub {
 
         let distraction_free = self.distraction_free;
         let this = cx.entity();
-        let tabs = self.buffers.iter().enumerate().map(|(index, buffer)| {
-            let this = this.clone();
-            let close_button = div()
-                .id(("close-tab", index))
-                .size(px(16.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.0))
-                .cursor_pointer()
-                .opacity(0.5)
-                .hover(|style| style.opacity(1.0))
-                .child("\u{00d7}")
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    this.update(cx, |this, cx| this.close_index(index, window, cx));
-                });
-            Tab::new().label(buffer.title()).suffix(close_button)
+        let multi = self.groups.groups().len() > 1;
+        let focused_group = self.groups.focused();
+        let editor = Some(self.group_editor(focused_group).unwrap_or_else(|| self.empty_pane(focused_group, cx)));
+        let tab_bar = (!multi).then(|| self.group_tab_bar(0, cx));
+        let panes = multi.then(|| {
+            let cells = self.groups.layout().cells();
+            let panes: Vec<AnyElement> = cells
+                .into_iter()
+                .filter(|cell| cell.group < self.groups.groups().len())
+                .map(|cell| {
+                    let group = cell.group;
+                    let content = self.group_editor(group).unwrap_or_else(|| self.empty_pane(group, cx));
+                    let marker = if group == focused_group { cx.theme().accent } else { cx.theme().tab_bar };
+                    div()
+                        .absolute()
+                        .left(relative(cell.x))
+                        .top(relative(cell.y))
+                        .w(relative(cell.w))
+                        .h(relative(cell.h))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .border_color(cx.theme().border)
+                        .when(cell.x > 0.0, |pane| pane.border_l_1())
+                        .when(cell.y > 0.0, |pane| pane.border_t_1())
+                        // A click anywhere in a pane (tab, editor, empty space) focuses its group
+                        // first, so commands act on the tab the user is looking at.
+                        .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                            if this.groups.focused() != group && this.groups.focus_group(group) {
+                                this.refocus(window, cx);
+                            }
+                        }))
+                        .child(div().h(px(2.0)).flex_none().bg(marker))
+                        .child(self.group_tab_bar(group, cx))
+                        .child(div().flex_1().min_h_0().child(content))
+                        .into_any_element()
+                })
+                .collect();
+            div().flex_1().min_w_0().h_full().relative().children(panes)
         });
-        let tab_bar = TabBar::new("tabs")
-            .selected_index(self.active)
-            .children(tabs)
-            .on_click({
-                let this = this.clone();
-                move |index, window, cx| {
-                    let index = *index;
-                    this.update(cx, |this, cx| this.activate(index, window, cx));
-                }
-            });
 
-        let editor = self
-            .buffers
-            .get(self.active)
-            .map(|buffer| {
-                if let Some(view) = &buffer.huge {
-                    return div().size_full().child(view.clone()).into_any_element();
-                }
-                let mut editor = Editor::new(&buffer.editor).h(relative(1.0)).bordered(false);
-                if let Some(size) = buffer.settings.font_size {
-                    editor = editor.text_size(px(size));
-                }
-                if let Some(family) = &buffer.settings.font_family {
-                    editor = editor.font_family(family.clone());
-                }
-                editor.into_any_element()
-            });
-
-        let status_bar = self.buffers.get(self.active).map(|buffer| {
+        let status_bar = self.active_buffer().map(|buffer| {
             if let Some(view) = &buffer.huge {
                 let view = view.read(cx);
                 let left = match &self.branch {
@@ -4002,9 +4475,7 @@ impl Render for Nanosub {
                 .child(Input::new(&goto.input))
         });
 
-        let active_path = self
-            .buffers
-            .get(self.active)
+        let active_path = self.active_buffer()
             .and_then(|buffer| buffer.path.clone());
         let sidebar_panel = self.sidebar.as_ref().map(|sidebar| {
             let rows = sidebar.rows().into_iter().enumerate().map(|(index, row)| {
@@ -4231,7 +4702,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::open_in_editor_anyway))
             .on_action(cx.listener(Self::quit))
-            .children((!distraction_free).then_some(tab_bar))
+            .children(tab_bar.filter(|_| !distraction_free))
             .child(
                 div()
                     .flex()
@@ -4243,6 +4714,8 @@ impl Render for Nanosub {
                         div().flex_1().min_w_0().h_full().flex().justify_center().child(
                             div().w_full().max_w(px(900.0)).h_full().children(editor),
                         )
+                    } else if let Some(panes) = panes {
+                        panes
                     } else {
                         div().flex_1().min_w_0().h_full().children(editor)
                     })
@@ -4464,6 +4937,7 @@ fn main() {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("tab", ExpandSnippet, Some("Input")),
         ]);
+        cx.bind_keys(group_key_bindings());
         cx.bind_keys(user_key_bindings());
         cx.bind_keys(huge::key_bindings());
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

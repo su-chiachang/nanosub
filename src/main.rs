@@ -27,6 +27,7 @@ actions!(
         FindInProject,
         ToggleSidebar,
         OpenSettings,
+        ReplaceInProject,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -198,6 +199,7 @@ enum PaletteMode {
     Files,
     Commands,
     Search,
+    Replace,
 }
 
 #[derive(Clone, Copy)]
@@ -216,6 +218,7 @@ enum PaletteCommand {
     FindInProject,
     ToggleSidebar,
     OpenSettings,
+    ReplaceInProject,
     Quit,
 }
 
@@ -232,6 +235,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Line...", "ctrl-g", PaletteCommand::GotoLine),
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
+    ("Find: Replace in Project...", "cmd-shift-h", PaletteCommand::ReplaceInProject),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
@@ -240,6 +244,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
 enum PaletteTarget {
     File(PathBuf, Option<u32>),
     Message,
+    ApplyReplace,
     Command(PaletteCommand),
 }
 
@@ -257,6 +262,8 @@ struct Palette {
     selected: usize,
     root: Option<PathBuf>,
     files: Vec<PathBuf>,
+    /// For Replace mode: every file whose text would change, with the new text.
+    plan: Vec<(PathBuf, String)>,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -406,6 +413,122 @@ fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteIte
         }
     }
     results
+}
+
+/// Builds the replace preview. The query is `find => replacement`; `find` may start with `re:`
+/// for a case-insensitive regular expression whose replacement can use `$1`. Plain text is
+/// matched case-insensitively and replaced literally. Line endings are kept as they are.
+fn plan_replace(
+    root: &Path,
+    files: &[PathBuf],
+    query: &str,
+) -> (Vec<PaletteItem>, Vec<(PathBuf, String)>) {
+    let message = |text: String| {
+        (
+            vec![PaletteItem {
+                label: text,
+                hint: String::new(),
+                target: PaletteTarget::Message,
+            }],
+            Vec::new(),
+        )
+    };
+    let Some((find, replacement)) = query.split_once(" => ") else {
+        return message("Type: find => replacement  (find may start with re:)".to_owned());
+    };
+    if find.is_empty() {
+        return message("Type what to find before ' => '".to_owned());
+    }
+    let literal = !find.starts_with("re:");
+    let pattern = match find.strip_prefix("re:") {
+        Some(pattern) => pattern.to_owned(),
+        None => regex::escape(find),
+    };
+    let regex = match regex::Regex::new(&format!("(?i){pattern}")) {
+        Ok(regex) => regex,
+        Err(error) => {
+            let text = error.to_string();
+            return message(format!(
+                "Invalid regular expression: {}",
+                text.lines().last().unwrap_or("invalid pattern")
+            ));
+        }
+    };
+    if regex.is_match("") {
+        return message("The pattern matches empty text; make it more specific".to_owned());
+    }
+    let replace_line = |line: &str| -> String {
+        if literal {
+            regex.replace_all(line, regex::NoExpand(replacement)).into_owned()
+        } else {
+            regex.replace_all(line, replacement).into_owned()
+        }
+    };
+    let mut rows = Vec::new();
+    let mut plan = Vec::new();
+    let mut total_matches = 0usize;
+    let mut scanned = 0u64;
+    for relative in files {
+        let path = root.join(relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        scanned += metadata.len();
+        if scanned > MAX_SEARCH_TOTAL_BYTES {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut changed = false;
+        let mut new_text = String::with_capacity(text.len());
+        for (index, raw) in text.split_inclusive('\n').enumerate() {
+            let (content, ending) = match raw.strip_suffix("\r\n") {
+                Some(content) => (content, "\r\n"),
+                None => match raw.strip_suffix('\n') {
+                    Some(content) => (content, "\n"),
+                    None => (raw, ""),
+                },
+            };
+            let count = regex.find_iter(content).count();
+            if count == 0 {
+                new_text.push_str(raw);
+                continue;
+            }
+            changed = true;
+            total_matches += count;
+            let replaced = replace_line(content);
+            if rows.len() < MAX_SEARCH_RESULTS {
+                let snippet: String = replaced.trim().chars().take(70).collect();
+                rows.push(PaletteItem {
+                    label: format!("{}:{}", relative.display(), index + 1),
+                    hint: snippet,
+                    target: PaletteTarget::File(path.clone(), Some(index as u32 + 1)),
+                });
+            }
+            new_text.push_str(&replaced);
+            new_text.push_str(ending);
+        }
+        if changed {
+            plan.push((path, new_text));
+        }
+    }
+    if plan.is_empty() {
+        return message("No matches".to_owned());
+    }
+    let mut items = vec![PaletteItem {
+        label: format!(
+            "Replace {total_matches} match(es) in {} file(s)  \u{2014} press Enter to apply",
+            plan.len()
+        ),
+        hint: "files open in a tab are skipped".to_owned(),
+        target: PaletteTarget::ApplyReplace,
+    }];
+    items.extend(rows);
+    (items, plan)
 }
 
 struct Sidebar {
@@ -1127,6 +1250,40 @@ impl Nanosub {
         self.open_paths(vec![path], window, cx);
     }
 
+    /// Writes the planned files. Files open in a tab are skipped, so unsaved text is never
+    /// overwritten and an open buffer never goes stale.
+    fn apply_replace(&mut self, plan: &[(PathBuf, String)], window: &mut Window, cx: &mut Context<Self>) {
+        let open: Vec<&Path> = self
+            .buffers
+            .iter()
+            .filter_map(|buffer| buffer.path.as_deref())
+            .collect();
+        let (mut written, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, text) in plan {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            if open.contains(&canonical.as_path()) {
+                skipped.push(path.display().to_string());
+            } else if let Err(error) = std::fs::write(path, text) {
+                failed.push(format!("{}: {error}", path.display()));
+            } else {
+                written.push(path.display().to_string());
+            }
+        }
+        let mut detail = String::new();
+        if !skipped.is_empty() {
+            detail.push_str(&format!("Skipped (open in a tab): {}\n", skipped.join(", ")));
+        }
+        if !failed.is_empty() {
+            detail.push_str(&format!("Failed: {}\n", failed.join(", ")));
+        }
+        let message = format!("Replaced in {} file(s)", written.len());
+        drop(window.prompt(PromptLevel::Info, &message, Some(detail.as_str()), &["OK"], cx));
+    }
+
+    fn replace_in_project(&mut self, _: &ReplaceInProject, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Replace, window, cx);
+    }
+
     fn find_in_project(&mut self, _: &FindInProject, window: &mut Window, cx: &mut Context<Self>) {
         self.open_palette(PaletteMode::Search, window, cx);
     }
@@ -1174,12 +1331,13 @@ impl Nanosub {
                     })
                 })
                 .collect(),
-            PaletteMode::Search => Vec::new(),
+            PaletteMode::Search | PaletteMode::Replace => Vec::new(),
         };
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
             PaletteMode::Commands => "Run command",
             PaletteMode::Search => "Find in project (text, or re:regex)",
+            PaletteMode::Replace => "find => replacement  (find may start with re:)",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
@@ -1206,6 +1364,7 @@ impl Nanosub {
             selected: 0,
             root,
             files,
+            plan: Vec::new(),
             input,
             _subscription: subscription,
         };
@@ -1220,6 +1379,25 @@ impl Nanosub {
     }
 
     fn refilter(palette: &mut Palette) {
+        if palette.mode == PaletteMode::Replace {
+            let (items, plan) = match (&palette.root, palette.query.as_str()) {
+                (Some(root), query) if query.chars().count() >= 2 => {
+                    plan_replace(root, &palette.files, query)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+            palette.items = items;
+            palette.plan = plan;
+            palette.matches = (0..palette.items.len()).collect();
+            // Start on the first preview row so that a stray Enter only opens a match; writing
+            // needs a deliberate move up to the summary row.
+            let has_summary = matches!(
+                palette.items.first().map(|item| &item.target),
+                Some(PaletteTarget::ApplyReplace)
+            );
+            palette.selected = usize::from(has_summary && palette.items.len() > 1);
+            return;
+        }
         if palette.mode == PaletteMode::Search {
             palette.items = match (&palette.root, palette.query.trim()) {
                 (Some(root), query) if query.chars().count() >= 2 && query != "re:" => {
@@ -1293,6 +1471,10 @@ impl Nanosub {
                 }
             }
             Some(PaletteTarget::Message) => self.activate(self.active, window, cx),
+            Some(PaletteTarget::ApplyReplace) => {
+                self.activate(self.active, window, cx);
+                self.apply_replace(&palette.plan, window, cx);
+            }
             Some(PaletteTarget::Command(command)) => {
                 self.activate(self.active, window, cx);
                 match command {
@@ -1310,6 +1492,7 @@ impl Nanosub {
                     PaletteCommand::FindInProject => self.find_in_project(&FindInProject, window, cx),
                     PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
                     PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
+                    PaletteCommand::ReplaceInProject => self.replace_in_project(&ReplaceInProject, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }
@@ -1761,6 +1944,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::find_in_project))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::replace_in_project))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(
@@ -1812,6 +1996,7 @@ fn main() {
             KeyBinding::new("cmd-shift-f", FindInProject, None),
             KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

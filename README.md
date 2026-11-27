@@ -16,12 +16,13 @@ Current scope: tabs and a native open-file dialog on top of the single-file prot
 | ctrl-g, cmd-alt-g | Go to line (`line` or `line:column`) |
 | cmd-p | Goto Anything: fuzzy file open in the project (`name` or `name:line`) |
 | cmd-shift-p | Command palette |
+| cmd-shift-h | Replace in project (`find => replacement`, preview first) |
 | cmd-shift-f | Find in project (case-insensitive text, up to 200 matches; Enter opens the match at its line) |
 | cmd-k cmd-b | Toggle the sidebar file tree |
 | cmd-, | Open the settings file |
 | cmd-q | Quit (the session is saved, so it does not ask) |
 
-A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), themes, other encodings (Latin-1, GBK, Shift-JIS...), line-ending conversion, replace in project search, multiple windows, plugins. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
+A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder (gpui-kit's `Tab` has no drag support), themes, other encodings (Latin-1, GBK, Shift-JIS...), line-ending conversion, multiple windows, plugins. Saving under a new extension re-applies syntax highlighting (compiles; not exercised).
 
 ```
 cargo build --release
@@ -89,7 +90,7 @@ Goto Anything lists the files under the nearest ancestor of the active file that
 
 ## Find in project
 
-Same palette, same project root as Goto Anything. Verified with real input: `LINE` matched `second line` and `third line` in `notes/todo.txt` (case-insensitive), down selected the second hit and Enter opened the file at Line 3. A query starting with `re:` is a regular expression (case-insensitive, Rust `regex` syntax; an invalid one shows the error in the list). Verified with real input: `re:ba[rz] =` matched only lines 2 and 3 of a three-line file and `re:(` showed `unclosed group`. Limits: no whole-word toggle, no case toggle, no replace, files over 2 MB and non-UTF-8 files are skipped, the scan stops after 64 MB or 200 hits, and it runs synchronously on every keystroke once the query has two characters, so a very large project would stutter; I did not measure that.
+Same palette, same project root as Goto Anything. Verified with real input: `LINE` matched `second line` and `third line` in `notes/todo.txt` (case-insensitive), down selected the second hit and Enter opened the file at Line 3. A query starting with `re:` is a regular expression (case-insensitive, Rust `regex` syntax; an invalid one shows the error in the list). Verified with real input: `re:ba[rz] =` matched only lines 2 and 3 of a three-line file and `re:(` showed `unclosed group`. Limits: no whole-word toggle, no case toggle, files over 2 MB and non-UTF-8 files are skipped, the scan stops after 64 MB or 200 hits, and it runs synchronously on every keystroke once the query has two characters, so a very large project would stutter; I did not measure that.
 
 ## Sidebar
 
@@ -110,3 +111,9 @@ Multiple selections and column select, block and per-language folding controls b
 ## Already in gpui-kit's editor
 
 Checked with real input: `cmd-f` opens the editor's own search bar, and typing `foo` highlights all three matches in a three-line file and shows `1/3`. Multi-cursor works: with the cursor at the start of line 1, `cmd-alt-down` twice and typing `X` put an `X` at the start of all three lines. The search bar shows only a find field in the state I saw (no replace field appeared after `cmd-f`), so I do not claim replace; whether another shortcut reveals it, and whether `Escape` collapses extra cursors, I did not check.
+
+## Replace in project
+
+`cmd-shift-h` (or Find: Replace in Project): type `find => replacement`. `find` is plain text (case-insensitive, replaced literally) or starts with `re:` for a regular expression whose replacement can use `$1`. The list shows a summary row (`Replace N match(es) in M file(s)`) and then every changed line as it would read after the change. The selection starts on the first preview row, so a stray Enter only opens that match; writing needs a deliberate Up to the summary row and Enter. Files open in a tab are skipped (so unsaved text is never overwritten) and are named in the result dialog; files over 2 MB and files that are not valid UTF-8 are not touched. Line endings are kept per line.
+
+Verified on a scratch project with real input and a byte comparison afterwards: `foo => qux` previewed 7 matches in 4 files; Enter on the summary row reported `Replaced in 3 file(s)` and skipped the file that was open; `a.txt` (CRLF) kept its CRLF, `b.txt` (no trailing newline) still had none, `sub/c.txt` changed, the open file and the non-UTF-8 file were byte-identical to before. Not tested: regex replacement with `$1`, an empty or very large match count, files that changed on disk between preview and apply (the preview text is what gets written), and undo (there is none; use version control).

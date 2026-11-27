@@ -120,6 +120,7 @@ fn automation_running() -> bool {
         "NANOSUB_SELFTEST",
         "NANOSUB_SELFTEST_GROUPS",
         "NANOSUB_SELFTEST_VI",
+        "NANOSUB_SELFTEST_PLUGINS",
         "NANOSUB_BENCH_SCROLL",
         "NANOSUB_BENCH_TYPE",
         "NANOSUB_BENCH_HUGE",
@@ -488,6 +489,17 @@ struct Nanosub {
     /// The keystroke interceptor; it exists only while vi mode is on.
     vi_interceptor: Option<Subscription>,
     vi_probe: Rc<ViProbe>,
+    /// One state machine per plugin found at start (see `plugin.rs`); none run until used.
+    plugins: Vec<plugin::Host>,
+    /// Every plugin command: plugin index, command index, palette title.
+    plugin_commands: Vec<(usize, usize, String)>,
+    /// A task polls the plugin processes while any of them runs.
+    plugin_polling: bool,
+    /// A short message in the status bar (plugin messages and plugin errors), and when it
+    /// was set; it disappears after `NOTICE_SECONDS`.
+    notice: Option<(String, Instant)>,
+    /// Every notice and plugin dialog text, newest last (for the plugin self-test).
+    notice_log: Vec<String>,
 }
 
 #[derive(Default)]
@@ -706,6 +718,8 @@ enum PaletteCommand {
     MoveTabToNextGroup,
     MoveTabToPreviousGroup,
     ToggleViMode,
+    /// The plugin command at this index of `plugin_commands()`.
+    Plugin(usize),
     Quit,
 }
 
@@ -1481,6 +1495,56 @@ fn keymap_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Application Support/nanosub/keymap.json"))
 }
 
+/// The plugins found at start, and what was wrong with the others.
+#[derive(Default)]
+struct PluginSet {
+    manifests: Vec<plugin::Manifest>,
+    problems: Vec<String>,
+}
+
+static PLUGINS: std::sync::OnceLock<PluginSet> = std::sync::OnceLock::new();
+
+fn plugin_set() -> &'static PluginSet {
+    PLUGINS.get_or_init(PluginSet::default)
+}
+
+/// Finds the plugins, once, before the key bindings are read (they can name plugin
+/// commands). Only the user's plugins folder is read, never a project folder; a benchmark or
+/// self-test reads none unless `NANOSUB_PLUGINS_DIR` says where.
+fn load_plugins(dir: Option<PathBuf>) {
+    let dir = dir.or_else(|| {
+        if automation_running() && std::env::var_os("NANOSUB_PLUGINS_DIR").is_none() {
+            return None;
+        }
+        plugin::plugins_dir(std::env::var_os("NANOSUB_PLUGINS_DIR"), std::env::var_os("HOME"))
+    });
+    let set = match dir {
+        Some(dir) => {
+            let titles: Vec<&str> = COMMANDS.iter().map(|(title, _, _)| *title).collect();
+            let (manifests, problems) = plugin::discover(&dir, &titles);
+            for problem in &problems {
+                eprintln!("nanosub: plugins: {problem}");
+            }
+            PluginSet { manifests, problems }
+        }
+        None => PluginSet::default(),
+    };
+    let _ = PLUGINS.set(set);
+}
+
+/// Every plugin command as (plugin index, command index, palette title), in plugin order.
+fn plugin_commands() -> Vec<(usize, usize, String)> {
+    plugin_set()
+        .manifests
+        .iter()
+        .enumerate()
+        .flat_map(|(plugin, manifest)| manifest.commands.iter().enumerate().map(move |(command, spec)| (plugin, command, manifest.full_title(spec))))
+        .collect()
+}
+
+/// How long a status-bar notice stays.
+const NOTICE_SECONDS: u64 = 8;
+
 const DEFAULT_KEYMAP_JSON: &str = "[\n  // Examples (remove the leading // to use them):\n  // {\"keys\": \"cmd-shift-x\", \"command\": \"File: Save\"},\n  // {\"keys\": \"cmd-s\", \"command\": null}\n]\n";
 
 /// Key bindings from the user's keymap file, added after the built-in ones so they win.
@@ -1489,7 +1553,10 @@ fn user_key_bindings() -> Vec<KeyBinding> {
     let Some(text) = keymap_path().and_then(|path| std::fs::read_to_string(path).ok()) else {
         return Vec::new();
     };
-    let titles: Vec<&str> = COMMANDS.iter().map(|(title, _, _)| *title).collect();
+    // Plugin commands follow the built-in ones, so a plugin command is RunCommand index
+    // `COMMANDS.len() + i`.
+    let plugin_titles: Vec<String> = plugin_commands().into_iter().map(|(_, _, title)| title).collect();
+    let titles: Vec<&str> = COMMANDS.iter().map(|(title, _, _)| *title).chain(plugin_titles.iter().map(String::as_str)).collect();
     // gpui wants 'static strings for key bindings; they live as long as the app does anyway.
     let valid = |keys: &str| {
         let keys: &'static str = Box::leak(keys.to_owned().into_boxed_str());
@@ -1835,7 +1902,26 @@ impl Nanosub {
             vi_shared: vi::Shared::default(),
             vi_interceptor: None,
             vi_probe: Rc::new(ViProbe::default()),
+            plugins: plugin_set().manifests.iter().cloned().map(plugin::Host::new).collect(),
+            plugin_commands: plugin_commands(),
+            plugin_polling: false,
+            notice: None,
+            notice_log: Vec::new(),
         };
+        if !this.plugins.is_empty() {
+            // Plugins are ordinary processes: make sure none outlives nanosub.
+            cx.on_app_quit(|this, _| {
+                this.stop_plugins();
+                finish_plugin_self_test(); // returns at once unless the plugin self-test runs
+                async {}
+            })
+            .detach();
+        }
+        if let Some(problem) = plugin_set().problems.first() {
+            let more = plugin_set().problems.len() - 1;
+            let text = if more > 0 { format!("Plugins: {problem} (and {more} more; see the log)") } else { format!("Plugins: {problem}") };
+            this.show_notice(&text, cx);
+        }
         if this.settings.vi_mode {
             this.set_vi_enabled(true, cx);
         }
@@ -1904,6 +1990,8 @@ impl Nanosub {
             this.start_groups_self_test(mode == "restore", window, cx);
         } else if std::env::var_os("NANOSUB_SELFTEST_VI").is_some() {
             this.start_vi_self_test(window, cx);
+        } else if std::env::var_os("NANOSUB_SELFTEST_PLUGINS").is_some() {
+            this.start_plugin_self_test(window, cx);
         }
         if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
             println!("tabs at start: {}", this.summary());
@@ -2257,14 +2345,20 @@ impl Nanosub {
                 continue;
             }
             if self.should_view(&path) {
-                self.open_huge(path, window, cx);
+                self.open_huge(path.clone(), window, cx);
+                if self.buffers.iter().any(|buffer| buffer.path.as_deref() == Some(path.as_path())) {
+                    self.plugin_event(plugin::Event::Load, &path, window, cx);
+                }
                 continue;
             }
             match std::fs::read(&path)
                 .map_err(|error| error.to_string())
                 .and_then(decode)
             {
-                Ok((text, encoding)) => self.new_buffer(Some(path), text, encoding, window, cx),
+                Ok((text, encoding)) => {
+                    self.new_buffer(Some(path.clone()), text, encoding, window, cx);
+                    self.plugin_event(plugin::Event::Load, &path, window, cx);
+                }
                 Err(detail) => {
                     let message = format!("Could not open {}", path.display());
                     show_error(window, &message, &detail, cx);
@@ -2459,6 +2553,7 @@ impl Nanosub {
             show_error(window, &message, &detail, cx);
             return;
         }
+        let saved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let is_settings_file = settings_path()
             .and_then(|path| std::fs::canonicalize(path).ok())
             .as_deref()
@@ -2483,6 +2578,7 @@ impl Nanosub {
             }
             cx.notify();
         }
+        self.plugin_event(plugin::Event::Save, &saved, window, cx);
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2862,6 +2958,7 @@ impl Nanosub {
                 self.set_vi_enabled(!self.vi_enabled, cx);
                 self.refocus(window, cx);
             }
+            PaletteCommand::Plugin(index) => self.run_plugin_command(index, window, cx),
             PaletteCommand::Quit => self.quit(&Quit, window, cx),
         }
     }
@@ -3634,6 +3731,11 @@ impl Nanosub {
                     hint: (*hint).to_owned(),
                     target: PaletteTarget::Command(*command),
                 })
+                .chain(self.plugin_commands.iter().enumerate().map(|(index, (_, _, title))| PaletteItem {
+                    label: title.clone(),
+                    hint: "plugin".to_owned(),
+                    target: PaletteTarget::Command(PaletteCommand::Plugin(index)),
+                }))
                 .collect(),
             PaletteMode::Files => root
                 .iter()
@@ -4712,6 +4814,751 @@ impl Nanosub {
     }
 }
 
+/// Starts a real plugin process (the `plugin::Spawner` used outside the unit tests).
+fn spawn_plugin(manifest: &plugin::Manifest) -> Result<Box<dyn plugin::Link>, String> {
+    plugin::Process::spawn(manifest).map(|process| Box::new(process) as Box<dyn plugin::Link>)
+}
+
+/// The plugins: commands from the palette and key bindings, events, and the editor calls
+/// plugins make back. Nothing here waits for a plugin: requests go out through the plugin's
+/// writer thread, and answers are read by a task every 10 ms while a plugin runs.
+impl Nanosub {
+    /// Shows `text` in the status bar for a few seconds.
+    fn show_notice(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = plugin::notice_text(text);
+        if std::env::var_os("NANOSUB_SELFTEST_PLUGINS").is_some() {
+            println!("selftest plugins notice: {text}");
+        }
+        self.notice_log.push(text.clone());
+        if self.notice_log.len() > 200 {
+            self.notice_log.remove(0);
+        }
+        self.notice = Some((text, Instant::now()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(NOTICE_SECONDS)).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The status-bar notice while it is fresh, cut to fit.
+    fn current_notice(&self) -> Option<String> {
+        let (text, at) = self.notice.as_ref()?;
+        if at.elapsed() >= Duration::from_secs(NOTICE_SECONDS) {
+            return None;
+        }
+        Some(if text.chars().count() > 160 { format!("{}\u{2026}", text.chars().take(160).collect::<String>()) } else { text.clone() })
+    }
+
+    /// A plugin problem worth a dialog: it cannot start, it was turned off, or it asked for one.
+    fn plugin_dialog(&mut self, message: &str, detail: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var_os("NANOSUB_SELFTEST_PLUGINS").is_some() {
+            println!("selftest plugins dialog: {message}: {detail}");
+        }
+        self.notice_log.push(format!("{message}: {detail}"));
+        if std::env::var_os("NANOSUB_SELFTEST_PLUGINS").is_some() {
+            return; // an open dialog would stop the self-test's cx.quit()
+        }
+        show_error(window, message, &plugin::notice_text(detail), cx);
+    }
+
+    fn stop_plugins(&mut self) {
+        for host in &mut self.plugins {
+            host.stop(None);
+        }
+    }
+
+    fn plugin_refused(&mut self, refusal: plugin::Refusal, window: &mut Window, cx: &mut Context<Self>) {
+        match refusal {
+            plugin::Refusal::CannotStart(reason) => self.plugin_dialog("A plugin could not be started", &reason, window, cx),
+            plugin::Refusal::Disabled(reason) | plugin::Refusal::Busy(reason) => self.show_notice(&reason, cx),
+        }
+    }
+
+    /// Runs plugin command `index` (of `plugin_commands`) on the active tab: sends the plugin
+    /// `run_command` and returns at once; the answer arrives through `pump_plugins`.
+    fn run_plugin_command(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((plugin, command, title)) = self.plugin_commands.get(index).cloned() else {
+            return;
+        };
+        let Some(buffer) = self.active_buffer() else {
+            self.show_notice(&format!("{title}: no tab is open"), cx);
+            return;
+        };
+        let file = buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned());
+        let language = buffer.path.as_deref().and_then(Path::extension).map(|extension| extension.to_string_lossy().to_lowercase());
+        let read_only = buffer.huge.is_some();
+        let (selection, cursor_line, fingerprint) = if read_only {
+            (0..0, 1, None)
+        } else {
+            let editor = buffer.editor.read(cx);
+            (editor.selected_range(), editor.cursor_position().line + 1, Some(plugin::fingerprint(&editor.value())))
+        };
+        let params = serde_json::json!({
+            "file": file,
+            "language": language,
+            "selection": {"start": selection.start, "end": selection.end},
+            "cursor_line": cursor_line,
+            "read_only": read_only,
+        });
+        let buffer_id = buffer.id;
+        let mut spawn = spawn_plugin;
+        match self.plugins[plugin].run_command(command, Instant::now(), params, buffer_id, fingerprint, file, &mut spawn) {
+            Ok(()) => self.ensure_plugin_poll(window, cx),
+            Err(refusal) => self.plugin_refused(refusal, window, cx),
+        }
+    }
+
+    /// Tells every plugin that subscribed to `event` about `path` (starting it if needed).
+    fn plugin_event(&mut self, event: plugin::Event, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugins.is_empty() {
+            return;
+        }
+        let params = serde_json::json!({"file": path.to_string_lossy()});
+        let mut spawn = spawn_plugin;
+        let mut sent = false;
+        let mut refusals = Vec::new();
+        for host in &mut self.plugins {
+            match host.notify(event, params.clone(), &mut spawn) {
+                Ok(delivered) => sent |= delivered,
+                // A disabled plugin was reported when it was disabled; events stay quiet.
+                Err(plugin::Refusal::CannotStart(reason)) => refusals.push(reason),
+                Err(_) => {}
+            }
+        }
+        for reason in refusals {
+            self.plugin_dialog("A plugin could not be started", &reason, window, cx);
+        }
+        if sent {
+            self.ensure_plugin_poll(window, cx);
+        }
+    }
+
+    fn ensure_plugin_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plugin_polling {
+            return;
+        }
+        self.plugin_polling = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(10)).await;
+                let keep = this
+                    .update_in(cx, |this, window, cx| {
+                        let keep = this.pump_plugins(window, cx);
+                        this.plugin_polling = keep;
+                        keep
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Handles what the plugins sent since the last poll. True while any plugin runs.
+    fn pump_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        for index in 0..self.plugins.len() {
+            for output in self.plugins[index].poll(now) {
+                match output {
+                    plugin::Output::Call { id, method, params } => {
+                        let outcome = self.plugin_call(index, &method, &params, window, cx);
+                        self.plugins[index].reply(&id, &outcome);
+                    }
+                    plugin::Output::CommandDone { outcome: Ok(_), .. } => {}
+                    plugin::Output::CommandDone { title, outcome: Err(error) } => {
+                        self.show_notice(&format!("{title} failed: {} ({})", error.message, error.code), cx);
+                    }
+                    plugin::Output::CommandFailed { title, reason } => self.show_notice(&format!("{title} failed: {reason}"), cx),
+                    plugin::Output::Problem(text) => self.show_notice(&text, cx),
+                    plugin::Output::Disabled(text) => self.plugin_dialog("A plugin was turned off", &text, window, cx),
+                }
+            }
+        }
+        self.plugins.iter().any(plugin::Host::is_running)
+    }
+
+    /// Carries out one editor call of plugin `index`. Only `show_message` works at any time;
+    /// everything else works on the tab of the command in flight, and is refused once that
+    /// tab was closed or its text changed by anything but the plugin's own edits.
+    fn plugin_call(&mut self, index: usize, method: &str, params: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) -> Result<serde_json::Value, plugin::RpcError> {
+        let call = plugin::parse_call(method, params)?;
+        if let plugin::Call::ShowMessage { text, dialog } = &call {
+            let name = self.plugins[index].manifest.name.clone();
+            if *dialog {
+                self.plugin_dialog(&name, text, window, cx);
+            } else {
+                self.show_notice(&format!("{name}: {text}"), cx);
+            }
+            return Ok(serde_json::json!({}));
+        }
+        let Some(context) = self.plugins[index].command.clone() else {
+            return Err(plugin::RpcError::new(
+                plugin::NO_COMMAND,
+                "no command of this plugin is running: the editor can only be read or changed until the plugin answers run_command",
+            ));
+        };
+        let Some(buffer_index) = self.index_of(context.buffer) else {
+            return plugin::check_target(&context, plugin::TargetNow::Closed).map(|()| serde_json::Value::Null);
+        };
+        let buffer = &self.buffers[buffer_index];
+        if buffer.huge.is_some() {
+            return plugin::check_target(&context, plugin::TargetNow::ReadOnly).map(|()| serde_json::Value::Null);
+        }
+        let editor = buffer.editor.clone();
+        let file = buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned());
+        let (text, selection) = {
+            let editor = editor.read(cx);
+            (editor.value(), editor.selected_range())
+        };
+        plugin::check_target(&context, plugin::TargetNow::Text(&text))?;
+        let plan = plugin::plan_call(&call, &plugin::Snapshot { text: &text, selection, file: file.as_deref() })?;
+        if plan.edit.is_some() || plan.select.is_some() {
+            editor.update(cx, |editor, cx| {
+                if let Some((range, new_text)) = &plan.edit {
+                    // One replacement, so one undo step.
+                    editor.set_selected_range(range.clone(), cx);
+                    editor.replace(new_text.clone(), window, cx);
+                }
+                if let Some(range) = &plan.select {
+                    editor.set_selected_range(range.clone(), cx);
+                }
+            });
+        }
+        if plan.edit.is_some() {
+            let now = plugin::fingerprint(&editor.read(cx).value());
+            if let Some(command) = self.plugins[index].command.as_mut() {
+                command.fingerprint = Some(now);
+            }
+            cx.notify();
+        }
+        Ok(plan.reply)
+    }
+}
+
+/// The scratch folder of `NANOSUB_SELFTEST_PLUGINS` (plugins, files, settings, keymap).
+static PLUGIN_SELFTEST_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// Failed checks of the plugin self-test; the process exits with this status after quitting.
+static PLUGIN_SELFTEST_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The README's worked example, run by the self-test when `/usr/bin/python3` works.
+const WORD_COUNT_PY: &str = r#"#!/usr/bin/env python3
+"""Word Count: a nanosub plugin that counts the words of the selection, or of the file."""
+import json
+import sys
+
+next_id = 0
+
+
+def send(message):
+    message["jsonrpc"] = "2.0"
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def call(method, **params):
+    """Calls nanosub and returns its answer (events that arrive meanwhile are skipped)."""
+    global next_id
+    next_id += 1
+    send({"id": next_id, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit(0)  # nanosub has gone
+        message = json.loads(line)
+        if message.get("id") == next_id and "method" not in message:
+            if "error" in message:
+                raise RuntimeError(message["error"]["message"])
+            return message["result"]
+
+
+def count_words(params):
+    selection = params["selection"]
+    if selection["start"] < selection["end"]:
+        text = call("get_text", start=selection["start"], end=selection["end"])["text"]
+        where = "selection"
+    else:
+        text = call("get_text")["text"]
+        where = "file"
+    call("show_message", text=f"{len(text.split())} words in the {where}")
+
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break  # nanosub closed our input: quit
+    message = json.loads(line)
+    if message.get("method") != "run_command":
+        continue  # events and anything else this plugin does not use
+    try:
+        if message["params"]["id"] == "count":
+            count_words(message["params"])
+        send({"id": message["id"], "result": None})
+    except Exception as error:
+        send({"id": message["id"], "error": {"code": -32000, "message": str(error)}})
+"#;
+
+const WORD_COUNT_JSON: &str = r#"{
+  "name": "Word Count",
+  "command": ["python3", "word_count.py"],
+  "commands": [{"id": "count", "title": "Count Words"}]
+}
+"#;
+
+/// The plugin the self-test edits with, in plain `/bin/sh` and `sed` (it relies on nanosub's
+/// own messages being simple; a real plugin should use a JSON library).
+const EDIT_DEMO_SH: &str = r#"#!/bin/sh
+echo $$ >> ../../pids.txt
+num() { printf '%s\n' "$1" | sed -n "s/.*\"$2\":\([0-9][0-9]*\).*/\1/p"; }
+str() { printf '%s\n' "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"; }
+code() { printf '%s\n' "$1" | sed -n 's/.*"code":\(-[0-9]*\).*/\1/p'; }
+call() { printf '{"jsonrpc":"2.0","id":"%s","method":"%s","params":%s}\n' "$1" "$2" "$3"; IFS= read -r reply; }
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$1"; }
+while IFS= read -r line; do
+  case "$line" in
+  *'"method":"on_load"'*|*'"method":"on_save"'*)
+    printf '%s\n' "$line" >> events.log
+    call e1 show_message "{\"text\":\"saw $(str "$line" method)\"}"
+    ;;
+  *'"method":"run_command"'*)
+    id=$(num "$line" id)
+    case "$(str "$line" id)" in
+    stamp)
+      start=$(num "$line" start); end=$(num "$line" end)
+      call t1 get_text "{\"start\":$start,\"end\":$end}"
+      case "$reply" in *'"error"'*)
+        call m1 show_message "{\"text\":\"refused $(code "$reply")\"}"; answer "$id"; continue;;
+      esac
+      text=$(str "$reply" text)
+      call r1 replace_range "{\"start\":$start,\"end\":$end,\"text\":\"[$text]\"}"
+      call m1 show_message "{\"text\":\"stamped $text\"}"
+      answer "$id";;
+    path)
+      call p1 get_file_path '{}'
+      call m1 show_message "{\"text\":\"path $(str "$reply" file)\"}"
+      answer "$id";;
+    stale)
+      call t1 get_text '{}'
+      sleep 1
+      call r1 replace_range '{"start":0,"end":0,"text":"STALE"}'
+      call m1 show_message "{\"text\":\"stale edit answered $(code "$reply")\"}"
+      answer "$id";;
+    late)
+      answer "$id"
+      call r1 replace_range '{"start":0,"end":0,"text":"LATE"}'
+      call m1 show_message "{\"text\":\"late edit answered $(code "$reply")\"}";;
+    bad)
+      call b1 write_file '{"path":"/tmp/nanosub-never","text":"x"}'
+      first=$(code "$reply")
+      call b2 replace_range '{"start":0,"end":999999,"text":"x"}'
+      call m1 show_message "{\"text\":\"bad calls answered $first $(code "$reply")\"}"
+      answer "$id";;
+    esac;;
+  esac
+done
+"#;
+
+const EDIT_DEMO_JSON: &str = r#"{
+  "name": "Edit Demo",
+  "command": ["./run.sh"],
+  "commands": [
+    {"id": "stamp", "title": "Stamp Selection"},
+    {"id": "path", "title": "Show Path"},
+    {"id": "stale", "title": "Stale Edit"},
+    {"id": "late", "title": "Late Edit"},
+    {"id": "bad", "title": "Bad Calls"}
+  ],
+  "events": ["on_load", "on_save"]
+}
+"#;
+
+const CRASH_SH: &str = "#!/bin/sh\necho $$ >> ../../pids.txt\nwhile IFS= read -r line; do exit 7; done\n";
+const HANG_SH: &str = "#!/bin/sh\necho $$ >> ../../pids.txt\nwhile IFS= read -r line; do sleep 30 & echo $! >> ../../pids.txt; wait; done\n";
+const GARBAGE_SH: &str = r#"#!/bin/sh
+echo $$ >> ../../pids.txt
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf 'this is not json\n{"id":\n[1,2,3]\n'
+  head -c 33554500 /dev/zero | tr '\000' x
+  printf '\n{"jsonrpc":"2.0","id":424242,"result":1}\n{"jsonrpc":"2.0","method":"log","params":{}}\n'
+  printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id"
+done
+"#;
+
+/// Writes the scratch folder for `NANOSUB_SELFTEST_PLUGINS` and points every file nanosub
+/// reads at start (settings, snippets, session, keymap) into it. Returns the plugins folder.
+fn plugin_self_test_setup() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("nanosub-selftest-plugins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugins = root.join("plugins");
+    let script = |folder: &str, manifest: &str, file: &str, body: &str| -> std::io::Result<()> {
+        let dir = plugins.join(folder);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("plugin.json"), manifest)?;
+        if !file.is_empty() {
+            std::fs::write(dir.join(file), body)?;
+            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    };
+    script("edit", EDIT_DEMO_JSON, "run.sh", EDIT_DEMO_SH)?;
+    script("crash", r#"{"name":"Crash Demo","command":["./run.sh"],"commands":[{"id":"crash","title":"Crash"}]}"#, "run.sh", CRASH_SH)?;
+    script("hang", r#"{"name":"Hang Demo","command":["./run.sh"],"commands":[{"id":"hang","title":"Hang"}],"timeout_ms":1000}"#, "run.sh", HANG_SH)?;
+    script("garbage", r#"{"name":"Garbage Demo","command":["./run.sh"],"commands":[{"id":"garbage","title":"Garbage"}]}"#, "run.sh", GARBAGE_SH)?;
+    script("missing", r#"{"name":"Missing Demo","command":["./does-not-exist.sh"],"commands":[{"id":"x","title":"Start"}]}"#, "", "")?;
+    script("broken", "{ this is not json", "", "")?;
+    if Path::new("/usr/bin/python3").exists() {
+        script("wordcount", WORD_COUNT_JSON, "word_count.py", WORD_COUNT_PY)?;
+    }
+    std::fs::write(root.join("doc.txt"), "hello world\n")?;
+    std::fs::write(root.join("other.txt"), "other text\n")?;
+    std::fs::write(root.join("big.txt"), "a large file line\n".repeat(70_000))?; // 1.26 MB
+    std::fs::write(root.join("settings.json"), "{\"large_file_threshold_mb\": 1}\n")?;
+    std::fs::write(root.join("snippets.json"), "[]\n")?;
+    std::fs::write(root.join("keymap.json"), "[{\"keys\": \"f6\", \"command\": \"Edit Demo: Stamp Selection\"}]\n")?;
+    // SAFETY: this runs in `main` before any other thread exists (the single-instance
+    // listener is never started under a self-test, and gpui has not started yet).
+    unsafe {
+        std::env::set_var("NANOSUB_SETTINGS_FILE", root.join("settings.json"));
+        std::env::set_var("NANOSUB_SNIPPETS_FILE", root.join("snippets.json"));
+        std::env::set_var("NANOSUB_KEYMAP_FILE", root.join("keymap.json"));
+        std::env::set_var("NANOSUB_SESSION_FILE", root.join("session.json"));
+    }
+    println!("selftest plugins: scratch folder {}", root.display());
+    let _ = PLUGIN_SELFTEST_ROOT.set(root);
+    Ok(plugins)
+}
+
+/// After quitting: every process a self-test plugin started (they wrote their pids) must be
+/// gone. Prints the result and exits with the number of failed checks.
+fn finish_plugin_self_test() {
+    let Some(root) = PLUGIN_SELFTEST_ROOT.get() else {
+        return;
+    };
+    let pids: Vec<i32> = std::fs::read_to_string(root.join("pids.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0; // SAFETY: signal 0 only checks
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pids.iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left: Vec<i32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
+    let ok = !pids.is_empty() && left.is_empty();
+    if !ok {
+        PLUGIN_SELFTEST_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    println!("selftest plugins {} after quit, every plugin process is gone: {} started, still alive {left:?}", if ok { "ok  " } else { "FAIL" }, pids.len());
+    let failures = PLUGIN_SELFTEST_FAILURES.load(std::sync::atomic::Ordering::SeqCst);
+    println!("selftest plugins: {failures} failure(s)");
+    std::process::exit(failures.min(100) as i32);
+}
+
+impl Nanosub {
+    /// `NANOSUB_SELFTEST_PLUGINS=1`: real plugin processes from a scratch folder (written by
+    /// `plugin_self_test_setup`), driven through the palette, a key binding and
+    /// `run_palette_command`, with the buffer, undo, notices and events checked after each
+    /// step. Quits through `cx.quit()` so the real quit hook stops the plugins, then checks
+    /// that their processes are gone and exits with the number of failures.
+    fn start_plugin_self_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = PLUGIN_SELFTEST_ROOT.get().cloned() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let check = |label: &str, ok: bool, detail: String| {
+                if !ok {
+                    PLUGIN_SELFTEST_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                println!("selftest plugins {} {label}: {detail}", if ok { "ok  " } else { "FAIL" });
+            };
+            let text = |this: &Nanosub, cx: &App| this.active_buffer().map(|buffer| buffer.editor.read(cx).value().to_string()).unwrap_or_default();
+            let logged = |this: &Nanosub, needle: &str| this.notice_log.iter().any(|line| line.contains(needle));
+            let index_of = |this: &Nanosub, title: &str| this.plugin_commands.iter().position(|(_, _, known)| known == title);
+            macro_rules! pause {
+                ($ms:expr) => {
+                    cx.background_executor().timer(Duration::from_millis($ms)).await
+                };
+            }
+            // Waits up to `$secs` seconds for the condition; evaluates to whether it held.
+            macro_rules! wait_for {
+                ($secs:expr, |$this:ident, $cx:ident| $cond:expr) => {{
+                    let deadline = Instant::now() + Duration::from_secs_f64($secs);
+                    loop {
+                        let ok = this.update(cx, |$this, $cx| $cond).unwrap_or(false);
+                        if ok || Instant::now() >= deadline {
+                            break ok;
+                        }
+                        pause!(20);
+                    }
+                }};
+            }
+            // Runs a plugin command now, as the palette does.
+            macro_rules! run_now {
+                ($title:expr) => {
+                    this.update_in(cx, |this, window, cx| match index_of(this, $title) {
+                        Some(index) => this.run_palette_command(PaletteCommand::Plugin(index), window, cx),
+                        None => println!("selftest plugins: no command {}", $title),
+                    })
+                    .ok();
+                };
+            }
+            // Waits for every command in flight to end (a plugin shows its message before it
+            // answers run_command), then runs one.
+            macro_rules! run {
+                ($title:expr) => {
+                    let _ = wait_for!(5.0, |this, _cx| this.plugins.iter().all(|host| host.command.is_none()));
+                    run_now!($title);
+                };
+            }
+            let doc = root.join("doc.txt");
+            let doc_text = || std::fs::read_to_string(root.join("doc.txt")).unwrap_or_default();
+            pause!(300);
+
+            // Discovery.
+            let (titles, broken) = this
+                .update(cx, |this, _| (this.plugin_commands.iter().map(|(_, _, title)| title.clone()).collect::<Vec<_>>(), logged(this, "broken: plugin.json is not valid JSON")))
+                .unwrap_or_default();
+            check(
+                "plugin commands are found, prefixed with the plugin name",
+                titles.iter().any(|title| title == "Edit Demo: Stamp Selection") && titles.iter().any(|title| title == "Hang Demo: Hang"),
+                format!("{titles:?}"),
+            );
+            check("a broken plugin.json is reported at start", broken, String::new());
+            let running = this.update(cx, |this, _| this.plugins.iter().filter(|host| host.is_running()).count()).unwrap_or(9);
+            check("no plugin runs before it is used", running == 0, format!("{running} running"));
+
+            // on_load starts the subscribed plugin lazily and delivers the event.
+            this.update_in(cx, |this, window, cx| {
+                this.open_paths(vec![doc.clone()], window, cx);
+                if let Some(index) = this.buffers.iter().position(|buffer| buffer.path.is_none()) {
+                    this.remove_buffer(index, window, cx);
+                }
+            })
+            .ok();
+            let events = root.join("plugins/edit/events.log");
+            let canonical_doc = std::fs::canonicalize(&doc).unwrap_or(doc.clone());
+            let delivered = wait_for!(3.0, |this, _cx| std::fs::read_to_string(&events).unwrap_or_default().contains("on_load") && logged(this, "Edit Demo: saw on_load"));
+            let log = std::fs::read_to_string(&events).unwrap_or_default();
+            check("on_load reached the plugin with the file", delivered && log.contains(&*canonical_doc.to_string_lossy()), log.trim().to_owned());
+            let only_edit = this.update(cx, |this, _| this.plugins.iter().filter(|host| host.is_running()).map(|host| host.manifest.name.clone()).collect::<Vec<_>>()).unwrap_or_default();
+            check("only the subscribed plugin was started", only_edit == vec!["Edit Demo".to_owned()], format!("{only_edit:?}"));
+
+            // Through the real command palette: type, then Enter.
+            this.update_in(cx, |this, window, cx| {
+                if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                    editor.update(cx, |editor, cx| editor.set_selected_range(0..5, cx));
+                }
+                this.open_palette(PaletteMode::Commands, window, cx);
+            })
+            .ok();
+            pause!(200);
+            for key in "stamp selection".chars() {
+                let keystroke = Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: if key == ' ' { "space".to_owned() } else { key.to_string() },
+                    key_char: Some(key.to_string()),
+                };
+                cx.update(|window, cx| {
+                    window.dispatch_keystroke(keystroke, cx);
+                })
+                .ok();
+            }
+            pause!(200);
+            let top = this
+                .update(cx, |this, _| this.palette.as_ref().and_then(|palette| palette.matches.first().map(|index| palette.items[*index].label.clone())))
+                .ok()
+                .flatten();
+            check("the palette lists the plugin command", top.as_deref() == Some("Edit Demo: Stamp Selection"), format!("{top:?}"));
+            cx.update(|window, cx| {
+                if let Ok(enter) = Keystroke::parse("enter") {
+                    window.dispatch_keystroke(enter, cx);
+                }
+            })
+            .ok();
+            let done = wait_for!(3.0, |this, _cx| logged(this, "Edit Demo: stamped hello"));
+            let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
+            check("the palette ran the plugin, which read and replaced the selection", done && now == "[hello] world\n", format!("{now:?}"));
+            pause!(100);
+            let dirty = this.update(cx, |this, _| this.active_buffer().is_some_and(|buffer| buffer.dirty)).unwrap_or(false);
+            check("the plugin's edit marks the tab unsaved, the file is untouched", dirty && doc_text() == "hello world\n", String::new());
+
+            // One Undo reverts the plugin's edit.
+            cx.update(|window, cx| window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx)).ok();
+            pause!(150);
+            let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
+            check("one undo reverts the plugin edit", now == "hello world\n", format!("{now:?}"));
+
+            // Through a key binding to the plugin title in keymap.json.
+            this.update_in(cx, |this, window, cx| {
+                if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                    editor.update(cx, |editor, cx| editor.set_selected_range(6..11, cx));
+                }
+                this.refocus(window, cx);
+                if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                    editor.update(cx, |editor, cx| editor.set_selected_range(6..11, cx));
+                }
+            })
+            .ok();
+            pause!(100);
+            cx.update(|window, cx| {
+                if let Ok(f6) = Keystroke::parse("f6") {
+                    window.dispatch_keystroke(f6, cx);
+                }
+            })
+            .ok();
+            let done = wait_for!(3.0, |this, _cx| logged(this, "Edit Demo: stamped world"));
+            let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
+            check("f6 from keymap.json ran the plugin command", done && now == "hello [world]\n", format!("{now:?}"));
+
+            run!("Edit Demo: Show Path");
+            let done = wait_for!(3.0, |this, _cx| logged(this, &format!("Edit Demo: path {}", canonical_doc.display())));
+            check("get_file_path gives the tab's file", done, String::new());
+
+            // on_save after a successful save.
+            this.update_in(cx, |this, window, cx| {
+                if let Some((editor, path)) = this.active_buffer().and_then(|buffer| Some((buffer.editor.clone(), buffer.path.clone()?))) {
+                    this.write_buffer(editor, path, window, cx);
+                }
+            })
+            .ok();
+            let saved = wait_for!(3.0, |this, _cx| logged(this, "Edit Demo: saw on_save"));
+            check("on_save arrives after the save", saved && std::fs::read_to_string(&events).unwrap_or_default().contains("on_save") && doc_text() == "hello [world]\n", doc_text());
+
+            // The text changes while the command runs: the plugin's later edit is refused.
+            run!("Edit Demo: Stale Edit");
+            pause!(400);
+            this.update_in(cx, |this, window, cx| {
+                if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                    editor.update(cx, |editor, cx| {
+                        editor.set_selected_range(0..0, cx);
+                        editor.insert("USER ", window, cx);
+                    });
+                }
+            })
+            .ok();
+            let refused = wait_for!(4.0, |this, _cx| logged(this, "stale edit answered -32002"));
+            let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
+            check("an edit after the user changed the text is refused (-32002)", refused && now == "USER hello [world]\n", format!("{now:?}"));
+
+            run!("Edit Demo: Late Edit");
+            let refused = wait_for!(3.0, |this, _cx| logged(this, "late edit answered -32001"));
+            let now = this.update(cx, |this, cx| text(this, cx)).unwrap_or_default();
+            check("an edit after the plugin answered run_command is refused (-32001)", refused && !now.contains("LATE"), format!("{now:?}"));
+
+            run!("Edit Demo: Bad Calls");
+            let refused = wait_for!(3.0, |this, _cx| logged(this, "bad calls answered -32601 -32602"));
+            check("an unknown method (write_file) and a range past the end are refused", refused && !root.join("plugins/edit/x").exists(), String::new());
+            check("nothing was written to /tmp/nanosub-never", !Path::new("/tmp/nanosub-never").exists(), String::new());
+
+            // Busy: a second command while one runs.
+            run!("Edit Demo: Stale Edit");
+            run_now!("Edit Demo: Show Path");
+            let busy = wait_for!(1.0, |this, _cx| logged(this, "Edit Demo is still running Edit Demo: Stale Edit"));
+            check("a second command of a busy plugin is refused", busy, String::new());
+            let _ = wait_for!(4.0, |this, _cx| this.plugins.iter().all(|host| host.command.is_none()));
+
+            // The tab closes while the command runs.
+            this.update_in(cx, |this, window, cx| this.open_paths(vec![root.join("other.txt")], window, cx)).ok();
+            pause!(200);
+            this.update(cx, |this, _| this.notice_log.clear()).ok();
+            run!("Edit Demo: Stale Edit");
+            pause!(400);
+            this.update_in(cx, |this, window, cx| {
+                if let Some(index) = this.active_index() {
+                    this.remove_buffer(index, window, cx);
+                }
+            })
+            .ok();
+            let refused = wait_for!(4.0, |this, _cx| logged(this, "stale edit answered -32002"));
+            check("an edit after its tab was closed is refused (-32002)", refused && std::fs::read_to_string(root.join("other.txt")).unwrap_or_default() == "other text\n", String::new());
+
+            // The read-only large-file viewer.
+            let big = root.join("big.txt");
+            let before = std::fs::read(&big).unwrap_or_default();
+            this.update_in(cx, |this, window, cx| this.open_paths(vec![big.clone()], window, cx)).ok();
+            pause!(300);
+            let viewer = this.update(cx, |this, _| this.active_is_huge()).unwrap_or(false);
+            run!("Edit Demo: Stamp Selection");
+            let refused = wait_for!(3.0, |this, _cx| logged(this, "Edit Demo: refused -32003"));
+            let dirty = this.update(cx, |this, _| this.active_buffer().is_some_and(|buffer| buffer.dirty)).unwrap_or(true);
+            check("the large-file viewer refuses plugin reads and edits (-32003)", viewer && refused && !dirty && std::fs::read(&big).unwrap_or_default() == before, format!("viewer={viewer}"));
+            this.update_in(cx, |this, window, cx| this.open_paths(vec![doc.clone()], window, cx)).ok();
+
+            // A plugin that exits: reported each time, restarted, then turned off.
+            for round in 1..=plugin::MAX_EXITS {
+                run!("Crash Demo: Crash");
+                let failed = wait_for!(3.0, |this, _cx| this.notice_log.iter().filter(|line| line.contains("Crash Demo: Crash failed: Crash Demo exited (exit code 7)")).count() >= round as usize);
+                check(&format!("crash {round} is reported"), failed, String::new());
+            }
+            let disabled = wait_for!(1.0, |this, _cx| logged(this, "A plugin was turned off: Crash Demo stopped 3 times"));
+            let starts = this.update(cx, |this, _| this.plugins.iter().find(|host| host.manifest.name == "Crash Demo").map_or(0, |host| host.starts)).unwrap_or(0);
+            check("after 3 exits the plugin is turned off with a dialog", disabled && starts == 3, format!("{starts} starts"));
+            run!("Crash Demo: Crash");
+            pause!(100);
+            let starts = this.update(cx, |this, _| this.plugins.iter().find(|host| host.manifest.name == "Crash Demo").map_or(0, |host| host.starts)).unwrap_or(0);
+            check("a turned-off plugin is not started again", starts == 3, format!("{starts} starts"));
+
+            // A plugin that never answers: the window keeps running, the command times out.
+            run!("Hang Demo: Hang");
+            let mut worst = Duration::ZERO;
+            for _ in 0..5 {
+                let started = Instant::now();
+                pause!(100);
+                worst = worst.max(started.elapsed().saturating_sub(Duration::from_millis(100)));
+            }
+            check("the window is not blocked while a plugin hangs", worst < Duration::from_millis(60), format!("worst timer lateness {} ms", worst.as_millis()));
+            let timed_out = wait_for!(3.0, |this, _cx| logged(this, "Hang Demo: Hang failed: no answer within 1.0 s"));
+            let running = this.update(cx, |this, _| this.plugins.iter().any(|host| host.manifest.name == "Hang Demo" && host.is_running())).unwrap_or(true);
+            check("a hanging command times out and the plugin is stopped", timed_out && !running, String::new());
+
+            // Garbage: malformed lines, a 32 MB+ line, an unknown answer; the real answer works.
+            run!("Garbage Demo: Garbage");
+            let survived = wait_for!(10.0, |this, _cx| this.plugins.iter().any(|host| host.manifest.name == "Garbage Demo" && host.command.is_none()));
+            let (malformed, oversized, unknown, failed) = this
+                .update(cx, |this, _| {
+                    (
+                        logged(this, "Garbage Demo sent a message nanosub cannot read: not valid JSON"),
+                        logged(this, "bytes or more; the limit is 33554432"),
+                        logged(this, "answered a request that is not waiting (id 424242"),
+                        logged(this, "Garbage Demo: Garbage failed"),
+                    )
+                })
+                .unwrap_or_default();
+            check("garbage is reported, never fatal, and the real answer still ends the command", survived && malformed && oversized && unknown && !failed, format!("{malformed} {oversized} {unknown} {failed}"));
+
+            run!("Missing Demo: Start");
+            let reported = wait_for!(1.0, |this, _cx| logged(this, "A plugin could not be started: Missing Demo could not be started"));
+            check("a plugin that cannot start says so in a dialog", reported, String::new());
+
+            if titles.iter().any(|title| title == "Word Count: Count Words") {
+                this.update_in(cx, |this, window, cx| {
+                    this.open_paths(vec![doc.clone()], window, cx);
+                    if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                        editor.update(cx, |editor, cx| editor.set_selected_range(0..0, cx));
+                    }
+                })
+                .ok();
+                run!("Word Count: Count Words");
+                let counted = wait_for!(5.0, |this, _cx| logged(this, "Word Count: 3 words in the file"));
+                check("the README's Python example counts the words of the file", counted, String::new());
+            } else {
+                println!("selftest plugins skip the Python example: /usr/bin/python3 is missing");
+            }
+
+            let running = this.update(cx, |this, _| this.plugins.iter().filter(|host| host.is_running()).count()).unwrap_or(0);
+            println!("selftest plugins: quitting with {running} plugin process(es) running");
+            cx.update(|_, cx| cx.quit()).ok();
+        })
+        .detach();
+    }
+}
+
 impl Nanosub {
     /// The tab bar of pane `group`.
     fn group_tab_bar(&self, group: usize, cx: &mut Context<Self>) -> TabBar {
@@ -4940,6 +5787,10 @@ impl Render for Nanosub {
                     Some(branch) => format!("{}    {branch}", view.status()),
                     None => view.status(),
                 };
+                let left = match self.current_notice() {
+                    Some(notice) => format!("{left}    {notice}"),
+                    None => left,
+                };
                 return div()
                     .flex()
                     .flex_none()
@@ -4969,6 +5820,10 @@ impl Render for Nanosub {
             };
             let left = match self.vi_states.get(&buffer.id).filter(|_| self.vi_enabled) {
                 Some(vi) => format!("{}    {left}", vi.engine.status()),
+                None => left,
+            };
+            let left = match self.current_notice() {
+                Some(notice) => format!("{left}    {notice}"),
                 None => left,
             };
             let language = state.language_name();
@@ -5311,6 +6166,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, action: &RunCommand, window, cx| {
                 if let Some((_, _, command)) = COMMANDS.get(action.index) {
                     this.run_palette_command(*command, window, cx);
+                } else if let Some(plugin) = action.index.checked_sub(COMMANDS.len()).filter(|index| *index < this.plugin_commands.len()) {
+                    this.run_palette_command(PaletteCommand::Plugin(plugin), window, cx);
                 }
             }))
             .on_action(cx.listener(Self::replace_in_project))
@@ -5515,6 +6372,18 @@ fn main() {
     } else {
         None
     };
+    let plugin_dir = if std::env::var_os("NANOSUB_SELFTEST_PLUGINS").is_some() {
+        match plugin_self_test_setup() {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                println!("selftest plugins: could not set up the scratch folder: {error}");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+    load_plugins(plugin_dir);
     let incoming = std::sync::Arc::new(std::sync::Mutex::new(incoming));
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);

@@ -439,6 +439,7 @@ impl<C> Pending<C> {
         self.waiting.drain(..).map(|(id, _, context)| (id, context)).collect()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.waiting.len()
     }
@@ -454,14 +455,6 @@ pub enum Call {
     InsertAtCursor(String),
     ShowMessage { text: String, dialog: bool },
     GetFilePath,
-}
-
-impl Call {
-    /// Whether the call reads or changes the tab of the command in flight (all but
-    /// `show_message`).
-    pub fn needs_command(&self) -> bool {
-        !matches!(self, Call::ShowMessage { .. })
-    }
 }
 
 fn offset(params: &Value, key: &str) -> Result<usize, RpcError> {
@@ -706,11 +699,14 @@ pub struct Host {
     pending: Pending<String>,
     pub command: Option<CommandContext>,
     queued: VecDeque<Output>,
+    /// A message held back to the next poll: an answer or an exit read after calls in the
+    /// same poll, which must not end the command before those calls are carried out.
+    held: Option<FromPlugin>,
 }
 
 impl Host {
     pub fn new(manifest: Manifest) -> Self {
-        Self { manifest, link: None, exits: 0, starts: 0, disabled: None, pending: Pending::default(), command: None, queued: VecDeque::new() }
+        Self { manifest, link: None, exits: 0, starts: 0, disabled: None, pending: Pending::default(), command: None, queued: VecDeque::new(), held: None }
     }
 
     pub fn is_running(&self) -> bool {
@@ -792,6 +788,7 @@ impl Host {
         if let Some(mut link) = self.link.take() {
             link.stop();
         }
+        self.held = None;
         for (_, title) in self.pending.drain() {
             if let Some(reason) = reason {
                 self.queued.push_back(Output::CommandFailed { title, reason: reason.to_owned() });
@@ -816,9 +813,14 @@ impl Host {
     pub fn poll(&mut self, now: Instant) -> Vec<Output> {
         let mut outputs: Vec<Output> = self.queued.drain(..).collect();
         for _ in 0..MESSAGES_PER_POLL {
-            let Some(received) = self.link.as_mut().and_then(|link| link.poll()) else {
+            let Some(received) = self.held.take().or_else(|| self.link.as_mut().and_then(|link| link.poll())) else {
                 break;
             };
+            let ends_command = matches!(received, FromPlugin::Exited(_) | FromPlugin::Message(Message::Response { .. }));
+            if ends_command && outputs.iter().any(|output| matches!(output, Output::Call { .. })) {
+                self.held = Some(received);
+                break;
+            }
             match received {
                 FromPlugin::Message(Message::Request { id, method, params }) => outputs.push(Output::Call { id, method, params }),
                 FromPlugin::Message(Message::Notification { .. }) => {} // nothing to notify nanosub of yet
@@ -1220,8 +1222,6 @@ mod tests {
         assert_eq!(parse_call("insert_at_cursor", &json!({"text": 5})).unwrap_err().code, INVALID_PARAMS);
         assert_eq!(parse_call("show_message", &json!({"text": "hi", "dialog": true})), Ok(Call::ShowMessage { text: "hi".into(), dialog: true }));
         assert_eq!(parse_call("get_file_path", &json!({})), Ok(Call::GetFilePath));
-        assert!(!Call::ShowMessage { text: String::new(), dialog: false }.needs_command());
-        assert!(Call::GetSelection.needs_command());
     }
 
     #[core::prelude::v1::test]
@@ -1364,15 +1364,34 @@ mod tests {
         // The plugin calls the editor, then answers.
         give(&fake, r#"{"id":"c1","method":"get_text","params":{}}"#);
         give(&fake, &format!(r#"{{"id":{},"result":{{"ok":1}}}}"#, request["id"]));
-        let outputs = host.poll(now);
-        assert_eq!(outputs[0], Output::Call { id: json!("c1"), method: "get_text".into(), params: json!({}) });
-        assert_eq!(outputs[1], Output::CommandDone { title: "Demo: Go".into(), outcome: Ok(json!({"ok": 1})) });
+        assert_eq!(host.poll(now), vec![Output::Call { id: json!("c1"), method: "get_text".into(), params: json!({}) }]);
+        assert_eq!(host.poll(now), vec![Output::CommandDone { title: "Demo: Go".into(), outcome: Ok(json!({"ok": 1})) }]);
         assert!(host.command.is_none());
         host.reply(&json!("c1"), &Ok(json!({"text": ""})));
         assert_eq!(sent(&fake)[1]["id"], "c1");
         // Next command reuses the same process.
         host.run_command(1, now, json!({}), 7, Some(1), None, &mut spawn).unwrap();
         assert_eq!(made.borrow().len(), 1);
+    }
+
+    #[core::prelude::v1::test]
+    fn calls_sent_just_before_the_answer_are_carried_out_inside_the_command() {
+        let made = Rc::new(RefCell::new(Vec::new()));
+        let mut spawn = spawner(made.clone());
+        let mut host = Host::new(demo());
+        let now = Instant::now();
+        host.run_command(0, now, json!({}), 1, Some(1), None, &mut spawn).unwrap();
+        let fake = made.borrow()[0].clone();
+        let id = sent(&fake)[0]["id"].clone();
+        // A plugin that does not wait for the reply before answering run_command.
+        give(&fake, r#"{"id":1,"method":"insert_at_cursor","params":{"text":"x"}}"#);
+        give(&fake, &format!(r#"{{"id":{id},"result":null}}"#));
+        let first = host.poll(now);
+        assert!(matches!(&first[..], [Output::Call { .. }]), "{first:?}");
+        assert!(host.command.is_some(), "the call runs while the command is still in flight");
+        let second = host.poll(now);
+        assert!(matches!(&second[..], [Output::CommandDone { .. }]), "{second:?}");
+        assert!(host.command.is_none());
     }
 
     #[core::prelude::v1::test]

@@ -104,11 +104,17 @@ fn memory_report() -> String {
     format!("RSS {:.1} MB, footprint {footprint}", rss_kb as f64 / 1024.0)
 }
 
+/// The pause between self-test steps, so every step is drawn before the next one runs.
+fn step_pause() -> Duration {
+    Duration::from_millis(300)
+}
+
 /// Every benchmark and self-test switch: none of them may read or write the real session or
 /// talk to a running nanosub.
 fn automation_running() -> bool {
     [
         "NANOSUB_SELFTEST",
+        "NANOSUB_SELFTEST_GROUPS",
         "NANOSUB_BENCH_SCROLL",
         "NANOSUB_BENCH_TYPE",
         "NANOSUB_BENCH_HUGE",
@@ -1734,6 +1740,8 @@ impl Nanosub {
         }
         if std::env::var_os("NANOSUB_SELFTEST").is_some() {
             this.start_self_test(window, cx);
+        } else if let Ok(mode) = std::env::var("NANOSUB_SELFTEST_GROUPS") {
+            this.start_groups_self_test(mode == "restore", window, cx);
         }
         if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
             println!("tabs at start: {}", this.summary());
@@ -2449,55 +2457,60 @@ impl Nanosub {
     /// quitting never loses it; clean files are stored by path and read from disk again.
     fn save_session(&self, cx: &App) -> Result<(), String> {
         let path = session_path().ok_or("no home directory")?;
+        let mut saved_ids: Vec<u64> = Vec::new();
         let buffers: Vec<serde_json::Value> = self
             .buffers
             .iter()
             .filter_map(|buffer| {
-                if buffer.huge.is_some() {
-                    // By path only, never text: restored in the viewer from the file on disk.
-                    return Some(serde_json::json!({
-                        "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
-                        "encoding": buffer.encoding.key(),
-                        "untitled_number": 0,
-                        "dirty": false,
-                        "huge": true,
-                    }));
-                }
-                let state = buffer.editor.read(cx);
-                let text = state.value();
-                if buffer.path.is_none() && !buffer.dirty && text.is_empty() {
-                    return None;
-                }
-                let cursor = state.cursor_position();
-                let mut entry = serde_json::json!({
-                    "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
-                    "encoding": buffer.encoding.key(),
-                    "untitled_number": buffer.untitled_number,
-                    "dirty": buffer.dirty,
-                    "cursor": [cursor.line, cursor.character],
-                });
-                if buffer.dirty || buffer.path.is_none() {
-                    entry["text"] = serde_json::Value::String(text.to_string());
-                }
+                let entry = Self::session_entry(buffer, cx)?;
+                saved_ids.push(buffer.id);
                 Some(entry)
             })
             .collect();
-        let active = self.active_buffer().and_then(|active| {
-            self.buffers
-                .iter()
-                .filter(|buffer| {
-                    buffer.path.is_some()
-                        || buffer.dirty
-                        || !buffer.editor.read(cx).value().is_empty()
-                })
-                .position(|buffer| buffer.editor == active.editor)
-        });
-        let session = serde_json::json!({ "active": active, "buffers": buffers, "sidebar_width": self.sidebar_width });
+        let position = |id: u64| saved_ids.iter().position(|saved| *saved == id);
+        // "active" is the focused tab, as before split panes, so an older nanosub can still
+        // read the file; "layout", "groups" and "active_group" are new.
+        let active = self.groups.active().and_then(position);
+        let mut session = serde_json::json!({ "active": active, "buffers": buffers, "sidebar_width": self.sidebar_width });
+        if let (Some(session), serde_json::Value::Object(groups)) = (session.as_object_mut(), self.groups.to_session(position)) {
+            session.extend(groups);
+        }
         let directory = path.parent().ok_or("bad session path")?;
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         let temporary = path.with_extension("json.tmp");
         std::fs::write(&temporary, session.to_string()).map_err(|error| error.to_string())?;
         std::fs::rename(&temporary, &path).map_err(|error| error.to_string())
+    }
+
+    /// One tab as stored in the session; None for an empty untitled tab, which is not kept.
+    fn session_entry(buffer: &Buffer, cx: &App) -> Option<serde_json::Value> {
+        if buffer.huge.is_some() {
+            // By path only, never text: restored in the viewer from the file on disk.
+            return Some(serde_json::json!({
+                "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                "encoding": buffer.encoding.key(),
+                "untitled_number": 0,
+                "dirty": false,
+                "huge": true,
+            }));
+        }
+        let state = buffer.editor.read(cx);
+        let text = state.value();
+        if buffer.path.is_none() && !buffer.dirty && text.is_empty() {
+            return None;
+        }
+        let cursor = state.cursor_position();
+        let mut entry = serde_json::json!({
+            "path": buffer.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            "encoding": buffer.encoding.key(),
+            "untitled_number": buffer.untitled_number,
+            "dirty": buffer.dirty,
+            "cursor": [cursor.line, cursor.character],
+        });
+        if buffer.dirty || buffer.path.is_none() {
+            entry["text"] = serde_json::Value::String(text.to_string());
+        }
+        Some(entry)
     }
 
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2570,15 +2583,17 @@ impl Nanosub {
         if let Some(width) = session["sidebar_width"].as_f64().filter(|width| (120.0..=640.0).contains(width)) {
             self.sidebar_width = width as f32;
         }
-        let wanted = session["active"].as_u64().map(|index| index as usize);
-        let target = restored_indexes
-            .iter()
-            .find(|(position, _)| Some(*position) == wanted)
-            .map(|(_, index)| *index)
-            .or_else(|| self.buffers.len().checked_sub(1));
-        if let Some(index) = target {
-            self.activate(index, window, cx);
+        // Which tab goes in which group: positions in the file become the new tabs' ids.
+        // A file without "layout" (written before split panes) gives one group, as before.
+        let mut ids: Vec<Option<u64>> = vec![None; entries.len()];
+        for (position, index) in &restored_indexes {
+            ids[*position] = Some(self.buffers[*index].id);
         }
+        // Tabs that were open before the restore (none today) must not drop out of the window.
+        let unlisted: Vec<Option<u64>> = self.buffers.iter().map(|buffer| Some(buffer.id)).filter(|id| !ids.contains(id)).collect();
+        ids.extend(unlisted);
+        self.groups = layout::Groups::from_session(&session, &ids);
+        self.refocus(window, cx);
     }
 
     /// Whether the app may exit now. The session is saved first; only if that fails do we fall
@@ -3766,6 +3781,187 @@ impl Nanosub {
         summary
     }
 
+    /// The tab titles of every group, for the split-pane self-test.
+    fn group_titles(&self) -> Vec<Vec<String>> {
+        self.groups
+            .groups()
+            .iter()
+            .map(|group| group.tabs.iter().filter_map(|id| self.index_of(*id)).map(|index| self.buffers[index].title()).collect())
+            .collect()
+    }
+
+    fn active_title(&self) -> Option<String> {
+        self.active_buffer().map(Buffer::title)
+    }
+
+    /// `NANOSUB_SELFTEST_GROUPS=1`: opens the five files of `NANOSUB_SELFTEST_FILES` into split
+    /// panes through the same methods the commands and key bindings call, checks the groups
+    /// after every step, saves the session to `NANOSUB_SESSION_FILE` (only when that is set)
+    /// and quits. `NANOSUB_SELFTEST_GROUPS=restore` reads that session back the way a normal
+    /// start does, prints the groups and quits, so the two summaries can be compared.
+    fn start_groups_self_test(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = std::env::var("NANOSUB_SELFTEST_FILES")
+            .unwrap_or_default()
+            .split(':')
+            .filter(|path| !path.is_empty())
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(step_pause()).await;
+            if restore {
+                this.update_in(cx, |this, window, cx| {
+                    // A normal start restores into a window that has no tabs yet.
+                    while let Some(index) = this.buffers.len().checked_sub(1) {
+                        let removed = this.buffers.remove(index);
+                        this.groups.remove(removed.id);
+                    }
+                    this.restore_session(window, cx);
+                    println!("selftest groups restored: {}", this.summary());
+                })
+                .ok();
+                cx.background_executor().timer(step_pause()).await;
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
+            if files.len() < 5 {
+                println!("selftest groups: NANOSUB_SELFTEST_FILES needs five files");
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
+            let failures = std::rc::Rc::new(std::cell::Cell::new(0));
+            let check = {
+                let failures = failures.clone();
+                move |label: &str, ok: bool, this: &Nanosub| {
+                    if !ok {
+                        failures.set(failures.get() + 1);
+                    }
+                    println!("selftest groups {} {label}: {}", if ok { "ok  " } else { "FAIL" }, this.summary());
+                }
+            };
+            let name = |index: usize| files[index].file_name().unwrap().to_string_lossy().into_owned();
+            let (a, b, c, d, e) = (name(0), name(1), name(2), name(3), name(4));
+            let titles = |names: &[&String]| names.iter().map(|name| name.to_string()).collect::<Vec<String>>();
+            type Step = Box<dyn FnMut(&mut Nanosub, &mut Window, &mut Context<Nanosub>)>;
+            let mut steps: Vec<Step> = Vec::new();
+            {
+                let (files, check, a, b, c) = (files.clone(), check.clone(), a.clone(), b.clone(), c.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    // Start like a normal start: one empty untitled tab; open three files, close it.
+                    this.open_paths(files[..3].to_vec(), window, cx);
+                    if let Some(index) = this.buffers.iter().position(|buffer| buffer.path.is_none()) {
+                        this.remove_buffer(index, window, cx);
+                    }
+                    this.open_paths(vec![files[2].clone()], window, cx);
+                    check("three files in one group", this.group_titles() == vec![titles(&[&a, &b, &c])] && this.active_title() == Some(c.clone()), this);
+                }));
+            }
+            {
+                let (check, a, b, c) = (check.clone(), a.clone(), b.clone(), c.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Columns(2)), window, cx);
+                    check("two columns, the new group is empty", this.group_titles() == vec![titles(&[&a, &b, &c]), vec![]] && this.groups.focused() == 0, this);
+                    this.run_palette_command(PaletteCommand::MoveTabToNextGroup, window, cx);
+                    check(
+                        "the active tab moved to group 2 with the focus",
+                        this.group_titles() == vec![titles(&[&a, &b]), titles(&[&c])] && this.groups.focused() == 1 && this.active_title() == Some(c.clone()),
+                        this,
+                    );
+                }));
+            }
+            {
+                let (files, check, a, b, c, d) = (files.clone(), check.clone(), a.clone(), b.clone(), c.clone(), d.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::FocusGroup(0), window, cx);
+                    check("focus group 1", this.groups.focused() == 0 && this.active_title() == Some(b.clone()), this);
+                    this.open_paths(vec![files[3].clone()], window, cx);
+                    check(
+                        "a file opens in the focused group",
+                        this.group_titles() == vec![titles(&[&a, &b, &d]), titles(&[&c])] && this.active_title() == Some(d.clone()),
+                        this,
+                    );
+                    this.open_paths(vec![files[2].clone()], window, cx);
+                    check(
+                        "opening a file open in another group only focuses it",
+                        this.buffers.len() == 4 && this.groups.focused() == 1 && this.active_title() == Some(c.clone()),
+                        this,
+                    );
+                }));
+            }
+            {
+                let (check, c) = (check.clone(), c.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.new_file(&NewFile, window, cx);
+                    if let Some(editor) = this.active_buffer().map(|buffer| buffer.editor.clone()) {
+                        editor.update(cx, |editor, cx| editor.insert("text in group 2", window, cx));
+                    }
+                    let untitled = this.active_buffer().is_some_and(|buffer| buffer.path.is_none());
+                    check("a new tab opens in group 2", untitled && this.group_titles()[1].len() == 2, this);
+                    this.move_tab_left(&MoveTabLeft, window, cx);
+                    check("move tab left stays inside the group", this.group_titles()[1].get(1) == Some(&c) && this.groups.focused() == 1, this);
+                    this.next_tab(&NextTab, window, cx);
+                    check("next tab stays inside the group", this.active_title() == Some(c.clone()), this);
+                    this.previous_tab(&PreviousTab, window, cx);
+                    // (The unsaved marker comes with the editor's change event, a frame later.)
+                    let untitled = this.active_buffer().is_some_and(|buffer| buffer.path.is_none());
+                    check("previous tab, back to the typed tab", untitled, this);
+                }));
+            }
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Grid), window, cx);
+                    this.run_palette_command(PaletteCommand::FocusGroup(3), window, cx);
+                    let typed_is_dirty = this.buffers.iter().any(|buffer| buffer.path.is_none() && buffer.dirty);
+                    check("grid, empty group 4 focused", this.groups.groups().len() == 4 && this.active_index().is_none() && typed_is_dirty, this);
+                    // With no active tab, commands do nothing (and do not act on another group).
+                    let before = this.group_titles();
+                    this.save(&Save, window, cx);
+                    this.next_tab(&NextTab, window, cx);
+                    this.move_tab_right(&MoveTabRight, window, cx);
+                    this.run_palette_command(PaletteCommand::MoveTabToNextGroup, window, cx);
+                    this.convert_line_endings(true, window, cx);
+                    this.quick_add_next(&QuickAddNext, window, cx);
+                    this.jump_to("2", window, cx);
+                    let clean = this.buffers.iter().all(|buffer| buffer.path.is_none() || !buffer.dirty);
+                    check("commands in an empty group change nothing", this.group_titles() == before && clean, this);
+                    this.close_tab(&CloseTab, window, cx);
+                    check("cmd-w in an empty group closes it", this.groups.layout() == layout::Layout::Columns(3) && this.groups.focused() == 2, this);
+                }));
+            }
+            {
+                let (files, check, e) = (files.clone(), check.clone(), e.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    this.open_paths(vec![files[4].clone()], window, cx);
+                    check("a file opens in group 3", this.group_titles()[2] == titles(&[&e]), this);
+                    this.close_tab(&CloseTab, window, cx);
+                    check("closing its only tab closes group 3", this.groups.layout() == layout::Layout::Columns(2) && this.groups.focused() == 1, this);
+                    this.reopen_closed_tab(&ReopenClosedTab, window, cx);
+                    check("reopen closed tab opens it in the focused group", this.group_titles()[1].last() == Some(&e) && this.groups.focused() == 1, this);
+                }));
+            }
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Rows(3)), window, cx);
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Columns(2)), window, cx);
+                    check("three rows and back keeps every tab", this.groups.groups().len() == 2 && this.group_titles()[1].len() == 3, this);
+                    if std::env::var_os("NANOSUB_SESSION_FILE").is_some() {
+                        let saved = this.save_session(cx);
+                        check("session saved", saved.is_ok(), this);
+                    }
+                }));
+            }
+            for mut step in steps {
+                this.update_in(cx, |this, window, cx| step(this, window, cx)).ok();
+                cx.background_executor().timer(step_pause()).await;
+            }
+            println!("selftest groups final: {}", this.update(cx, |this, _| this.summary()).unwrap_or_default());
+            println!("selftest groups: {} failure(s)", failures.get());
+            cx.update(|_, cx| cx.quit()).ok();
+        })
+        .detach();
+    }
+
     /// Drives the same code paths as the menu and key bindings so the tab logic can be
     /// exercised without synthetic input events. Enabled by `NANOSUB_SELFTEST`; extra files
     /// to open come from `NANOSUB_SELFTEST_FILES` (separated by `:`).
@@ -4086,9 +4282,9 @@ impl Render for Nanosub {
                         .when(cell.y > 0.0, |pane| pane.border_t_1())
                         // A click anywhere in a pane (tab, editor, empty space) focuses its group
                         // first, so commands act on the tab the user is looking at.
-                        .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                        .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
                             if this.groups.focused() != group && this.groups.focus_group(group) {
-                                cx.notify();
+                                this.refocus(window, cx);
                             }
                         }))
                         .child(div().h(px(2.0)).flex_none().bg(marker))

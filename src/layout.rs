@@ -308,17 +308,6 @@ impl Groups {
         self.layout = layout;
     }
 
-    /// Drops every id for which `keep` is false (tabs that could not be restored). Groups are
-    /// not closed by this.
-    pub fn retain(&mut self, keep: impl Fn(u64) -> bool) {
-        for group in &mut self.groups {
-            group.tabs.retain(|tab| keep(*tab));
-            if group.active.is_some_and(|active| !keep(active)) {
-                group.active = group.tabs.first().copied();
-            }
-        }
-    }
-
     /// The part of the session file that describes the groups. `position` gives a tab's index
     /// in the session's `buffers` list, or None for a tab that is not saved (an empty untitled
     /// one), which is then left out.
@@ -576,17 +565,6 @@ mod tests {
         groups.set_layout(Layout::Rows(2));
         assert_eq!(groups.groups().len(), 2);
         assert_eq!(groups.layout(), Layout::Rows(2));
-    }
-
-    #[test]
-    fn retain_drops_unknown_tabs() {
-        let mut groups = Groups::new();
-        for id in [1, 7, 3] {
-            groups.activate(id);
-        }
-        groups.activate(7);
-        groups.retain(|id| id != 7);
-        assert_eq!(groups.groups()[0], group(&[1, 3], Some(1)));
     }
 
     #[test]

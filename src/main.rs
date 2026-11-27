@@ -8,6 +8,7 @@ mod multi;
 mod symbols;
 mod huge;
 mod paged;
+mod layout;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

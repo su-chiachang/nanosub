@@ -1686,7 +1686,7 @@ fn put(t: &str, cursor: usize, register: &Register, after: bool, n: usize, confi
     if register.linewise {
         let mut lines = register.text.repeat(n);
         let at = if after { after_line(t, cursor) } else { line_start(t, cursor) };
-        let (at, prefix) = if after && at == t.len() && !t.is_empty() && !t.ends_with('\n') {
+        let (at, prefix) = if after && at == t.len() && !t.ends_with('\n') {
             // Below the last line, which has no line break: add one first.
             lines.truncate(lines.len() - if lines.ends_with("\r\n") { 2 } else { 1 });
             (at, config.newline)
@@ -2367,5 +2367,308 @@ mod tests {
         assert_eq!(inserted_text("ab", "aXYb"), Some("XY".into()));
         assert_eq!(inserted_text("ab", "b"), None, "a deletion is not an insertion");
         assert_eq!(inserted_text("ab", "abb"), Some("b".into()));
+    }
+
+    // --- edges: empty buffers, empty and last lines, CRLF, multi-byte text ---
+
+    #[core::prelude::v1::test]
+    fn every_motion_is_safe_in_an_empty_buffer() {
+        assert_eq!(run("|", "wbeWBE0^$ggG%{}+-*#n;"), "|");
+        assert_eq!(run("|", "fx"), "|");
+    }
+
+    #[core::prelude::v1::test]
+    fn every_edit_is_safe_in_an_empty_buffer() {
+        assert_eq!(run("|", "ddxXDJ~>><<rx"), "|");
+        assert_eq!(run("|", "ddp"), "\n|", "dd on the one empty line yanks an empty line, as in vim");
+        assert_eq!(run("|", "oa<esc>"), "\n|a");
+        assert_eq!(run("|", "Oa<esc>"), "|a\n");
+        assert_eq!(run("|", "ccx<esc>"), "|x");
+        assert_eq!(run("|", "vd"), "|");
+        assert_eq!(run("|", "Vd"), "|");
+    }
+
+    #[core::prelude::v1::test]
+    fn empty_lines() {
+        assert_eq!(run("a\n|\nb", "j"), "a\n\n|b");
+        assert_eq!(run("a\n|\nb", "$"), "a\n|\nb");
+        assert_eq!(run("a\n|\nb", "dd"), "a\n|b");
+        assert_eq!(run("a\n|\nb", "w"), "a\n\n|b");
+        assert_eq!(run("a\n|\nb", "e"), "a\n\n|b");
+        assert_eq!(run("a\n|\nb", "aX<esc>"), "a\n|X\nb", "a on an empty line inserts at its start");
+        assert_eq!(run("a\n|\nb", "~"), "a\n|\nb");
+    }
+
+    #[core::prelude::v1::test]
+    fn the_last_line_without_a_line_break() {
+        assert_eq!(run("a\nb|", "x"), "a\n|", "a cursor past the end is put on the last character first");
+        assert_eq!(run("|a", "ob<esc>"), "a\n|b");
+        assert_eq!(run("|a", "Ob<esc>"), "|b\na");
+        assert_eq!(run("a\n|b", "ccX<esc>"), "a\n|X");
+        assert_eq!(run("a\n|b", "G$"), "a\n|b");
+    }
+
+    #[core::prelude::v1::test]
+    fn crlf_motions_never_stop_inside_the_line_ending() {
+        assert_eq!(run("|ab\r\ncd", "j"), "ab\r\n|cd");
+        assert_eq!(run("ab\r\n|cd", "k"), "|ab\r\ncd");
+        assert_eq!(run("a|b\r\ncd", "l"), "a|b\r\ncd");
+        assert_eq!(run("|ab\r\ncd", "w"), "ab\r\n|cd");
+        assert_eq!(run("|a\r\n\r\nb", "w"), "a\r\n|\r\nb", "an empty CRLF line is a word");
+        assert_eq!(run("a\r\n\r\n|b", "b"), "a\r\n|\r\nb");
+    }
+
+    #[core::prelude::v1::test]
+    fn crlf_edits_keep_the_line_endings() {
+        assert_eq!(run("|ab\r\ncd", "AX<esc>"), "ab|X\r\ncd");
+        assert_eq!(run("|ab\r\ncd", "D"), "|\r\ncd");
+        assert_eq!(run("|a\r\nb\r\n", ">j"), "    |a\r\n    b\r\n");
+        let mut sim = Sim::new("|a\r\nb");
+        sim.config.newline = "\r\n";
+        assert_eq!(sim.keys("yyp").shown(), "a\r\n|a\r\nb");
+    }
+
+    #[core::prelude::v1::test]
+    fn multi_byte_text() {
+        assert_eq!(run("|中文字", "vld"), "|字");
+        assert_eq!(run("|中文字", "2x"), "|字");
+        assert_eq!(run("|中文字", "2rx"), "x|x字");
+        assert_eq!(run("|éa", "~"), "É|a");
+        assert_eq!(run("|😀x", "x"), "|x");
+        assert_eq!(run("|😀x", "l"), "😀|x");
+        assert_eq!(run("😀|x", "h"), "|😀x");
+        assert_eq!(run("|中\n文字", "jl"), "中\n文|字");
+        let mut sim = Sim::new("|中文字");
+        sim.keys("v$y");
+        assert_eq!(sim.shared.register.text, "中文字");
+    }
+
+    // --- more motions ---
+
+    #[core::prelude::v1::test]
+    fn punctuation_runs_are_words() {
+        assert_eq!(run("|a...b", "w"), "a|...b");
+        assert_eq!(run("|a...b", "ww"), "a...|b");
+        assert_eq!(run("|a...b", "e"), "a..|.b");
+        assert_eq!(run("|a.b\nc", "W"), "a.b\n|c");
+    }
+
+    #[core::prelude::v1::test]
+    fn word_motions_cross_lines() {
+        assert_eq!(run("ab\n|cd", "b"), "|ab\ncd");
+        assert_eq!(run("a|b\ncd", "e"), "ab\nc|d");
+        assert_eq!(run("a|b\n  cd", "w"), "ab\n  |cd");
+    }
+
+    #[core::prelude::v1::test]
+    fn unsupported_motions_do_nothing() {
+        assert_eq!(run("ab |cd", "ge"), "ab |cd");
+        assert_eq!(run("|a\nb", "L"), "|a\nb");
+        assert_eq!(run("|a\nb", "H"), "|a\nb");
+        assert_eq!(run("|ab", "/"), "|ab", "no search prompt");
+    }
+
+    #[core::prelude::v1::test]
+    fn line_motions_with_counts_and_edges() {
+        assert_eq!(run("|a\nb\nc", "2<cr>"), "a\nb\n|c");
+        assert_eq!(run("|a", "-"), "|a");
+        assert_eq!(run("|a", "+"), "|a");
+        assert_eq!(run("  ab|cd", "d^"), "  |cd");
+        assert_eq!(run("|  ", "^"), " | ", "^ on a blank line goes to its last character");
+    }
+
+    #[core::prelude::v1::test]
+    fn repeating_a_find_needs_a_find() {
+        assert_eq!(run("|a,b", ";"), "|a,b");
+        assert_eq!(run("|a,b", "n"), "|a,b");
+        assert_eq!(run("|a,b", "N"), "|a,b");
+    }
+
+    // --- more operators ---
+
+    #[core::prelude::v1::test]
+    fn operators_with_find_search_and_brackets() {
+        assert_eq!(run("|a,b,c,d", "d2t,"), "|,c,d");
+        assert_eq!(run("|foo x foo", "d*"), "|foo");
+        assert_eq!(run("f(a|)", "d%"), "|f");
+        assert_eq!(run("|a\nb\n\nc", "d}"), "|\nc");
+        assert_eq!(run("|a\nb\nc", "cjX<esc>"), "|X\nc");
+        assert_eq!(run("|a,b;c", "c2f,X<esc>"), "|a,b;c", "no second comma: the change is cancelled (X at the line start does nothing)");
+    }
+
+    #[core::prelude::v1::test]
+    fn delete_word_at_the_end_of_the_buffer() {
+        assert_eq!(run("foo |bar", "dw"), "foo| ");
+        assert_eq!(run("foo |bar", "cwX<esc>"), "foo |X");
+        assert_eq!(run("foo |bar", "de"), "foo| ");
+    }
+
+    #[core::prelude::v1::test]
+    fn yank_never_changes_the_text() {
+        assert_eq!(run("|abc", "yy"), "|abc");
+        assert_eq!(run("|abc", "yl"), "|abc");
+        assert_eq!(run("|abc", "yiw"), "|abc");
+        assert_eq!(run("a|bc", "y$P"), "ab|cbc");
+    }
+
+    #[core::prelude::v1::test]
+    fn the_register_survives_other_commands() {
+        assert_eq!(run("|ab cd", "dwwP"), "cab| d");
+        assert_eq!(run("|a\nb", "yy2P"), "|a\na\na\nb");
+    }
+
+    #[core::prelude::v1::test]
+    fn join_whitespace_rules() {
+        assert_eq!(run("|a\t\n  b", "J"), "a\t|b");
+        assert_eq!(run("|a\n   \nb", "3J"), "a| b", "a blank line in the middle adds nothing");
+    }
+
+    #[core::prelude::v1::test]
+    fn outdent_takes_one_level() {
+        assert_eq!(run("\t  |a", "<<"), "  |a");
+        assert_eq!(run("        |a", "2<<"), "    |a", "2<< is two lines one level each; only one line exists");
+    }
+
+    // --- more text objects ---
+
+    #[core::prelude::v1::test]
+    fn word_objects_at_edges() {
+        assert_eq!(run("|foo", "daw"), "|");
+        assert_eq!(run("a  |  b", "diw"), "a|b");
+        assert_eq!(run("a  |  b", "daw"), "|a", "blanks and the word after them");
+        assert_eq!(run("|", "diw"), "|");
+    }
+
+    #[core::prelude::v1::test]
+    fn bracket_objects_on_the_bracket_and_across_lines() {
+        assert_eq!(run("f|(a)", "di("), "f(|)");
+        assert_eq!(run("f(a|)", "di("), "f(|)");
+        assert_eq!(run("f(\n  a|\n)", "di("), "f(|)");
+        assert_eq!(run("{a {b|} c}", "di{"), "{a {|} c}");
+        assert_eq!(run("{a {b} |c}", "di{"), "{|}");
+    }
+
+    #[core::prelude::v1::test]
+    fn quote_object_on_the_quote() {
+        assert_eq!(run("x |\"a\" y", "di\""), "x \"|\" y");
+        assert_eq!(run("x \"a|\" y", "da\""), "x | y");
+        assert_eq!(run("x |y", "di\""), "x |y", "no quotes");
+    }
+
+    // --- more repeat ---
+
+    #[core::prelude::v1::test]
+    fn dot_with_counts_puts_and_joins() {
+        assert_eq!(run("|a\nb\nc\nd\ne", "dd2."), "|d\ne");
+        assert_eq!(run("|ab", "ylp."), "aa|ab");
+        assert_eq!(run("|a\nb\nc", "J."), "a b| c");
+        assert_eq!(run("|  a\n  b", "IX<esc>j."), "  Xa\n  |Xb");
+    }
+
+    #[core::prelude::v1::test]
+    fn stepping_aside_records_no_change() {
+        let mut sim = Sim::new("|ab");
+        sim.keys("x");
+        sim.vi.step_aside();
+        sim.keys("Q<esc>");
+        assert_eq!(sim.text, "Qb");
+        assert_eq!(sim.keys("l.").text, "Q", "the last change is still the x");
+    }
+
+    #[core::prelude::v1::test]
+    fn visual_operations_are_not_recorded_for_dot() {
+        assert_eq!(run("|abcd", "vld."), "|cd");
+    }
+
+    // --- more visual ---
+
+    #[core::prelude::v1::test]
+    fn visual_with_counts_and_backwards() {
+        assert_eq!(run("|abcdef", "v3ld"), "|ef");
+        let mut sim = Sim::new("abc|d");
+        sim.keys("vhh");
+        assert_eq!((sim.selection.clone(), sim.reversed), (1..4, true));
+        let mut sim = Sim::new("|abcd");
+        sim.selection = 1..4;
+        sim.reversed = true;
+        assert_eq!(sim.keys("d").shown(), "|a", "a reversed mouse selection");
+    }
+
+    #[core::prelude::v1::test]
+    fn visual_put_and_case_over_lines() {
+        let mut sim = Sim::new("|foo bar");
+        sim.keys("yiwwviwp");
+        assert_eq!(sim.shown(), "foo |foo");
+        assert_eq!(sim.shared.register.text, "bar", "the replaced text goes to the register");
+        assert_eq!(run("|ab\ncd", "vj~"), "|AB\nCd");
+        assert_eq!(run("|a\nb", "VJ"), "a| b");
+        assert_eq!(run("|a\nb", "V<"), "|a\nb");
+    }
+
+    // --- outcome flags ---
+
+    #[core::prelude::v1::test]
+    fn escape_asks_for_the_editor_escape_too() {
+        let mut vi = Vi::new();
+        let mut shared = Shared::default();
+        let config = Config::default();
+        let outcome = vi.key(&mut shared, "ab", 0..0, false, Key::Esc, &config);
+        assert!(outcome.escape_editor, "in normal mode");
+        let outcome = vi.key(&mut shared, "ab", 0..0, false, Key::Char('i'), &config);
+        assert!(!outcome.escape_editor);
+        assert_eq!(vi.mode(), Mode::Insert);
+        let outcome = vi.key(&mut shared, "ab", 0..0, false, Key::Esc, &config);
+        assert!(outcome.escape_editor, "leaving insert mode");
+        assert_eq!(vi.mode(), Mode::Normal);
+        assert_eq!(Vi::new().after_history("", 0..0), 0..0);
+    }
+
+    #[core::prelude::v1::test]
+    fn yank_to_the_end_of_the_file_and_put_above() {
+        assert_eq!(run("a\n|b\nc", "yGP"), "a\n|b\nc\nb\nc");
+    }
+
+    #[core::prelude::v1::test]
+    fn change_lines_with_counts() {
+        assert_eq!(run("|a\nb\nc", "2ccX<esc>"), "|X\nc");
+        assert_eq!(run("a|b\ncd\nef", "2CX<esc>"), "a|X\nef");
+        assert_eq!(run("|a\nb", "ccX<esc>j."), "X\n|X");
+    }
+
+    #[core::prelude::v1::test]
+    fn percent_with_a_count_goes_to_that_part_of_the_file() {
+        assert_eq!(run("|a\nb\nc", "100%"), "a\nb\n|c");
+        assert_eq!(run("a\nb\n|c", "1%"), "|a\nb\nc");
+    }
+
+    #[core::prelude::v1::test]
+    fn visual_with_file_motions() {
+        assert_eq!(run("a\nb|c", "vggd"), "|");
+        assert_eq!(run("|a\nb\nc\nd", "V2jd"), "|d");
+        assert_eq!(run("|a\nb", "vGd"), "|");
+    }
+
+    #[core::prelude::v1::test]
+    fn visual_line_shift_and_replace() {
+        assert_eq!(run("|a", "V2>"), "        |a");
+        assert_eq!(run("|ab\ncd", "Vrx"), "|xx\ncd");
+    }
+
+    #[core::prelude::v1::test]
+    fn pending_keys_in_visual_mode() {
+        let mut sim = Sim::new("|a,b");
+        sim.keys("vf");
+        assert_eq!(sim.vi.status(), "-- VISUAL --    f");
+        assert_eq!(sim.keys(",d").shown(), "|b");
+    }
+
+    #[core::prelude::v1::test]
+    fn more_keystroke_mapping() {
+        assert_eq!(key_from("tab", None, false, false, false, true), None, "shift-tab goes to the editor");
+        assert_eq!(key_from("4", None, false, false, false, true), Some(Key::Char('4')));
+        assert_eq!(key_from("delete", None, false, false, false, false), Some(Key::Delete));
+        assert_eq!(key_from("home", None, false, false, false, false), Some(Key::Home));
+        assert_eq!(key_from("a", Some("a"), true, false, false, false), None, "ctrl-a goes to the editor");
+        assert_eq!(key_from("shift", None, false, false, false, true), None);
     }
 }

@@ -4118,11 +4118,15 @@ impl Nanosub {
     /// text, the cursor and the mode after each step, prints the results and exits with the
     /// number of failures as the status.
     fn start_vi_self_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let file: Option<PathBuf> = std::env::var("NANOSUB_SELFTEST_FILES")
+        let files: Vec<PathBuf> = std::env::var("NANOSUB_SELFTEST_FILES")
             .unwrap_or_default()
             .split(':')
-            .find(|path| !path.is_empty())
-            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)));
+            .filter(|path| !path.is_empty())
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)))
+            .collect();
+        let file = files.first().cloned();
+        // Optional: a file of at least 1 MB, opened in the large-file viewer with vi on.
+        let big = files.get(1).cloned();
         cx.spawn_in(window, async move |this, cx| {
             let Some(file) = file else {
                 println!("selftest vi: NANOSUB_SELFTEST_FILES needs a scratch file");
@@ -4169,6 +4173,8 @@ impl Nanosub {
                             "c-r" => Some("ctrl-r"),
                             "c-[" => Some("ctrl-["),
                             "bs" => Some("backspace"),
+                            "down" => Some("down"),
+                            "cmd-f" => Some("cmd-f"),
                             _ => None,
                         };
                         if let Some(keystroke) = name.and_then(|name| Keystroke::parse(name).ok()) {
@@ -4225,6 +4231,8 @@ impl Nanosub {
             pause!().await;
             let off = this.update(cx, |this, _| !this.vi_enabled && this.vi_interceptor.is_none() && !this.settings.vi_mode).unwrap_or(false);
             check("vi mode is off by default (no interceptor)", off, String::new());
+            let text_bounds = |this: &Nanosub, cx: &App| this.active_buffer().and_then(|buffer| buffer.editor.read(cx).text_bounds());
+            let bounds_off = this.update(cx, |this, cx| text_bounds(this, cx)).ok().flatten();
             press!("jk");
             expect!("with vi off, j and k are typed", "jk|alpha beta gamma\ndelta epsilon\nzeta\n", "");
             this.update_in(cx, |this, window, cx| {
@@ -4240,6 +4248,12 @@ impl Nanosub {
             .ok();
             pause!().await;
             expect!("Toggle Vi Mode turns it on in normal mode", "|alpha beta gamma\ndelta epsilon\nzeta\n", "NORMAL");
+            let bounds_on = this.update(cx, |this, cx| text_bounds(this, cx)).ok().flatten();
+            check(
+                "the editor's text bounds are the same with vi on (the wrapper element changes no layout)",
+                bounds_off.is_some() && bounds_on == bounds_off,
+                format!("{bounds_off:?} / {bounds_on:?}"),
+            );
             press!("zqQ!Z");
             expect!("printable keys without a command are not typed", "|alpha beta gamma\ndelta epsilon\nzeta\n", "NORMAL");
             press!("w");
@@ -4304,6 +4318,44 @@ impl Nanosub {
             expect!("Quick Add Next makes vi step aside into insert mode", "    |alpha GAMMA\n    delta epsil\nzeta\n".replace("|alpha", "alpha|"), "-- INSERT --");
             press!("<esc>");
             expect!("Escape after stepping aside", "    alph|a GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            // The editor's own find field (cmd-f) has its own focus: vi leaves it alone.
+            press!("<cmd-f>");
+            let editor_focused = this
+                .update_in(cx, |this, window, cx| this.active_buffer().is_some_and(|buffer| buffer.editor.focus_handle(cx).is_focused(window)))
+                .unwrap_or(true);
+            press!("jx");
+            expect!("keys typed in the editor's find field leave the document alone", "    alph|a GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            check("the find field had the keyboard, not the editor", !editor_focused, String::new());
+            press!("<esc>");
+            this.update_in(cx, |this, window, cx| this.refocus(window, cx)).ok();
+            pause!().await;
+            // The large-file viewer: vi must not touch it.
+            if let Some(big) = &big {
+                let big_before = std::fs::read(big).ok();
+                let threshold = this.update(cx, |this, _| std::mem::replace(&mut this.settings.large_file_threshold_mb, 1)).unwrap_or(16);
+                this.update_in(cx, |this, window, cx| this.open_paths(vec![big.clone()], window, cx)).ok();
+                pause!().await;
+                let viewer_status = |this: &Nanosub, cx: &App| this.active_buffer().and_then(|buffer| buffer.huge.as_ref().map(|view| view.read(cx).status()));
+                let status_before = this.update(cx, |this, cx| viewer_status(this, cx)).ok().flatten();
+                press!("<down><down>jx");
+                let (status_after, has_vi_state) = this
+                    .update(cx, |this, cx| (viewer_status(this, cx), this.active_buffer().is_some_and(|buffer| this.vi_states.contains_key(&buffer.id))))
+                    .unwrap_or((None, true));
+                check(
+                    "the large-file viewer still gets its keys (down scrolls), with no vi state",
+                    status_before.is_some() && status_after != status_before && !has_vi_state,
+                    format!("{status_before:?} -> {status_after:?}"),
+                );
+                check("and the large file is unchanged", std::fs::read(big).ok() == big_before, String::new());
+                this.update_in(cx, |this, window, cx| {
+                    this.close_tab(&CloseTab, window, cx);
+                    this.settings.large_file_threshold_mb = threshold;
+                    this.refocus(window, cx);
+                })
+                .ok();
+                pause!().await;
+                expect!("back in the scratch tab, still in normal mode", "    alph|a GAMMA\n    delta epsil\nzeta\n", "NORMAL");
+            }
             this.update_in(cx, |this, window, cx| this.run_palette_command(PaletteCommand::ToggleViMode, window, cx)).ok();
             pause!().await;
             let off = this.update(cx, |this, _| !this.vi_enabled && this.vi_interceptor.is_none()).unwrap_or(false);

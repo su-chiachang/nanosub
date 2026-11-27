@@ -410,15 +410,17 @@ How keys are caught (taken from gpui-pre 0.3.14 and gpui-base 0.11's source):
 
 How it was checked:
 
-- **Unit tests.** `cargo test --release` runs 160 tests (99 before). 60 are new in `src/vi.rs` and one in `main.rs` (the setting is off by default, a project cannot turn it on, a value of the wrong type is ignored, the palette command exists).
-  - The vi tests run the engine against a stand-in editor that types characters in insert mode. They cover every motion at buffer edges, in an empty buffer and on empty lines, on a last line without a line break, on CRLF lines (never inside `\r\n`) and on multi-byte text (CJK, accents, emoji, `~` on `ß` becoming `SS`).
+- **Unit tests.** `cargo test --release` runs 161 tests (99 before). 61 are new in `src/vi.rs` and one in `main.rs` (the setting is off by default, a project cannot turn it on, a value of the wrong type is ignored, the palette command exists).
+  - The vi tests run the engine against a stand-in editor that types characters in insert mode. They cover every motion at buffer edges, in an empty buffer and on empty lines, on a last line without a line break, on CRLF lines and on multi-byte text (CJK, accents, emoji, `~` on `ß` becoming `SS`).
   - They also cover counts, including `0` inside a count and a clamped huge count, and pending and cancelled operators. Every operator is tested with motions, doubled forms and text objects, and so are linewise and characterwise registers and puts, `.` with counts and with typed text, both visual modes, a mouse selection taken over, and the gpui key mapping under a non-ASCII input source.
   - One test sends every printable ASCII key in normal mode and checks that none of them was typed into the text.
-- **`NANOSUB_SELFTEST_VI=1 NANOSUB_SELFTEST_FILES=<scratch file>`.** Use it with scratch `NANOSUB_SESSION_FILE`, `NANOSUB_SETTINGS_FILE` (a file that does not exist yet), `NANOSUB_KEYMAP_FILE`, `NANOSUB_SNIPPETS_FILE` and `NANOSUB_SOCKET`.
+  - The stand-in editor asserts after every key that no edit or selection puts an offset between `\r` and `\n`, which the real editor would move. This found a bug before the editor did: visual mode on an empty CRLF line selected only the `\r`. Now it takes the whole line ending, as vim selects the line break.
+- **`NANOSUB_SELFTEST_VI=1 NANOSUB_SELFTEST_FILES=<scratch file>[:<file of 1 MB or more>]`.** Use it with scratch `NANOSUB_SESSION_FILE`, `NANOSUB_SETTINGS_FILE` (a file that does not exist yet), `NANOSUB_KEYMAP_FILE`, `NANOSUB_SNIPPETS_FILE` and `NANOSUB_SOCKET`.
   - It opens the file in a real window and replaces its text in the buffer. It sends `Keystroke`s through `Window::dispatch_keystroke`, which goes through the interceptor, the key bindings and then the platform input handler, the same path as a real key press.
-  - It checks text, caret and mode after each step, and exits with the number of failures as its status. All 30 checks passed (exit status 0):
+  - It checks text, caret and mode after each step, and exits with the number of failures as its status. With both files, all 36 checks passed (exit status 0):
     1. vi is off by default and `jk` is typed into the document.
     2. Toggle Vi Mode turns it on, and `zqQ!Z` is not typed.
+       The editor's text bounds are the same with vi on as with it off, so the wrapper element changes no layout and the input method gets the editor's own bounds.
     3. `w`, then a pending `2d` shown in the status, then Escape, then `dw`, which marks the tab unsaved.
     4. `u` and `ctrl-r` through the editor's own undo and redo.
     5. `ciwGAMMA` Escape, where the typed letters went through the vi input handler. Its call counter rose by 5, which shows it is the handler gpui installed and that it passes text on in insert mode.
@@ -427,6 +429,8 @@ How it was checked:
     8. A key deliberately let past the interceptor reaches the wrapper, which counts it, and is dropped: the document is unchanged.
     9. Keys typed with the command palette open go into the palette, not the document.
     10. Quick Add Next steps aside into insert mode, and Escape returns to normal mode.
+        After `cmd-f`, the editor's find field has the keyboard, and `jx` typed there leaves the document alone.
+        With the second file, the large-file viewer (threshold set to 1 MB in the process) still scrolls with `down`, and `jx` does nothing to it. Its tab has no vi state, and the file is unchanged.
     11. The toggle turns vi off again, and so does saving `vi_mode` true and then false in the scratch settings file.
     12. With vi off, `k` is typed again, and the file on disk was never written.
   - As a deliberate break, I made the wrapper pass text in every mode. The self-test then failed 5 checks: the leaked `x` appeared in the document. The fix was restored.
@@ -437,7 +441,6 @@ Not checked, because nothing could be seen or typed on this run (the screen was 
 - anything on screen: the status bar text, the caret, the visual selection, scrolling after `G`;
 - real key presses arriving through macOS, the physical Escape key, and key repeat;
 - typing with an input-method source (Zhuyin) active. The input-method guard comes from reading gpui's macOS code; the self-test's simulated keys never go through the macOS input context. That includes where the candidate window appears in insert mode, and whether `shift-4` under such a source arrives as `$` or `4`: without an ASCII `key_char` the key name is used, upper-cased with shift.
-- the large-file viewer tab with vi on (excluded in code, not run);
 - the time a key takes in a big file. Each vi key copies the whole text once (twice for an edit), which is a few milliseconds for 10 MB, not measured.
 
 Limits:
@@ -445,6 +448,6 @@ Limits:
 - **Not built:** no block cursor (gpui-kit has no caret-shape option), so the thin caret stands before the character a command acts on. No `/` or `?` search (it would need a new prompt), no marks, macros, named registers, ex (`:`) commands, `ge`, `gJ`, `H M L`, block visual mode or `gv`.
 - **`.` repeat:** visual-mode changes are not repeated by `.`, and a count on `o` and `O` is ignored. The text for `.` is taken by comparing the buffer at the start and the end of insert mode, so moving around with the arrows during an insert drops the typed part from the repeat.
 - **Undo:** `cw` followed by typing is two undo steps (the change, then the editor's coalesced typing), not one as in vim, because the editor's transaction API is private.
-- **Editor shortcuts in normal mode:** `cmd` and `alt` chords keep their editor meaning there. `cmd-v` pastes and `cmd-x` cuts, because the editor handles them as actions and not as text input. `cmd-z` undoes, and `cmd-backspace` and `alt-backspace` delete, all at the cursor. vi resyncs at the next key.
+- **Editor shortcuts in normal mode:** `cmd` and `alt` chords keep their editor meaning there. `cmd-v` pastes and `cmd-x` cuts, because the editor handles them as actions and not as text input. `cmd-z` undoes, `cmd-backspace` and `alt-backspace` delete, and `cmd-]` and `cmd-[` indent and outdent, all at the cursor. vi resyncs at the next key. Shift-Tab is caught (it does nothing) so it cannot outdent.
 - **Input methods:** Escape during an input-method composition goes to the input method first, so leaving insert mode can take two presses.
 - **Modes and cursors:** modes are per tab, so switching tabs keeps each tab's mode. Cursors added with alt-click are not detected.

@@ -5269,6 +5269,9 @@ fn finish_plugin_self_test() {
     println!("selftest plugins {} after quit, every plugin process is gone: {} started, still alive {left:?}", if ok { "ok  " } else { "FAIL" }, pids.len());
     let failures = PLUGIN_SELFTEST_FAILURES.load(std::sync::atomic::Ordering::SeqCst);
     println!("selftest plugins: {failures} failure(s)");
+    if failures == 0 {
+        let _ = std::fs::remove_dir_all(root); // kept for a look when something failed
+    }
     std::process::exit(failures.min(100) as i32);
 }
 

@@ -1,0 +1,68 @@
+# nanosub: feature list and implementation phases
+
+Compared against Sublime Text 4 using its official documentation and release blog (read 2026-11-27 by research agents; paraphrased, not copied). Status words mean what the README's "verified" notes say: **done** = built and checked with real input, **partial** = built, parts unchecked, **none** = not started, **skip** = not feasible or not worth it here.
+
+## Sources and gaps
+
+Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Column Selection, Tab Multi-Select, Git Integration, Incremental Diff, Indexing, Command Line, Completions, Distraction Free, Vintage, Projects, Font, Spell Checking, Build Systems, Packages, File Patterns, Themes, Color Schemes, and the release posts for builds 4142 to 4213.
+
+**Not obtained**: the pages for Goto Anything, Command Palette, Find / Find in Files / Replace, Bookmarks, Code Folding, Snippets, Auto Complete, and the full default-settings list (the official index does not list them and the unofficial docs site gave no usable links). Phase 2 and the settings in phase 1 that are marked "check" therefore need those pages before work starts; nothing below about them is taken from memory.
+
+## Feature list
+
+| Area | Sublime Text | nanosub now | Status |
+|---|---|---|---|
+| Tabs | tabs, close button, reorder by drag, reopen closed file, open tabs after current | tabs, close button, keyboard reorder | partial; drag is **skip** (gpui-kit `Tab`) |
+| Tab multi-select | several tabs shown split | none | none (needs split panes) |
+| Goto Anything | fuzzy file open, `:line`, symbol and word prefixes, preview, `goto_anything_exclude_gitignore` | fuzzy open, `name:line`, project root by `.git` | partial |
+| Command palette | all commands | 14 commands | partial |
+| Multiple selection | add line above/below (ctrl-shift-up/down), Quick Add Next (cmd-d), Skip, Find All, Split into lines, Undo Selection, Esc to one | gpui-kit's cursor above/below (cmd-alt-up/down) | partial; Sublime's keys and cmd-d family **none** |
+| Column selection | option-drag | none | none |
+| Find | find bar with regex/case/word/in-selection toggles | gpui-kit find bar (find only, no replace field seen) | partial |
+| Find in files | context lines, side by side, max file size, binary patterns, history | `re:` regex, 200 hits, 2 MB cap, no toggles | partial |
+| Replace in files | with preview | `find => replacement`, preview, explicit apply | done |
+| Indentation | detect, tab/space conversion, auto indent, smart indent, `use_tab_stops`, `indent_to_bracket` | `tab_size`, `translate_tabs_to_spaces` | partial |
+| Settings | layered user, syntax-specific and project settings | one JSON file, live reload | partial |
+| Key bindings | `.sublime-keymap` | fixed bindings | none |
+| Hot exit and session | `hot_exit`, remember open files, per-project | session restore, autosave 30 s | done (no toggle, not per project) |
+| External changes | `reload_file_in_background`, no undo restore if file changed | none | none |
+| Encodings | many, reopen with encoding, default encoding | UTF-8, UTF-16 with BOM | partial |
+| Line endings | indicator, convert, default line ending | indicator only | partial |
+| Status bar | line, column, selections, syntax, indentation, branch | line, column, selection length, ending, encoding, syntax | partial |
+| Sidebar | folders, git badges, `sidebar_on_right`, resize | read-only tree | partial |
+| Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git` only | none |
+| Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | file arguments only | none |
+| Git | status badges, branch name, diff against index or HEAD | none | none |
+| Incremental diff | gutter markers, next/previous change, hunk view and revert | none | none |
+| Completions and snippets | word and index completions, snippets with tab stops | none | none (gpui-kit exports completion types) |
+| Indexing, Goto Definition and Symbol | background symbol index | none | none (large) |
+| Build systems | `.sublime-build`, `file_regex`, output panel | none | none (large) |
+| Distraction free | centered, no chrome | none | none (small) |
+| Vintage mode | vi subset | none | none (large) |
+| Spell checking | Hunspell | none | none |
+| Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light and dark | partial |
+| Minimap, split panes, plugin API (Python) | yes | no | **skip** |
+
+## Implementation phases
+
+Each phase ends with real-input checks where the tool allows them, and a README note that says what was not checked. Known tool limits on this machine: the key tool cannot send Escape, `cmd-q` needs a system grant, and `ctrl-g` is swallowed by another app.
+
+**Phase 1: cheap editing parity (settings and small commands).** Add to `settings.json`: `trim_trailing_white_space_on_save`, `ensure_newline_at_eof_on_save`, `default_line_ending`, `hot_exit`, `sidebar_on_right`, `default_font_size` alias, `rulers` (check the key's exact meaning first), `highlight_line` (check). Commands: Reopen Closed File, line ending conversion, indentation convert (tabs to spaces and back), detect indentation on open. Exit: each setting changes the saved bytes or the view, shown on a scratch file.
+
+**Phase 2: Goto Anything and Find depth** (read the missing docs pages first). Prefix modes inside Goto Anything, `.gitignore` respect, recent-files ordering, find toggles (case, whole word, in selection) and a replace field in the file-level find, find-in-files context lines and max-file-size settings. Exit: scripted queries on a fixture project with expected result lists.
+
+**Phase 3: robustness** (what the 4213 and 4142 posts say users hit). Detect a file changed on disk (reload when clean, warn when dirty), handle a deleted file in a restored session, large-unsaved-file prompt on quit, `open_tabs_after_current`, more encodings (Latin-1, GBK, Shift-JIS through `encoding_rs`, with a "Reopen with Encoding" command). Exit: fixture files touched from outside while the app runs.
+
+**Phase 4: command line and projects.** A `nanosub path:line:col` launcher that hands the files to a running instance over a local socket, `-w` wait mode, EDITOR use; a `.nanosub-project` file with folders, include/exclude patterns and settings overrides. Exit: `git commit` using nanosub as EDITOR on a scratch repo.
+
+**Phase 5: visual and git-aware UX.** Incremental diff against the saved text (gutter markers, next/previous change, revert hunk), branch name in the status bar from `.git/HEAD`, git status badges in the sidebar through the `git` binary, distraction-free mode, resizable sidebar. Exit: edits show markers; a scratch repo shows badges.
+
+**Phase 6: completions and snippets.** Word completion from the open file through gpui-kit's completion provider, then a snippet subset (tab stops, default text, mirrored fields, a few variables). Exit: typing and Tab in a scratch file.
+
+**Phase 7: decide with the user before starting.** Symbol index and Goto Definition (per-language extraction), build systems (run a command, `file_regex`, output panel), Vintage-style modal editing, split panes and tab multi-select, spell checking, a colour-scheme file format. Each is a subsystem; cost and value should be weighed once phases 1 to 6 are in.
+
+**Never (for this prototype):** Python plugin host and API, Sublime Merge links, minimap, tab drag reorder unless gpui-kit adds it.
+
+## Performance and measurement plan
+
+After each phase: rerun the startup, memory and scroll benchmarks and the ten-fixture save fidelity check, and record them in the README. The 4200 post highlights multi-cursor editing with very large cursor counts, so before adding more multi-cursor features, time gpui-kit's cursor handling with a few thousand cursors. Sublime numbers in the README's first table have not been re-measured.

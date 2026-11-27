@@ -1,5 +1,7 @@
 # nanosub
 
+See [ROADMAP.md](ROADMAP.md) for the feature comparison with Sublime Text and the planned implementation phases.
+
 A small prototype of a Sublime Text style editor built on [gpui-kit](https://gpui-kit.com/component/editor/)'s `Editor` component with the `syntect` highlighter (the engine that reads Sublime's `.sublime-syntax` grammars).
 
 Current scope: tabs and a native open-file dialog on top of the single-file prototype.

@@ -13,7 +13,7 @@ mod vi;
 mod plugin;
 mod minimap;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use gpui_kit::component::input::{
     OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
     Position as CursorPosition, TabSize,
 };
+use gpui_kit::component::RopeExt as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeSet};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -122,6 +123,7 @@ fn automation_running() -> bool {
         "NANOSUB_SELFTEST_GROUPS",
         "NANOSUB_SELFTEST_VI",
         "NANOSUB_SELFTEST_PLUGINS",
+        "NANOSUB_SELFTEST_MINIMAP",
         "NANOSUB_BENCH_SCROLL",
         "NANOSUB_BENCH_TYPE",
         "NANOSUB_BENCH_HUGE",
@@ -509,6 +511,21 @@ struct Nanosub {
     notice: Option<(String, Instant)>,
     /// Every notice and plugin dialog text, newest last (for the plugin self-test).
     notice_log: Vec<String>,
+    /// The minimap is shown (from `minimap` in the settings, or View: Toggle Minimap).
+    minimap_enabled: bool,
+    /// A press in a minimap that has not been released yet.
+    minimap_drag: Option<MinimapDrag>,
+    /// Where each tab's minimap was painted this frame (window coordinates), by tab id. Cleared
+    /// at the start of every render, so it lists only the strips on screen.
+    minimap_bounds: Rc<RefCell<std::collections::HashMap<u64, Bounds<Pixels>>>>,
+}
+
+/// A press in tab `buffer`'s minimap. `grab` is where the mouse holds the box (pixels below its
+/// top); None after a click outside the box, until the first move after the editor scrolled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MinimapDrag {
+    buffer: u64,
+    grab: Option<f32>,
 }
 
 #[derive(Default)]
@@ -727,6 +744,7 @@ enum PaletteCommand {
     MoveTabToNextGroup,
     MoveTabToPreviousGroup,
     ToggleViMode,
+    ToggleMinimap,
     /// The plugin command at this index of `plugin_commands()`.
     Plugin(usize),
     Quit,
@@ -798,6 +816,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("View: Move Tab to Previous Group", "shift-f7", PaletteCommand::MoveTabToPreviousGroup),
     ("Quit", "cmd-q", PaletteCommand::Quit),
     ("Preferences: Toggle Vi Mode", "", PaletteCommand::ToggleViMode),
+    ("View: Toggle Minimap", "", PaletteCommand::ToggleMinimap),
 ];
 
 /// Key bindings of the split-pane commands, taken from the shortcut column of `COMMANDS` so
@@ -1457,6 +1476,8 @@ struct Settings {
     large_file_threshold_mb: u64,
     /// Vi-style modal editing (see `vi.rs`); off unless the settings file turns it on.
     vi_mode: bool,
+    /// The minimap strip at the right of each editor pane (see `minimap.rs`); off by default.
+    minimap: bool,
 }
 
 impl Default for Settings {
@@ -1482,11 +1503,12 @@ impl Default for Settings {
             theme_file: None,
             large_file_threshold_mb: 16,
             vi_mode: false,
+            minimap: false,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -1661,6 +1683,7 @@ impl Settings {
                 ("hot_exit", &mut settings.hot_exit),
                 ("sidebar_on_right", &mut settings.sidebar_on_right),
                 ("vi_mode", &mut settings.vi_mode),
+                ("minimap", &mut settings.minimap),
             ] {
                 if let Some(flag) = value[key].as_bool() {
                     *field = flag;
@@ -1919,7 +1942,11 @@ impl Nanosub {
             plugin_polling: false,
             notice: None,
             notice_log: Vec::new(),
+            minimap_enabled: false,
+            minimap_drag: None,
+            minimap_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
         };
+        this.minimap_enabled = this.settings.minimap;
         if !this.plugins.is_empty() {
             // Plugins are ordinary processes: make sure none outlives nanosub.
             cx.on_app_quit(|this, _| {
@@ -2004,6 +2031,8 @@ impl Nanosub {
             this.start_vi_self_test(window, cx);
         } else if std::env::var_os("NANOSUB_SELFTEST_PLUGINS").is_some() {
             this.start_plugin_self_test(window, cx);
+        } else if std::env::var_os("NANOSUB_SELFTEST_MINIMAP").is_some() {
+            this.start_minimap_self_test(window, cx);
         }
         if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
             println!("tabs at start: {}", this.summary());
@@ -2970,6 +2999,11 @@ impl Nanosub {
                 self.set_vi_enabled(!self.vi_enabled, cx);
                 self.refocus(window, cx);
             }
+            PaletteCommand::ToggleMinimap => {
+                self.minimap_enabled = !self.minimap_enabled;
+                self.minimap_drag = None;
+                cx.notify();
+            }
             PaletteCommand::Plugin(index) => self.run_plugin_command(index, window, cx),
             PaletteCommand::Quit => self.quit(&Quit, window, cx),
         }
@@ -3292,9 +3326,15 @@ impl Nanosub {
     /// Re-reads the user settings and every tab's project settings and applies them.
     fn refresh_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vi_before = self.settings.vi_mode;
+        let minimap_before = self.settings.minimap;
         self.settings = Settings::load();
         if self.settings.vi_mode != vi_before {
             self.set_vi_enabled(self.settings.vi_mode, cx);
+        }
+        // Like vi mode: only a change of the setting itself overrides View: Toggle Minimap.
+        if self.settings.minimap != minimap_before {
+            self.minimap_enabled = self.settings.minimap;
+            self.minimap_drag = None;
         }
         self.settings.apply_theme(window, cx);
         for index in 0..self.buffers.len() {
@@ -5842,7 +5882,7 @@ impl Nanosub {
     }
 
     /// The editor (or large-file viewer) of pane `group`'s active tab; None for an empty pane.
-    fn group_editor(&self, group: usize) -> Option<AnyElement> {
+    fn group_editor(&self, group: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.groups.groups().get(group)?.active?;
         let buffer = &self.buffers[self.index_of(id)?];
         if let Some(view) = &buffer.huge {
@@ -5856,7 +5896,7 @@ impl Nanosub {
             editor = editor.font_family(family.clone());
         }
         let Some(vi) = self.vi_states.get(&buffer.id).filter(|_| self.vi_enabled) else {
-            return Some(editor.into_any_element());
+            return Some(self.with_minimap(buffer, editor.into_any_element(), cx));
         };
         // Vi mode: after the editor has registered its input handler, an element painted after
         // it registers the vi wrapper, which then wins (gpui keeps the last one registered for
@@ -5878,13 +5918,468 @@ impl Nanosub {
         )
         .absolute()
         .size_full();
-        Some(div().relative().size_full().child(editor).child(wrapper).into_any_element())
+        let element = div().relative().size_full().child(editor).child(wrapper).into_any_element();
+        Some(self.with_minimap(buffer, element, cx))
+    }
+}
+
+/// What `state`'s editor shows, for the minimap: its first and last visible lines from the
+/// scroll position and the display map (so soft-wrapped and folded lines count right), and how
+/// far it is scrolled. None before the editor's first layout.
+fn minimap_view(state: &EditorState) -> Option<minimap::View> {
+    let line_height = f64::from(state.line_height()?.as_f32());
+    let viewport = f64::from(state.text_bounds()?.size.height.as_f32());
+    let map = state.display_map();
+    let rows = map.display_row_count();
+    let line_count = map.buffer_line_count();
+    if line_height <= 0.0 || rows == 0 || line_count == 0 {
+        return None;
+    }
+    // A display row (fractional) as a buffer line plus the share of that line above it.
+    let line_at = |display_row: f64| {
+        let row = (display_row.max(0.0).floor() as usize).min(rows - 1);
+        let line = map.display_row_to_buffer_line(row);
+        let range = map.buffer_line_to_display_row_range(line).unwrap_or(row..row + 1);
+        let into = (display_row - range.start as f64) / range.len().max(1) as f64;
+        line as f64 + into.clamp(0.0, 1.0)
+    };
+    let top = (-state.scroll_y_f64()).max(0.0);
+    let max_scroll = (state.content_height_f64() - viewport).max(0.0);
+    let first_line = line_at(top / line_height);
+    let last_line = line_at((top + viewport) / line_height);
+    Some(minimap::View {
+        line_count,
+        first_line,
+        visible_lines: (last_line - first_line).max(0.0),
+        scroll_fraction: if max_scroll > 0.0 { (top / max_scroll).clamp(0.0, 1.0) } else { 0.0 },
+    })
+}
+
+/// Scrolls `state`'s editor as a minimap click or drag asks, without moving the cursor. Goes
+/// through `set_scroll_y_f64`, which the editor clamps and applies at its next layout.
+fn minimap_scroll(state: &mut EditorState, target: minimap::ScrollTarget, cx: &mut Context<EditorState>) -> Option<()> {
+    let line_height = f64::from(state.line_height()?.as_f32());
+    let viewport = f64::from(state.text_bounds()?.size.height.as_f32());
+    let max_scroll = (state.content_height_f64() - viewport).max(0.0);
+    let top = match target {
+        minimap::ScrollTarget::Fraction(fraction) => fraction * max_scroll,
+        minimap::ScrollTarget::Line(line) => {
+            let map = state.display_map();
+            let count = map.buffer_line_count();
+            if count == 0 {
+                return None;
+            }
+            let whole = (line.max(0.0).floor() as usize).min(count - 1);
+            let range = map.buffer_line_to_display_row_range(whole).unwrap_or_else(|| {
+                let row = map.buffer_line_to_display_row(whole);
+                row..row + 1
+            });
+            let into = (line - whole as f64).clamp(0.0, 1.0);
+            (range.start as f64 + into * range.len() as f64) * line_height
+        }
+    };
+    state.set_scroll_y_f64(-top.clamp(0.0, max_scroll), cx);
+    Some(())
+}
+
+impl Nanosub {
+    /// `element` (an editor tab's editor) with the minimap at its right when the minimap is on;
+    /// `element` itself when it is off or in distraction-free mode. The editor gets the width
+    /// that is left, so its text, scrollbar and change ticks stay clear of the strip.
+    fn with_minimap(&self, buffer: &Buffer, element: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        if !self.minimap_enabled || self.distraction_free || buffer.huge.is_some() {
+            return element;
+        }
+        div()
+            .flex()
+            .size_full()
+            .child(div().flex_1().min_w_0().h_full().relative().child(element))
+            .child(self.minimap_strip(buffer, cx))
+            .into_any_element()
+    }
+
+    /// The minimap strip of tab `buffer`: a canvas that draws, every frame, only the rows that
+    /// fit (see `minimap.rs`), reading the editor's state after the editor's own layout.
+    fn minimap_strip(&self, buffer: &Buffer, cx: &mut Context<Self>) -> AnyElement {
+        let id = buffer.id;
+        let state = buffer.editor.clone();
+        let tab_size = buffer
+            .detected_indent
+            .filter(|_| buffer.settings.detect_indentation)
+            .map_or(buffer.settings.tab_size, |(size, _)| size);
+        let dragging = self.minimap_drag.filter(|drag| drag.buffer == id).is_some();
+        let text_color = cx.theme().foreground.opacity(minimap::TEXT_OPACITY);
+        let box_color = cx
+            .theme()
+            .foreground
+            .opacity(if dragging { minimap::BOX_DRAG_OPACITY } else { minimap::BOX_OPACITY });
+        let bounds_map = self.minimap_bounds.clone();
+        let weak = cx.entity().downgrade();
+        let painter = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                bounds_map.borrow_mut().insert(id, bounds);
+                let editor = state.read(cx);
+                if let Some(view) = minimap_view(editor) {
+                    let geometry = minimap::Geometry::new(view, bounds.size.height.as_f32());
+                    let text = editor.text();
+                    let columns = minimap::max_columns();
+                    let mut runs = Vec::new();
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        for row in geometry.rows_to_draw() {
+                            let line = geometry.line_of_row(row);
+                            minimap::summarize_line(text.slice_line(line).chars(), tab_size, columns, &mut runs);
+                            let y = bounds.origin.y + px(geometry.row_y(row));
+                            for run in &runs {
+                                if let Some((left, width)) = minimap::bar_span(*run) {
+                                    let bar = Bounds::new(
+                                        point(bounds.origin.x + px(left), y),
+                                        size(px(width), px(minimap::BAR_HEIGHT)),
+                                    );
+                                    window.paint_quad(fill(bar, text_color).corner_radii(px(minimap::BAR_HEIGHT / 2.0)));
+                                }
+                            }
+                        }
+                        let frame = Bounds::new(
+                            point(bounds.origin.x, bounds.origin.y + px(geometry.box_top)),
+                            size(bounds.size.width, px(geometry.box_height)),
+                        );
+                        window.paint_quad(fill(frame, box_color));
+                    });
+                }
+                if !dragging {
+                    return;
+                }
+                // While the box is held, follow the mouse anywhere in the window (as the pane
+                // dividers do), so a fast drag over the editor does not lose it.
+                let this = weak.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    this.update(cx, |this, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.minimap_drag_to(event.position, cx);
+                        } else {
+                            this.minimap_drag = None;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
+                let this = weak.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        this.update(cx, |this, cx| {
+                            this.minimap_drag = None;
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                });
+            },
+        )
+        .size_full();
+        div()
+            .id(("minimap", id as usize))
+            .flex_none()
+            .w(px(minimap::WIDTH))
+            .h_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.minimap_press(id, event.position, cx);
+                }),
+            )
+            .child(painter)
+            .into_any_element()
+    }
+
+    /// The minimap of tab `id` as it is now, and the top of its strip (window coordinates).
+    /// None when it was not painted in the last frame or the editor has no layout yet.
+    fn minimap_geometry(&self, id: u64, cx: &App) -> Option<(minimap::Geometry, f32)> {
+        let bounds = *self.minimap_bounds.borrow().get(&id)?;
+        let buffer = &self.buffers[self.index_of(id)?];
+        if buffer.huge.is_some() {
+            return None;
+        }
+        let view = minimap_view(buffer.editor.read(cx))?;
+        Some((minimap::Geometry::new(view, bounds.size.height.as_f32()), bounds.origin.y.as_f32()))
+    }
+
+    fn minimap_scroll_to(&mut self, id: u64, target: minimap::ScrollTarget, cx: &mut Context<Self>) {
+        if let Some(index) = self.index_of(id) {
+            let editor = self.buffers[index].editor.clone();
+            editor.update(cx, |state, cx| minimap_scroll(state, target, cx));
+        }
+    }
+
+    /// A press in tab `id`'s minimap at `position` (window coordinates): inside the box it
+    /// takes hold of the box; elsewhere it centres the line under the mouse in the editor, and
+    /// a drag that follows moves the box from where it then is.
+    fn minimap_press(&mut self, id: u64, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((geometry, top)) = self.minimap_geometry(id, cx) else {
+            return;
+        };
+        let y = position.y.as_f32() - top;
+        let grab = if geometry.box_contains(y) {
+            Some(geometry.grab_at(y))
+        } else {
+            self.minimap_scroll_to(id, geometry.click_target(y), cx);
+            None
+        };
+        self.minimap_drag = Some(MinimapDrag { buffer: id, grab });
+        cx.notify();
+    }
+
+    /// The mouse moved to `position` (window coordinates) while a minimap press is held.
+    fn minimap_drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.minimap_drag else {
+            return;
+        };
+        let Some((geometry, top)) = self.minimap_geometry(drag.buffer, cx) else {
+            return;
+        };
+        let y = position.y.as_f32() - top;
+        let grab = match drag.grab {
+            Some(grab) => grab,
+            None => {
+                let grab = geometry.grab_at(y);
+                self.minimap_drag = Some(MinimapDrag { grab: Some(grab), ..drag });
+                grab
+            }
+        };
+        self.minimap_scroll_to(drag.buffer, geometry.drag_target(y, grab), cx);
+    }
+}
+
+impl Nanosub {
+    /// `NANOSUB_SELFTEST_MINIMAP=1` with `NANOSUB_SELFTEST_FILES=<scratch file of about 1,000
+    /// lines>`: turns the minimap on, then, through the methods the mouse handlers call, clicks
+    /// a line in the strip, drags the box, checks the editor followed and the cursor did not
+    /// move, turns the minimap off and checks the editor got its width back, and splits the
+    /// window to check there is one strip per editor pane and none in an empty pane. Each step
+    /// waits for a frame; a strip that was never painted (a locked screen) is reported as such.
+    fn start_minimap_self_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file = std::env::var("NANOSUB_SELFTEST_FILES")
+            .unwrap_or_default()
+            .split(':')
+            .find(|path| !path.is_empty())
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)));
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(step_pause()).await;
+            let Some(file) = file else {
+                println!("selftest minimap: NANOSUB_SELFTEST_FILES needs a scratch file");
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            };
+            let failures = Rc::new(Cell::new(0usize));
+            let unpainted = Rc::new(Cell::new(0usize));
+            let check = {
+                let failures = failures.clone();
+                move |label: &str, ok: bool, detail: String| {
+                    if !ok {
+                        failures.set(failures.get() + 1);
+                    }
+                    println!("selftest minimap {} {label}: {detail}", if ok { "ok  " } else { "FAIL" });
+                }
+            };
+            // The id of the file's tab, its strip and geometry, the editor's text bounds and view.
+            type Probe = (u64, Option<Bounds<Pixels>>, Option<(minimap::Geometry, f32)>, Option<Bounds<Pixels>>, Option<minimap::View>, u32);
+            let probe_file = file.clone();
+            let probe = move |this: &Nanosub, cx: &App| -> Option<Probe> {
+                let file = &probe_file;
+                let buffer = this.buffers.iter().find(|buffer| buffer.path.as_deref() == Some(file.as_path()))?;
+                let state = buffer.editor.read(cx);
+                Some((
+                    buffer.id,
+                    this.minimap_bounds.borrow().get(&buffer.id).copied(),
+                    this.minimap_geometry(buffer.id, cx),
+                    state.text_bounds(),
+                    minimap_view(state),
+                    state.cursor_position().line,
+                ))
+            };
+            type Step = Box<dyn FnMut(&mut Nanosub, &mut Window, &mut Context<Nanosub>)>;
+            let mut steps: Vec<Step> = Vec::new();
+            {
+                let (check, file) = (check.clone(), file.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    check("off by default", !Settings::default().minimap, String::new());
+                    this.open_paths(vec![file.clone()], window, cx);
+                    if let Some(index) = this.buffers.iter().position(|buffer| buffer.path.is_none()) {
+                        this.remove_buffer(index, window, cx);
+                    }
+                    check("no strip while it is off", this.minimap_bounds.borrow().is_empty(), format!("renders {}", this.renders));
+                }));
+            }
+            let width_off = Rc::new(Cell::new(0.0f32));
+            {
+                let (probe, width_off) = (probe.clone(), width_off.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    if let Some((_, _, _, Some(text), _, _)) = probe(this, cx) {
+                        width_off.set(text.size.width.as_f32());
+                    }
+                    this.run_palette_command(PaletteCommand::ToggleMinimap, window, cx);
+                }));
+            }
+            let clicked = Rc::new(Cell::new(None::<f64>));
+            {
+                let (check, probe, unpainted, width_off, clicked) = (check.clone(), probe.clone(), unpainted.clone(), width_off.clone(), clicked.clone());
+                steps.push(Box::new(move |this, _, cx| {
+                    check("View: Toggle Minimap turns it on", this.minimap_enabled, String::new());
+                    let Some((id, Some(strip), Some((geometry, top)), Some(text), Some(view), _)) = probe(this, cx) else {
+                        unpainted.set(unpainted.get() + 1);
+                        println!("selftest minimap NOT PAINTED: the strip or the editor was not laid out (renders {}); geometry checks skipped", this.renders);
+                        return;
+                    };
+                    check(
+                        "the strip is painted at the right of the editor",
+                        (strip.size.width.as_f32() - minimap::WIDTH).abs() < 0.5 && text.right().as_f32() <= strip.left().as_f32() + 0.5,
+                        format!("strip {strip:?}, text {text:?}"),
+                    );
+                    check(
+                        "the editor gave up the strip's width",
+                        width_off.get() > 0.0 && (width_off.get() - text.size.width.as_f32() - minimap::WIDTH).abs() < 1.0,
+                        format!("text width {} with, {} without", text.size.width.as_f32(), width_off.get()),
+                    );
+                    check(
+                        "the geometry matches the file",
+                        view.line_count >= 1_000 && geometry.rows == view.line_count && view.first_line == 0.0 && geometry.box_top == 0.0,
+                        format!("{view:?}, rows {}, box {}+{}", geometry.rows, geometry.box_top, geometry.box_height),
+                    );
+                    // Click row 300 while the strip is at the top: line 300 should end up in the middle.
+                    let y = geometry.row_y(300) + minimap::ROW_HEIGHT / 2.0;
+                    let line = geometry.line_at(y);
+                    clicked.set(Some(line));
+                    check("the click maps to line 300", line.floor() == 300.0, format!("line {line}"));
+                    this.minimap_press(id, point(strip.left() + px(10.0), px(top + y)), cx);
+                    check(
+                        "a click outside the box holds the strip, with no grab point yet",
+                        this.minimap_drag == Some(MinimapDrag { buffer: id, grab: None }),
+                        format!("{:?}", this.minimap_drag),
+                    );
+                }));
+            }
+            let grab_y = Rc::new(Cell::new(None::<(f32, f32)>));
+            {
+                let (check, probe, clicked, grab_y) = (check.clone(), probe.clone(), clicked.clone(), grab_y.clone());
+                steps.push(Box::new(move |this, _, cx| {
+                    let (Some(line), Some((id, Some(strip), Some((geometry, top)), _, Some(view), cursor))) = (clicked.get(), probe(this, cx)) else {
+                        return;
+                    };
+                    let middle = view.first_line + view.visible_lines / 2.0;
+                    check("the clicked line is in the middle of the editor", (middle - line).abs() <= 1.5, format!("{view:?}"));
+                    check("the cursor did not move", cursor == 0, format!("cursor line {cursor}"));
+                    // Press in the middle of the box and drag it 120 px down, in one step: between
+                    // steps gpui sends mouse moves with no button down, which end a press (as a
+                    // real release would).
+                    let start = geometry.box_top + geometry.box_height / 2.0;
+                    this.minimap_press(id, point(strip.left() + px(10.0), px(top + start)), cx);
+                    let grab = this.minimap_drag.filter(|drag| drag.buffer == id).and_then(|drag| drag.grab).unwrap_or(f32::NAN);
+                    check("a press inside the box takes hold of it", (grab - geometry.box_height / 2.0).abs() < 0.5, format!("grab {grab}"));
+                    let target = start + 120.0;
+                    this.minimap_drag_to(point(strip.left() + px(10.0), px(top + target)), cx);
+                    grab_y.set(Some((grab, target)));
+                }));
+            }
+            {
+                let (check, probe, grab_y) = (check.clone(), probe.clone(), grab_y.clone());
+                steps.push(Box::new(move |this, _, cx| {
+                    let (Some((grab, target)), Some((_, _, Some((geometry, _)), _, Some(view), cursor))) = (grab_y.get(), probe(this, cx)) else {
+                        return;
+                    };
+                    check(
+                        "the box followed the drag",
+                        (geometry.box_top - (target - grab)).abs() < 1.0,
+                        format!("box top {}, wanted {}, {view:?}", geometry.box_top, target - grab),
+                    );
+                    check("the drag did not move the cursor either", cursor == 0, format!("cursor line {cursor}"));
+                    this.minimap_drag = None;
+                }));
+            }
+            {
+                let (check, probe) = (check.clone(), probe.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    // Typing at the top of the file shows in the strip at once: nothing is cached.
+                    if let Some((id, ..)) = probe(this, cx)
+                        && let Some(index) = this.index_of(id)
+                    {
+                        let editor = this.buffers[index].editor.clone();
+                        editor.update(cx, |editor, cx| {
+                            editor.set_cursor_position(CursorPosition::new(0, 0), window, cx);
+                            editor.insert("minimap_marker_word ", window, cx);
+                        });
+                        let mut runs = Vec::new();
+                        minimap::summarize_line(editor.read(cx).text().slice_line(0).chars(), 4, minimap::max_columns(), &mut runs);
+                        check("an edit is seen by the next frame's bars", runs.first().is_some_and(|run| run.start == 0 && run.len == 19), format!("{runs:?}"));
+                    }
+                    this.run_palette_command(PaletteCommand::ToggleMinimap, window, cx);
+                }));
+            }
+            {
+                let (check, probe, width_off, unpainted) = (check.clone(), probe.clone(), width_off.clone(), unpainted.clone());
+                steps.push(Box::new(move |this, window, cx| {
+                    check("toggled off", !this.minimap_enabled, String::new());
+                    match probe(this, cx) {
+                        Some((_, strip, _, Some(text), _, _)) if this.renders > 0 => check(
+                            "off again: no strip, and the editor has its full width back",
+                            strip.is_none() && (text.size.width.as_f32() - width_off.get()).abs() < 1.0,
+                            format!("strip {strip:?}, text width {}", text.size.width.as_f32()),
+                        ),
+                        _ => unpainted.set(unpainted.get() + 1),
+                    }
+                    this.run_palette_command(PaletteCommand::ToggleMinimap, window, cx);
+                    this.run_palette_command(PaletteCommand::SetLayout(layout::Layout::Columns(3)), window, cx);
+                    // Group 2 gets a new tab; group 3 stays empty.
+                    this.run_palette_command(PaletteCommand::FocusGroup(1), window, cx);
+                    this.new_file(&NewFile, window, cx);
+                }));
+            }
+            {
+                let (check, unpainted) = (check.clone(), unpainted.clone());
+                steps.push(Box::new(move |this, _, _| {
+                    let strips: Vec<Bounds<Pixels>> = this.minimap_bounds.borrow().values().copied().collect();
+                    if strips.is_empty() {
+                        unpainted.set(unpainted.get() + 1);
+                        println!("selftest minimap NOT PAINTED: no strip in the split window (renders {})", this.renders);
+                        return;
+                    }
+                    let panes = this.pane_bounds.get();
+                    check(
+                        "three columns, two tabs: two strips, none in the empty pane, each inside the panes",
+                        strips.len() == 2
+                            && strips.iter().all(|strip| (strip.size.width.as_f32() - minimap::WIDTH).abs() < 0.5)
+                            && strips.iter().all(|strip| strip.right().as_f32() <= panes.right().as_f32() + 0.5 && strip.left().as_f32() >= panes.left().as_f32()),
+                        format!("{strips:?} in {panes:?}"),
+                    );
+                    // The strips sit at the right edge of the first two columns.
+                    let mut rights: Vec<f32> = strips.iter().map(|strip| strip.right().as_f32() - panes.left().as_f32()).collect();
+                    rights.sort_by(f32::total_cmp);
+                    let third = panes.size.width.as_f32() / 3.0;
+                    check(
+                        "each strip ends at its pane's right edge",
+                        (rights[0] - third).abs() < 2.0 && (rights[1] - 2.0 * third).abs() < 2.0,
+                        format!("right edges {rights:?}, pane width {third}"),
+                    );
+                }));
+            }
+            for mut step in steps {
+                this.update_in(cx, |this, window, cx| step(this, window, cx)).ok();
+                cx.background_executor().timer(step_pause()).await;
+            }
+            println!("selftest minimap: {} failure(s), {} step(s) not painted", failures.get(), unpainted.get());
+            cx.update(|_, cx| cx.quit()).ok();
+        })
+        .detach();
     }
 }
 
 impl Render for Nanosub {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
+        self.minimap_bounds.borrow_mut().clear();
         if let Some(bench) = &mut self.bench {
             let now = Instant::now();
             if let Some(last_frame) = bench.last_frame {
@@ -5957,7 +6452,7 @@ impl Render for Nanosub {
         let this = cx.entity();
         let multi = self.groups.groups().len() > 1;
         let focused_group = self.groups.focused();
-        let editor = Some(self.group_editor(focused_group).unwrap_or_else(|| self.empty_pane(focused_group, cx)));
+        let editor = Some(self.group_editor(focused_group, cx).unwrap_or_else(|| self.empty_pane(focused_group, cx)));
         let tab_bar = (!multi).then(|| self.group_tab_bar(0, cx));
         let panes = multi.then(|| {
             let cells = self.groups.cells();
@@ -5966,7 +6461,7 @@ impl Render for Nanosub {
                 .filter(|cell| cell.group < self.groups.groups().len())
                 .map(|cell| {
                     let group = cell.group;
-                    let content = self.group_editor(group).unwrap_or_else(|| self.empty_pane(group, cx));
+                    let content = self.group_editor(group, cx).unwrap_or_else(|| self.empty_pane(group, cx));
                     let marker = if group == focused_group { cx.theme().accent } else { cx.theme().tab_bar };
                     div()
                         .absolute()
@@ -6353,6 +6848,9 @@ impl Render for Nanosub {
                     if this.pane_drag.take().is_some() {
                         cx.notify();
                     }
+                    if this.minimap_drag.take().is_some() {
+                        cx.notify();
+                    }
                 }
                 if !this.sidebar_resizing || event.pressed_button != Some(MouseButton::Left) {
                     this.sidebar_resizing = false;
@@ -6369,6 +6867,9 @@ impl Render for Nanosub {
                 cx.listener(|this, _, _, cx| {
                     this.sidebar_resizing = false;
                     if this.pane_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    if this.minimap_drag.take().is_some() {
                         cx.notify();
                     }
                 }),
@@ -6749,6 +7250,21 @@ mod tests {
         settings.overlay(&serde_json::json!({"vi_mode": true}), false);
         assert!(settings.vi_mode);
         assert!(COMMANDS.iter().any(|(title, keys, _)| *title == "Preferences: Toggle Vi Mode" && keys.is_empty()), "a palette command with no key");
+    }
+
+    #[core::prelude::v1::test]
+    fn the_minimap_is_off_by_default_and_the_user_settings_turn_it_on() {
+        assert!(!Settings::default().minimap);
+        let defaults: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS_JSON).unwrap();
+        assert_eq!(defaults["minimap"], serde_json::Value::Bool(false), "the default settings file lists it, off");
+        let mut settings = Settings::default();
+        settings.overlay(&serde_json::json!({"minimap": true}), true);
+        assert!(!settings.minimap, "a project cannot change a window setting");
+        settings.overlay(&serde_json::json!({"minimap": 1}), false);
+        assert!(!settings.minimap, "a wrong type is ignored");
+        settings.overlay(&serde_json::json!({"minimap": true}), false);
+        assert!(settings.minimap);
+        assert!(COMMANDS.iter().any(|(title, keys, _)| *title == "View: Toggle Minimap" && keys.is_empty()), "a palette command with no key");
     }
 
     #[core::prelude::v1::test]

@@ -29,7 +29,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Encodings | many, reopen with encoding, default encoding | UTF-8, UTF-16 with BOM | partial |
 | Line endings | indicator, convert, default line ending | indicator only | partial |
 | Status bar | line, column, selections, syntax, indentation, branch | line, column, selection length, git branch, ending, encoding, syntax | partial |
-| Sidebar | folders, git badges, `sidebar_on_right`, resize | read-only tree | partial |
+| Sidebar | folders, git badges, `sidebar_on_right`, resize | tree with git badges, `sidebar_on_right`, drag to resize | partial (read-only: no rename, create, delete) |
 | Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git` only | none |
 | Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | file arguments only | none |
 | Git | status badges, branch name, diff against index or HEAD | branch name, sidebar badges | partial (no diff against git) |

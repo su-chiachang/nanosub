@@ -349,6 +349,8 @@ struct Nanosub {
     distraction_free: bool,
     /// Counts the two-second checks, to run slower work every few of them.
     tick: u32,
+    sidebar_width: f32,
+    sidebar_resizing: bool,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
     recent_paths: Vec<PathBuf>,
     /// `--wait` clients: the files they wait for and the connection to close afterwards.
@@ -1358,6 +1360,8 @@ impl Nanosub {
             branch: None,
             distraction_free: false,
             tick: 0,
+            sidebar_width: 240.0,
+            sidebar_resizing: false,
             recent_paths: Vec::new(),
             waiters: Vec::new(),
             settings: Settings::load(),
@@ -1929,7 +1933,7 @@ impl Nanosub {
                 })
                 .position(|buffer| buffer.editor == active.editor)
         });
-        let session = serde_json::json!({ "active": active, "buffers": buffers });
+        let session = serde_json::json!({ "active": active, "buffers": buffers, "sidebar_width": self.sidebar_width });
         let directory = path.parent().ok_or("bad session path")?;
         std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
         let temporary = path.with_extension("json.tmp");
@@ -1991,6 +1995,9 @@ impl Nanosub {
                     .update(cx, |editor, cx| editor.set_cursor_position(position, window, cx));
             }
             restored_indexes.push((position, before));
+        }
+        if let Some(width) = session["sidebar_width"].as_f64().filter(|width| (120.0..=640.0).contains(width)) {
+            self.sidebar_width = width as f32;
         }
         let wanted = session["active"].as_u64().map(|index| index as usize);
         let target = restored_indexes
@@ -3016,7 +3023,7 @@ impl Render for Nanosub {
             });
             div()
                 .id("sidebar")
-                .w(px(240.0))
+                .w(px(self.sidebar_width))
                 .h_full()
                 .flex_none()
                 .overflow_y_scroll()
@@ -3035,10 +3042,33 @@ impl Render for Nanosub {
                 panel
             }
         });
+        // A thin strip on the edge facing the editor: drag it to change the width.
+        let handle = || {
+            div()
+                .id("sidebar-handle")
+                .w(px(5.0))
+                .h_full()
+                .flex_none()
+                .cursor_col_resize()
+                .hover(|style| style.bg(cx.theme().border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar_resizing = true;
+                        cx.stop_propagation();
+                    }),
+                )
+        };
         let (sidebar_left, sidebar_right) = if on_right {
-            (None, sidebar_panel)
+            (
+                None,
+                sidebar_panel.map(|panel| div().flex().h_full().flex_none().child(handle()).child(panel)),
+            )
         } else {
-            (sidebar_panel, None)
+            (
+                sidebar_panel.map(|panel| div().flex().h_full().flex_none().child(panel).child(handle())),
+                None,
+            )
         };
 
         let palette_overlay = self.palette.as_ref().map(|palette| {
@@ -3111,6 +3141,21 @@ impl Render for Nanosub {
             .relative()
             .flex()
             .flex_col()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if !this.sidebar_resizing || event.pressed_button != Some(MouseButton::Left) {
+                    this.sidebar_resizing = false;
+                    return;
+                }
+                let window_width: f32 = window.bounds().size.width.into();
+                let x: f32 = event.position.x.into();
+                let width = if this.settings.sidebar_on_right { window_width - x } else { x };
+                this.sidebar_width = width.clamp(120.0, 640.0);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.sidebar_resizing = false),
+            )
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::open))

@@ -1,10 +1,14 @@
+mod diff;
 mod highlight;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, TabSize, InputEvent, InputState, Position as CursorPosition,
+    Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent, InputState,
+    OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
+    Position as CursorPosition, TabSize,
 };
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
@@ -36,6 +40,8 @@ actions!(
         ConvertIndentToSpaces,
         ConvertIndentToTabs,
         ReopenWithEncoding,
+        NextChange,
+        PreviousChange,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -271,12 +277,24 @@ impl TypeBench {
     }
 }
 
+/// The change markers of one tab: bars in the gutter and ticks on the scrollbar.
+struct DiffMarks {
+    gutter: GutterDecorationCollection,
+    ruler: OverviewRulerDecorationCollection,
+    /// First line (zero-based) of every changed block, in order, for Next/Previous Change.
+    hunk_lines: Vec<usize>,
+    task: Option<Task<()>>,
+}
+
 struct Buffer {
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
     encoding: Encoding,
     line_ending: &'static str,
     detected_indent: Option<(usize, bool)>,
+    /// The text the file had when it was last read or saved, for change markers.
+    base_text: Option<Arc<str>>,
+    marks: Option<DiffMarks>,
     /// User settings with this file's project settings on top.
     settings: Settings,
     /// What the file looked like on disk when we last read or wrote it.
@@ -365,6 +383,8 @@ enum PaletteCommand {
     ConvertIndentToSpaces,
     ConvertIndentToTabs,
     ReopenWithEncoding,
+    NextChange,
+    PreviousChange,
     Quit,
 }
 
@@ -388,6 +408,8 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Edit: Convert Indentation to Spaces", "", PaletteCommand::ConvertIndentToSpaces),
     ("Edit: Convert Indentation to Tabs", "", PaletteCommand::ConvertIndentToTabs),
     ("File: Reopen with Encoding...", "", PaletteCommand::ReopenWithEncoding),
+    ("View: Next Change", "ctrl-.", PaletteCommand::NextChange),
+    ("View: Previous Change", "ctrl-,", PaletteCommand::PreviousChange),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
@@ -915,6 +937,7 @@ struct Settings {
     sidebar_on_right: bool,
     default_line_ending: &'static str,
     detect_indentation: bool,
+    mini_diff: bool,
 }
 
 impl Default for Settings {
@@ -934,11 +957,12 @@ impl Default for Settings {
             sidebar_on_right: false,
             default_line_ending: "LF",
             detect_indentation: true,
+            mini_diff: true,
         }
     }
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"default_line_ending\": \"lf\"\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"default_line_ending\": \"lf\"\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -989,6 +1013,7 @@ impl Settings {
             ("trim_trailing_white_space_on_save", &mut settings.trim_trailing_white_space_on_save),
             ("ensure_newline_at_eof_on_save", &mut settings.ensure_newline_at_eof_on_save),
             ("detect_indentation", &mut settings.detect_indentation),
+            ("mini_diff", &mut settings.mini_diff),
         ] {
             if let Some(flag) = value[key].as_bool() {
                 *field = flag;
@@ -1286,8 +1311,12 @@ impl Nanosub {
         } else {
             None
         };
+        let track_changes = settings.mini_diff && text.len() <= diff::MAX_DIFF_BYTES;
+        let base_text: Option<Arc<str>> = track_changes.then(|| Arc::from(text.as_str()));
         let editor = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx).language(language);
+            let mut state = EditorState::new(window, cx)
+                .language(language)
+                .gutter_decorations_width(px(4.0));
             if std::env::var_os("NANOSUB_STOCK_HL").is_none() {
                 state.set_highlighter_factory(highlight::factory(), cx);
             }
@@ -1298,18 +1327,30 @@ impl Nanosub {
             &editor,
             window,
             |this, editor, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(index) = this.buffers.iter().position(|buffer| buffer.editor == *editor)
-                    && !this.buffers[index].dirty
-                {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let Some(index) = this.buffers.iter().position(|buffer| buffer.editor == *editor) else {
+                    return;
+                };
+                if !this.buffers[index].dirty {
                     this.buffers[index].dirty = true;
                     if index == this.active {
                         window.set_window_title(&this.buffers[index].window_title());
                     }
                     cx.notify();
                 }
+                this.schedule_diff(index, window, cx);
             },
         );
+        let marks = track_changes.then(|| {
+            editor.update(cx, |state, cx| DiffMarks {
+                gutter: state.create_gutter_decorations_collection(Vec::new(), cx),
+                ruler: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                hunk_lines: Vec::new(),
+                task: None,
+            })
+        });
         settings.apply(&editor, detected_indent, window, cx);
         let observation = cx.observe(&editor, |_, _, cx| cx.notify());
         let untitled_number = if path.is_none() {
@@ -1324,6 +1365,8 @@ impl Nanosub {
             path,
             encoding,
             line_ending,
+            base_text,
+            marks,
             settings,
             stamp: path_stamp,
             conflict: false,
@@ -1609,6 +1652,7 @@ impl Nanosub {
             });
             self.buffers[index].stamp = disk_stamp(&path);
             self.buffers[index].conflict = false;
+            self.set_base_text(index, &text, window, cx);
             self.buffers[index].path = Some(std::fs::canonicalize(&path).unwrap_or(path));
             self.buffers[index].dirty = false;
             if index == self.active {
@@ -1774,6 +1818,11 @@ impl Nanosub {
             self.new_buffer(path, text, encoding, window, cx);
             if self.buffers.len() == before {
                 continue;
+            }
+            if dirty && let Some(path) = self.buffers[before].path.clone()
+                && let Ok((on_disk, _)) = std::fs::read(&path).map_err(|e| e.to_string()).and_then(decode)
+            {
+                self.set_base_text(before, &on_disk, window, cx);
             }
             let buffer = &mut self.buffers[before];
             buffer.dirty = dirty;
@@ -1952,10 +2001,12 @@ impl Nanosub {
             buffer.stamp = Some(now_stamp);
             buffer.encoding = encoding;
             buffer.line_ending = line_ending_label(&text);
+            let reloaded = text.clone();
             editor.update(cx, |editor, cx| {
                 editor.set_value(text, window, cx);
                 editor.set_cursor_position(cursor, window, cx);
             });
+            self.set_base_text(index, &reloaded, window, cx);
             changed = true;
         }
         if changed {
@@ -1996,7 +2047,9 @@ impl Nanosub {
         buffer.line_ending = line_ending_label(&text);
         buffer.stamp = disk_stamp(&path);
         let editor = buffer.editor.clone();
+        let reopened = text.clone();
         editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+        self.set_base_text(self.active, &reopened, window, cx);
         self.activate(self.active, window, cx);
     }
 
@@ -2022,6 +2075,105 @@ impl Nanosub {
             self.buffers[index].settings = settings;
         }
         cx.notify();
+    }
+
+    /// Recomputes the change markers of tab `index` shortly after the last edit.
+    fn schedule_diff(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get_mut(index) else {
+            return;
+        };
+        let (Some(base), Some(marks)) = (buffer.base_text.clone(), buffer.marks.as_mut()) else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        marks.task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let Ok(current) = this.update(cx, |_, cx| editor.read(cx).value().to_string()) else {
+                return;
+            };
+            if current.len() > diff::MAX_DIFF_BYTES {
+                return;
+            }
+            let hunks = cx
+                .background_executor()
+                .spawn(async move { diff::compute_hunks(&base, &current) })
+                .await;
+            this.update(cx, |this, cx| this.apply_hunks(&editor, hunks, cx)).ok();
+        }));
+    }
+
+    fn apply_hunks(&mut self, editor: &Entity<EditorState>, hunks: Vec<diff::Hunk>, cx: &mut Context<Self>) {
+        let Some(marks) = self
+            .buffers
+            .iter_mut()
+            .find(|buffer| buffer.editor == *editor)
+            .and_then(|buffer| buffer.marks.as_mut())
+        else {
+            return;
+        };
+        let color = |kind: diff::Kind| match kind {
+            diff::Kind::Added => hsla(0.36, 0.65, 0.42, 1.0),
+            diff::Kind::Modified => hsla(0.09, 0.9, 0.5, 1.0),
+            diff::Kind::Deleted => hsla(0.0, 0.75, 0.5, 1.0),
+        };
+        marks.hunk_lines = hunks.iter().map(|hunk| hunk.line).collect();
+        marks.gutter.set(
+            hunks
+                .iter()
+                .map(|hunk| GutterDecoration::new(hunk.range.clone()).with_color(color(hunk.kind)))
+                .collect(),
+            cx,
+        );
+        marks.ruler.set(
+            hunks
+                .iter()
+                .filter(|hunk| !hunk.range.is_empty())
+                .map(|hunk| {
+                    OverviewRulerDecoration::new(hunk.range.clone())
+                        .with_lane(OverviewRulerLane::Left)
+                        .with_color(color(hunk.kind))
+                })
+                .collect(),
+            cx,
+        );
+    }
+
+    /// The text on disk is now this: changes are measured from it.
+    fn set_base_text(&mut self, index: usize, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get_mut(index) else {
+            return;
+        };
+        if buffer.marks.is_some() {
+            buffer.base_text = (text.len() <= diff::MAX_DIFF_BYTES).then(|| Arc::from(text));
+            self.schedule_diff(index, window, cx);
+        }
+    }
+
+    fn jump_to_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get(self.active) else {
+            return;
+        };
+        let Some(marks) = buffer.marks.as_ref().filter(|marks| !marks.hunk_lines.is_empty()) else {
+            return;
+        };
+        let current = buffer.editor.read(cx).cursor_position().line as usize;
+        let lines = &marks.hunk_lines;
+        let target = if forward {
+            lines.iter().copied().find(|line| *line > current).unwrap_or(lines[0])
+        } else {
+            lines.iter().rev().copied().find(|line| *line < current).unwrap_or(lines[lines.len() - 1])
+        };
+        buffer.editor.update(cx, |editor, cx| {
+            editor.set_cursor_position(CursorPosition::new(target as u32, 0), window, cx);
+        });
+    }
+
+    fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_change(true, window, cx);
+    }
+
+    fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_change(false, window, cx);
     }
 
     fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -2277,6 +2429,8 @@ impl Nanosub {
                     PaletteCommand::ConvertIndentToSpaces => self.convert_indentation_command(false, window, cx),
                     PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
                     PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
+                    PaletteCommand::NextChange => self.jump_to_change(true, window, cx),
+                    PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
                 }
             }
@@ -2775,6 +2929,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::replace_in_project))
             .on_action(cx.listener(Self::reopen_closed_tab))
+            .on_action(cx.listener(Self::next_change))
+            .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::quit))
             .child(tab_bar)
             .child(
@@ -2988,6 +3144,8 @@ fn main() {
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
             KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
+            KeyBinding::new("ctrl-.", NextChange, None),
+            KeyBinding::new("ctrl-,", PreviousChange, None),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {

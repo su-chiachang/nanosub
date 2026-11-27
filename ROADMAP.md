@@ -55,7 +55,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 4: command line and projects. Command line done, projects not.** `nanosub file:line:col`, single instance over a Unix socket and `-w` are built; the end-to-end check ran without a screenshot (see the README), so the visual result and release on tab close are unchecked. `.nanosub-project` (include/exclude patterns, editor-settings overrides) is built and unit-tested but not tried in the GUI. Still open: multi-folder projects, `-n` new window, `-a` add to the project.
 
-**Phase 5: visual and git-aware UX.** Incremental diff against the saved text (gutter markers, next/previous change, revert hunk), branch name in the status bar from `.git/HEAD`, git status badges in the sidebar through the `git` binary, distraction-free mode, resizable sidebar. Exit: edits show markers; a scratch repo shows badges.
+**Phase 5 (partly done: change markers with next/previous change are built and checked; git branch in the status bar, git badges in the sidebar, distraction-free mode and a resizable sidebar are not): visual and git-aware UX.** Incremental diff against the saved text (gutter markers, next/previous change, revert hunk), branch name in the status bar from `.git/HEAD`, git status badges in the sidebar through the `git` binary, distraction-free mode, resizable sidebar. Exit: edits show markers; a scratch repo shows badges.
 
 **Phase 6: completions and snippets.** Word completion from the open file through gpui-kit's completion provider, then a snippet subset (tab stops, default text, mirrored fields, a few variables). Exit: typing and Tab in a scratch file.
 

@@ -1,3 +1,4 @@
+mod build;
 mod complete;
 mod diff;
 mod highlight;
@@ -44,6 +45,12 @@ actions!(
         NextChange,
         PreviousChange,
         ToggleDistractionFree,
+        RunBuild,
+        ChooseBuild,
+        CancelBuild,
+        NextBuildError,
+        PreviousBuildError,
+        CloseBuildOutput,
         PromptUp,
         PromptDown,
         PromptCancel,
@@ -288,6 +295,21 @@ struct DiffMarks {
     task: Option<Task<()>>,
 }
 
+struct BuildRun {
+    title: String,
+    /// Where relative file names in the output are taken from.
+    base: PathBuf,
+    regex: Option<regex::Regex>,
+    lines: Vec<(String, Option<build::ErrorLocation>)>,
+    /// Indexes into `lines` of the lines that name a location.
+    errors: Vec<usize>,
+    current_error: Option<usize>,
+    running: Option<build::Running>,
+    status: String,
+    scroll: ScrollHandle,
+    _poll: Option<Task<()>>,
+}
+
 struct Buffer {
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
@@ -349,6 +371,7 @@ struct Nanosub {
     distraction_free: bool,
     /// Counts the two-second checks, to run slower work every few of them.
     tick: u32,
+    build: Option<BuildRun>,
     sidebar_width: f32,
     sidebar_resizing: bool,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
@@ -367,6 +390,7 @@ enum PaletteMode {
     Search,
     Replace,
     Encodings,
+    Builds,
 }
 
 #[derive(Clone, Copy)]
@@ -395,6 +419,12 @@ enum PaletteCommand {
     NextChange,
     PreviousChange,
     ToggleDistractionFree,
+    RunBuild,
+    ChooseBuild,
+    CancelBuild,
+    NextBuildError,
+    PreviousBuildError,
+    CloseBuildOutput,
     Quit,
 }
 
@@ -421,6 +451,12 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("View: Next Change", "ctrl-.", PaletteCommand::NextChange),
     ("View: Previous Change", "ctrl-,", PaletteCommand::PreviousChange),
     ("View: Toggle Distraction Free", "ctrl-cmd-shift-f", PaletteCommand::ToggleDistractionFree),
+    ("Build: Run", "cmd-b", PaletteCommand::RunBuild),
+    ("Build: Choose Build System...", "cmd-shift-b", PaletteCommand::ChooseBuild),
+    ("Build: Cancel", "", PaletteCommand::CancelBuild),
+    ("Build: Next Error", "f4", PaletteCommand::NextBuildError),
+    ("Build: Previous Error", "shift-f4", PaletteCommand::PreviousBuildError),
+    ("Build: Close Output", "", PaletteCommand::CloseBuildOutput),
     ("View: Toggle Sidebar", "cmd-k cmd-b", PaletteCommand::ToggleSidebar),
     ("Preferences: Open Settings", "cmd-,", PaletteCommand::OpenSettings),
     ("Quit", "cmd-q", PaletteCommand::Quit),
@@ -431,6 +467,7 @@ enum PaletteTarget {
     Message,
     ApplyReplace,
     Encoding(Encoding),
+    Build(build::BuildSystem, PathBuf),
     Command(PaletteCommand),
 }
 
@@ -764,6 +801,7 @@ fn plan_replace(
 /// `.nanosub-project` at a project's root: `exclude_patterns`, `include_patterns` (file
 /// patterns in Sublime's syntax) and `settings` (editor settings only).
 struct ProjectConfig {
+    build_systems: Vec<build::BuildSystem>,
     exclude: Vec<String>,
     include: Vec<String>,
     settings: serde_json::Value,
@@ -781,6 +819,7 @@ fn load_project_at(root: &Path) -> Option<ProjectConfig> {
             .unwrap_or_default()
     };
     Some(ProjectConfig {
+        build_systems: build::from_project_json(&value),
         exclude: strings("exclude_patterns"),
         include: strings("include_patterns"),
         settings: value["settings"].clone(),
@@ -1360,6 +1399,7 @@ impl Nanosub {
             branch: None,
             distraction_free: false,
             tick: 0,
+            build: None,
             sidebar_width: 240.0,
             sidebar_resizing: false,
             recent_paths: Vec::new(),
@@ -2354,6 +2394,157 @@ impl Nanosub {
         });
     }
 
+    /// The project folder and the build systems available for the active file: the ones in
+    /// `.nanosub-project` first, then those the files in the folder suggest.
+    fn build_systems(&self) -> (PathBuf, Vec<build::BuildSystem>) {
+        let active = self.buffers.get(self.active).and_then(|buffer| buffer.path.as_deref());
+        let root = project_root(active)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let mut systems = load_project_at(&root).map(|config| config.build_systems).unwrap_or_default();
+        systems.extend(build::defaults(&root));
+        (root, systems)
+    }
+
+    fn run_build(&mut self, _: &RunBuild, window: &mut Window, cx: &mut Context<Self>) {
+        let (root, systems) = self.build_systems();
+        match systems.into_iter().next() {
+            Some(system) => self.start_build(system, root, window, cx),
+            None => show_error(
+                window,
+                "No build system here",
+                "Add `build_systems` to a .nanosub-project file in the project folder, or open a folder with a Cargo.toml, Makefile, go.mod or package.json.",
+                cx,
+            ),
+        }
+    }
+
+    fn start_build(&mut self, system: build::BuildSystem, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self.build.as_ref().and_then(|build| build.running.as_ref()) {
+            previous.cancel();
+        }
+        let file = self.buffers.get(self.active).and_then(|buffer| buffer.path.clone());
+        let context = build::Context { file: file.as_deref(), project: &root };
+        let command: Vec<String> = system.command.iter().map(|part| build::expand(part, &context)).collect();
+        let dir = system
+            .working_dir
+            .as_deref()
+            .map_or_else(|| root.clone(), |dir| PathBuf::from(build::expand(dir, &context)));
+        let regex = system.file_regex.as_deref().and_then(|pattern| regex::Regex::new(pattern).ok());
+        let running = build::spawn(&command, system.shell, &dir);
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let Ok(finished) = this.update(cx, |this, cx| this.drain_build(cx)) else {
+                    return;
+                };
+                if finished {
+                    return;
+                }
+            }
+        });
+        self.build = Some(BuildRun {
+            title: format!("{}: {}", system.name, command.join(" ")),
+            base: dir,
+            regex,
+            lines: Vec::new(),
+            errors: Vec::new(),
+            current_error: None,
+            running: Some(running),
+            status: "Running...".to_owned(),
+            scroll: ScrollHandle::new(),
+            _poll: Some(poll),
+        });
+        cx.notify();
+    }
+
+    /// Moves new output into the panel. True once the build has ended and nothing is left.
+    fn drain_build(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(build) = self.build.as_mut() else {
+            return true;
+        };
+        let Some(running) = build.running.as_ref() else {
+            return true;
+        };
+        let mut done = false;
+        for _ in 0..5000 {
+            match running.events.try_recv() {
+                Ok(build::Event::Line(line)) => {
+                    let location = build
+                        .regex
+                        .as_ref()
+                        .and_then(|regex| build::parse_error(regex, &line, &build.base));
+                    if location.is_some() {
+                        build.errors.push(build.lines.len());
+                    }
+                    build.lines.push((line, location));
+                }
+                Ok(build::Event::Done(text)) => {
+                    build.status = text;
+                    done = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        if done {
+            build.running = None;
+        }
+        build.scroll.scroll_to_bottom();
+        cx.notify();
+        done
+    }
+
+    fn cancel_build(&mut self, _: &CancelBuild, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(running) = self.build.as_ref().and_then(|build| build.running.as_ref()) {
+            running.cancel();
+        }
+    }
+
+    fn close_build_output(&mut self, _: &CloseBuildOutput, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(running) = self.build.as_ref().and_then(|build| build.running.as_ref()) {
+            running.cancel();
+        }
+        self.build = None;
+        cx.notify();
+    }
+
+    fn next_build_error(&mut self, _: &NextBuildError, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_build_error(true, window, cx);
+    }
+
+    fn previous_build_error(&mut self, _: &PreviousBuildError, window: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_build_error(false, window, cx);
+    }
+
+    fn jump_to_build_error(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(build) = self.build.as_mut().filter(|build| !build.errors.is_empty()) else {
+            return;
+        };
+        let count = build.errors.len();
+        let next = match (build.current_error, forward) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(at), true) => (at + 1) % count,
+            (Some(at), false) => (at + count - 1) % count,
+        };
+        build.current_error = Some(next);
+        let line = build.errors[next];
+        let location = build.lines[line].1.clone();
+        cx.notify();
+        if let Some(location) = location {
+            self.open_requests(
+                vec![OpenRequest { path: location.file, line: Some(location.line), column: location.column }],
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn choose_build(&mut self, _: &ChooseBuild, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(PaletteMode::Builds, window, cx);
+    }
+
     fn toggle_distraction_free(&mut self, _: &ToggleDistractionFree, _: &mut Window, cx: &mut Context<Self>) {
         self.distraction_free = !self.distraction_free;
         cx.notify();
@@ -2403,7 +2594,7 @@ impl Nanosub {
             .get(self.active)
             .and_then(|buffer| buffer.path.as_deref());
         let (root, files) = match mode {
-            PaletteMode::Commands | PaletteMode::Encodings => (None, Vec::new()),
+            PaletteMode::Commands | PaletteMode::Encodings | PaletteMode::Builds => (None, Vec::new()),
             _ => match project_root(active_file) {
                 Some(root) => {
                     let mut files = project_files(&root);
@@ -2447,12 +2638,24 @@ impl Nanosub {
                     target: PaletteTarget::Encoding(*encoding),
                 })
                 .collect(),
+            PaletteMode::Builds => {
+                let (root, systems) = self.build_systems();
+                systems
+                    .into_iter()
+                    .map(|system| PaletteItem {
+                        label: system.name.clone(),
+                        hint: system.command.join(" "),
+                        target: PaletteTarget::Build(system, root.clone()),
+                    })
+                    .collect()
+            }
             PaletteMode::Search | PaletteMode::Replace => Vec::new(),
         };
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
             PaletteMode::Commands => "Run command",
             PaletteMode::Encodings => "Reopen the file with encoding",
+            PaletteMode::Builds => "Run a build system",
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
         };
@@ -2588,6 +2791,10 @@ impl Nanosub {
                 }
             }
             Some(PaletteTarget::Message) => self.activate(self.active, window, cx),
+            Some(PaletteTarget::Build(system, root)) => {
+                self.activate(self.active, window, cx);
+                self.start_build(system.clone(), root.clone(), window, cx);
+            }
             Some(PaletteTarget::Encoding(encoding)) => {
                 self.activate(self.active, window, cx);
                 self.reopen_with_encoding(*encoding, window, cx);
@@ -2621,6 +2828,12 @@ impl Nanosub {
                     PaletteCommand::ConvertIndentToTabs => self.convert_indentation_command(true, window, cx),
                     PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
                     PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
+                    PaletteCommand::RunBuild => self.run_build(&RunBuild, window, cx),
+                    PaletteCommand::ChooseBuild => self.open_palette(PaletteMode::Builds, window, cx),
+                    PaletteCommand::CancelBuild => self.cancel_build(&CancelBuild, window, cx),
+                    PaletteCommand::NextBuildError => self.jump_to_build_error(true, window, cx),
+                    PaletteCommand::PreviousBuildError => self.jump_to_build_error(false, window, cx),
+                    PaletteCommand::CloseBuildOutput => self.close_build_output(&CloseBuildOutput, window, cx),
                     PaletteCommand::NextChange => self.jump_to_change(true, window, cx),
                     PaletteCommand::PreviousChange => self.jump_to_change(false, window, cx),
                     PaletteCommand::Quit => self.quit(&Quit, window, cx),
@@ -2950,6 +3163,98 @@ impl Render for Nanosub {
                 .child(right)
         });
 
+        let build_panel = self.build.as_ref().filter(|_| !distraction_free).map(|build| {
+            let rows = build.lines.iter().enumerate().map(|(index, (line, location))| {
+                let this = this.clone();
+                let is_current = build.current_error.is_some_and(|at| build.errors[at] == index);
+                let row = div()
+                    .id(("build-line", index))
+                    .px(px(10.0))
+                    .whitespace_nowrap()
+                    .when(is_current, |row| row.bg(cx.theme().border))
+                    .child(if line.is_empty() { " ".to_owned() } else { line.clone() });
+                match location.clone() {
+                    Some(location) => row
+                        .text_color(hsla(0.58, 0.8, 0.4, 1.0))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            let location = location.clone();
+                            this.update(cx, |this, cx| {
+                                if let Some(build) = this.build.as_mut() {
+                                    build.current_error = build.errors.iter().position(|at| *at == index);
+                                }
+                                this.open_requests(
+                                    vec![OpenRequest {
+                                        path: location.file,
+                                        line: Some(location.line),
+                                        column: location.column,
+                                    }],
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                    None => row,
+                }
+            });
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .h(px(220.0))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_between()
+                        .items_center()
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .bg(cx.theme().tab_bar)
+                        .text_size(px(12.0))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(build.title.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(12.0))
+                                .child(build.status.clone())
+                                .child(
+                                    div()
+                                        .id("close-build")
+                                        .cursor_pointer()
+                                        .child("\u{00d7}")
+                                        .on_click({
+                                            let this = this.clone();
+                                            move |_, _, cx| {
+                                                this.update(cx, |this, cx| {
+                                                    if let Some(running) = this.build.as_ref().and_then(|build| build.running.as_ref()) {
+                                                        running.cancel();
+                                                    }
+                                                    this.build = None;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("build-output")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&build.scroll)
+                        .text_size(px(12.0))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .children(rows),
+                )
+        });
+
         let goto_overlay = self.goto.as_ref().map(|goto| {
             div()
                 .absolute()
@@ -3174,6 +3479,12 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::replace_in_project))
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::toggle_distraction_free))
+            .on_action(cx.listener(Self::run_build))
+            .on_action(cx.listener(Self::choose_build))
+            .on_action(cx.listener(Self::cancel_build))
+            .on_action(cx.listener(Self::next_build_error))
+            .on_action(cx.listener(Self::previous_build_error))
+            .on_action(cx.listener(Self::close_build_output))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::quit))
@@ -3194,6 +3505,7 @@ impl Render for Nanosub {
                     })
                     .children(sidebar_right.filter(|_| !distraction_free)),
             )
+            .children(build_panel)
             .children(status_bar.filter(|_| !distraction_free))
             .children(goto_overlay)
             .children(palette_overlay)
@@ -3397,6 +3709,10 @@ fn main() {
             KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
             KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),
+            KeyBinding::new("cmd-b", RunBuild, None),
+            KeyBinding::new("cmd-shift-b", ChooseBuild, None),
+            KeyBinding::new("f4", NextBuildError, None),
+            KeyBinding::new("shift-f4", PreviousBuildError, None),
             KeyBinding::new("ctrl-.", NextChange, None),
             KeyBinding::new("ctrl-,", PreviousChange, None),
             KeyBinding::new("cmd-q", Quit, None),

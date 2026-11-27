@@ -21,6 +21,8 @@ What it is now: a multi-tab editor with a command palette, fuzzy file open, proj
 | cmd-shift-h | Replace in project (`find => replacement`, preview first) |
 | cmd-shift-f | Find in project (text, or `re:` regex; add `case:` and `word:`; up to 200 matches; Enter opens the match at its line) |
 | cmd-k cmd-b | Toggle the sidebar file tree |
+| cmd-b, cmd-shift-b | Run the first build system, choose one (see Build systems) |
+| f4, shift-f4 | Jump to the next, previous error in the build output |
 | ctrl-cmd-shift-f | Toggle distraction-free mode (only a centred column of text) |
 | ctrl-. , ctrl-, | Jump to the next, previous changed block (see Change markers) |
 | cmd-shift-t | Reopen the most recently closed tab |
@@ -228,3 +230,7 @@ While you type, a popup offers the words of the document that continue what is t
 ## Resizable sidebar
 
 Drag the thin strip on the sidebar's inner edge to change its width (120 to 640 px, default 240); the strip highlights on hover and the width is kept in the session file and restored on the next start. Checked with real input: dragging from the edge to the right made the sidebar about twice as wide. Not checked: dragging with the sidebar on the right (`sidebar_on_right`), and the width restoring after a restart.
+
+## Build systems
+
+`cmd-b` runs the first build system of the project (or reports that there is none), `cmd-shift-b` (Build: Choose Build System) lists them. Output (standard output and standard error together) streams into a 220 px panel at the bottom, which follows new output; lines that name `file:line:column` are blue, click one or press `f4` / `shift-f4` to jump to it (the current error is highlighted), and the panel header shows `[Finished in 1.0 s, exit code 1]`, `[Cancelled ...]` or `[Could not start]`; the x closes it and Build: Cancel stops a running command. Build systems come from `build_systems` in `.nanosub-project` (each with `name`, `cmd` as a list or `shell_cmd` as one string for `/bin/sh -c`, `working_dir`, and `file_regex` with groups for file, line and optional column), then from the files in the project folder: `Cargo.toml` gives Cargo build, test and release build (with rustc's `-->` locations), a `Makefile` gives Make, `go.mod` Go build and test, `package.json` npm run build. The variables `$file`, `$file_path`, `$file_name`, `$file_base_name`, `$file_extension`, `$folder`, `$project` and `$project_path` are expanded in commands and the working directory (`\$` is a literal dollar sign). Checked: 8 unit tests (settings, variables, defaults, error parsing for rustc and gcc style lines, real commands for output order, exit codes, the working directory, a missing program, cancelling, invalid UTF-8 and CRLF), and with real input on a demo project: `cmd-b` showed the streamed output and exit code, `f4` went to line 3 column 6 and then line 7 column 1, and clicking an error line jumped to it. Not done: saving modified files before a build, a variant list per system, an `$` environment table, interactive input, building from the palette with an argument, kill of a command's child processes (only the direct process is stopped), and scrolling the panel horizontally.

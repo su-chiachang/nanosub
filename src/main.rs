@@ -442,7 +442,8 @@ struct Nanosub {
     buffers: Vec<Buffer>,
     groups: layout::Groups,
     next_buffer_id: u64,
-    /// Focused when the focused group is empty, so the window's key bindings still work.
+    /// Focused when the focused group is empty, so the window's key bindings still work; it is
+    /// tracked by that group's empty pane (see `empty_pane`).
     focus_handle: FocusHandle,
     next_untitled_number: usize,
     bench: Option<ScrollBench>,
@@ -3808,6 +3809,11 @@ impl Nanosub {
             .collect();
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(step_pause()).await;
+            if restore && std::env::var_os("NANOSUB_SESSION_FILE").is_none() {
+                println!("selftest groups: restore needs NANOSUB_SESSION_FILE (the real session is never read)");
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
             if restore {
                 this.update_in(cx, |this, window, cx| {
                     // A normal start restores into a window that has no tabs yet.
@@ -4162,6 +4168,23 @@ impl Nanosub {
         }
     }
 
+    /// What an empty pane shows. The focused one holds the window's focus handle, so key
+    /// bindings still reach the window. Only that element tracks the handle: gpui moves the
+    /// focus to a tracking element on every click inside it, so tracking it on the root would
+    /// take the keyboard away from the editor whenever the sidebar or a status bar is clicked.
+    fn empty_pane(&self, group: usize, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .text_color(cx.theme().muted_foreground)
+            .when(group == self.groups.focused(), |pane| pane.track_focus(&self.focus_handle))
+            .child(format!("Group {}: no tabs", group + 1))
+            .into_any_element()
+    }
+
     /// The editor (or large-file viewer) of pane `group`'s active tab; None for an empty pane.
     fn group_editor(&self, group: usize) -> Option<AnyElement> {
         let id = self.groups.groups().get(group)?.active?;
@@ -4247,7 +4270,7 @@ impl Render for Nanosub {
         let this = cx.entity();
         let multi = self.groups.groups().len() > 1;
         let focused_group = self.groups.focused();
-        let editor = self.group_editor(focused_group);
+        let editor = Some(self.group_editor(focused_group).unwrap_or_else(|| self.empty_pane(focused_group, cx)));
         let tab_bar = (!multi).then(|| self.group_tab_bar(0, cx));
         let panes = multi.then(|| {
             let cells = self.groups.layout().cells();
@@ -4256,17 +4279,7 @@ impl Render for Nanosub {
                 .filter(|cell| cell.group < self.groups.groups().len())
                 .map(|cell| {
                     let group = cell.group;
-                    let content = self.group_editor(group).unwrap_or_else(|| {
-                        div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.0))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("Group {}: no tabs", group + 1))
-                            .into_any_element()
-                    });
+                    let content = self.group_editor(group).unwrap_or_else(|| self.empty_pane(group, cx));
                     let marker = if group == focused_group { cx.theme().accent } else { cx.theme().tab_bar };
                     div()
                         .absolute()
@@ -4689,7 +4702,6 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::open_in_editor_anyway))
             .on_action(cx.listener(Self::quit))
-            .track_focus(&self.focus_handle)
             .children(tab_bar.filter(|_| !distraction_free))
             .child(
                 div()

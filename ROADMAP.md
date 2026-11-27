@@ -43,7 +43,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Spell checking | Hunspell | none | none |
 | Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light, dark, and a theme-set JSON file (`theme_file`) | partial (Sublime's own formats are not read) |
 | Plugin API | Python plugins in a bundled host, many events and APIs | out-of-process plugins in any language over JSON-RPC on stdin/stdout: palette commands (bindable in `keymap.json`), `on_save` and `on_load`, get and replace text, selection, messages; lazy start, timeouts, restart limit | partial (two events, edits only inside a command, no panels; unit- and self-tested, not seen on screen) |
-| Minimap | yes | no | **skip** |
+| Minimap | yes | strip at the right of each editor pane, visible-range box, click and drag to scroll, buckets above 20,000 lines; `minimap` setting (default off), View: Toggle Minimap | partial (no syntax colours, no hover box; unit- and self-tested, not seen on screen) |
 
 ## Implementation phases
 
@@ -63,7 +63,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 7: decide with the user before starting.** Symbol index and Goto Definition (per-language extraction), build systems (run a command, `file_regex`, output panel), Vintage-style modal editing (a first subset built, see the README's Vi mode section), split panes (built, see the README's Split panes section) and tab multi-select, spell checking, a colour-scheme file format. Each is a subsystem; cost and value should be weighed once phases 1 to 6 are in.
 
-**Never (for this prototype):** an in-process Python plugin host and Sublime's Python API (a small out-of-process plugin protocol was built instead, see the README's Plugins section), Sublime Merge links, minimap, tab drag reorder unless gpui-kit adds it.
+**Never (for this prototype):** an in-process Python plugin host and Sublime's Python API (a small out-of-process plugin protocol was built instead, see the README's Plugins section), Sublime Merge links, tab drag reorder unless gpui-kit adds it.
 
 ## Performance and measurement plan
 

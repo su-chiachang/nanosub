@@ -191,3 +191,19 @@ A `.nanosub-project` file (JSON) at the root of a project (found by walking up f
 ## Change markers (Sublime's mini diff)
 
 A thin bar in the gutter and a tick on the scrollbar mark lines that differ from the text the file had when nanosub last read or saved it: green for added lines, orange for changed lines, a small red mark where lines were deleted. The comparison is a line diff (`similar`), run on a background thread 200 ms after the last edit; saving, reloading a changed file, Reopen with Encoding and restoring a session (the unsaved tab is compared with the file on disk) reset the baseline. No markers are kept for files over 5 MB (the baseline would double the memory). `ctrl-.` and `ctrl-,` (also in the command palette as View: Next Change and Previous Change) jump between changed blocks. Checked with real input: edits showed orange bars, cmd-s cleared them, an appended line showed green, a deleted line showed red, and `ctrl-.` moved from line 1 to line 5 and then line 9. 6 unit tests cover the diff (added, changed, deleted, a last line without a newline, CRLF). Not done: diff against git (HEAD or the index), showing a hunk inline, reverting a hunk. Not checked: what the markers look like in the dark theme, and on very large files.
+
+## Against Sublime Text on sqlite3.c
+
+Baseline: the Sublime Text 4 that was already running on this machine, with `sqlite3.c` (271,131 lines, 9.6 MB; a copy opened with `subl`). This is a live session, not a fresh start (it already had another copy of the file open and the Python plugin host running), and I can only click and take screenshots in it, so some things could not be measured.
+
+| | Sublime Text | nanosub (this build) |
+|---|---|---|
+| file open, first screen drawn and coloured | roughly 2 to 4 s after `subl` returned (screenshot polling, coarse; includes handing the file to the running app) | window with the file about 0.4 s from a fresh process; the top of the file coloured about 3 s after launch |
+| colour right after jumping to line 270,000 | immediate (the view scrolls there with an animation, about 1 to 2 s) | immediate, but approximate until the first parse reaches that place (about 13 s after open) |
+| memory the file adds | main process 119 to 173 MB (+54 MB); closing the tab did not give it back, and opening the same file again added nothing | RSS about 212 to 260 MB against 98 MB for a tiny file, so +115 to +160 MB, about 2 to 3 times more |
+| whole-file syntax parse | not observable: colour was right everywhere I looked | 12.9 s on a background thread (26.9 s before the build change) |
+| typing latency in a 270k-line file | not measured (no way to time keystrokes in it) | insert 2.5 to 3.0 ms, frame interval 8.33 ms (120 Hz), worst frame 17 ms |
+| scrolling | smooth; not measured numerically | median frame 8.33 ms, p99 8.4 ms, worst 84 ms |
+| minimap | yes | none |
+
+So on this file nanosub opens it faster and keeps typing at full frame rate, but uses 2 to 3 times the memory and takes 13 s to finish colouring where Sublime colours everything at once. Sublime's parser is clearly much faster than syntect here; the parallel first parse described above would close part of that gap. Sublime's own scroll and typing latency are still unmeasured, so those rows are a gap, not a win.

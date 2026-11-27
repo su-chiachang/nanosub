@@ -124,3 +124,7 @@ Verified on a scratch project with real input and a byte comparison afterwards: 
 ## Phase 1 items built so far
 
 Checked by bytes through the self-test save path (`bench` fixtures in a scratch folder): with `trim_trailing_white_space_on_save` and `ensure_newline_at_eof_on_save` on, `x  \ny\t\n` became `x\ny\n`, a CRLF file without a final newline got `\r\n` added and lost its trailing spaces, a file without a newline got `\n`, an empty file stayed empty. The buffer is rewritten to match (`set_value` does not emit a change event, which I checked, so the tab is not marked unsaved) and the cursor position is restored; undo history after such a save was not checked. `sidebar_on_right` and `cmd-shift-t` (reopen the last closed file, skipping files that are open again or gone) were checked with real input. `hot_exit` false and the 30-second session autosave were not run.
+
+## Line endings when you type
+
+Found with real input and fixed: pressing Enter in a CRLF file inserted a bare `\n`, so saving gave `line one\nNEW\r\nline two...` (mixed endings, no warning). Now a file that was consistently CRLF when opened has every bare `\n` turned into `\r\n` on save (so typed and pasted line breaks match), and the buffer is rewritten to match. Checked with real input and a byte comparison: Enter plus typing in a CRLF file saved as `line one\r\nNEW\r\nline two\r\nline three\r\n`, and in an LF file as `a\nZ\nb\n`. Files that were Mixed or CR-only when opened are not normalized, and there is still no command to convert a file's line endings.

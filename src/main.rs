@@ -1041,6 +1041,16 @@ impl Nanosub {
                 .is_some_and(|buffer| buffer.line_ending == "CRLF");
             text.push_str(if crlf { "\r\n" } else { "\n" });
         }
+        // The editor inserts a bare "\n" on Enter and on paste, so a CRLF file would end up with
+        // mixed endings. Files that were consistently CRLF when opened stay consistently CRLF.
+        let was_crlf = self
+            .buffers
+            .iter()
+            .find(|buffer| buffer.editor == editor)
+            .is_some_and(|buffer| buffer.line_ending == "CRLF");
+        if was_crlf {
+            text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
         if text != original {
             // set_value does not emit a Change event, so this does not mark the tab dirty.
             let cursor = editor.read(cx).cursor_position();

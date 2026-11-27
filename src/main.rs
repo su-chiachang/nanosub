@@ -151,12 +151,23 @@ fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
     }
 }
 
+type DiskStamp = Option<(std::time::SystemTime, u64)>;
+
+fn disk_stamp(path: &Path) -> DiskStamp {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
 struct Buffer {
     editor: Entity<EditorState>,
     path: Option<PathBuf>,
     encoding: Encoding,
     line_ending: &'static str,
     detected_indent: Option<(usize, bool)>,
+    /// What the file looked like on disk when we last read or wrote it.
+    stamp: DiskStamp,
+    /// The file changed on disk while this tab had unsaved changes.
+    conflict: bool,
     untitled_number: usize,
     dirty: bool,
     _subscription: Subscription,
@@ -179,6 +190,7 @@ impl Buffer {
                 .unwrap_or_else(|| path.display().to_string()),
             None => format!("untitled {}", self.untitled_number),
         };
+        let name = if self.conflict { format!("{name} \u{26a0}") } else { name };
         if self.dirty {
             format!("{name} \u{25cf}")
         } else {
@@ -964,6 +976,20 @@ impl Nanosub {
             })
             .detach();
         }
+        if std::env::var_os("NANOSUB_BENCH_SCROLL").is_none() {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    if this
+                        .update_in(cx, |this, window, cx| this.check_external_changes(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         this.open_paths(paths, window, cx);
         if this.buffers.is_empty() {
             this.new_buffer(None, String::new(), Encoding::Utf8, window, cx);
@@ -986,6 +1012,7 @@ impl Nanosub {
             .as_deref()
             .map(language_for)
             .unwrap_or_else(|| "plaintext".to_owned());
+        let path_stamp = path.as_deref().and_then(|path| disk_stamp(path));
         let line_ending = if text.is_empty() {
             self.settings.default_line_ending
         } else {
@@ -1031,6 +1058,8 @@ impl Nanosub {
             path,
             encoding,
             line_ending,
+            stamp: path_stamp,
+            conflict: false,
             detected_indent,
             untitled_number,
             dirty: false,
@@ -1148,7 +1177,44 @@ impl Nanosub {
         }
     }
 
+    /// Saves, but first asks when the file on disk changed since we read it, so a newer
+    /// version made elsewhere is never replaced without a decision.
     fn write_buffer(
+        &mut self,
+        editor: Entity<EditorState>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stale = self
+            .buffers
+            .iter()
+            .find(|buffer| buffer.editor == editor)
+            .is_some_and(|buffer| buffer.path.as_deref() == Some(path.as_path()) && disk_stamp(&path) != buffer.stamp);
+        if !stale {
+            self.write_buffer_now(editor, path, window, cx);
+            return;
+        }
+        let message = format!("{} changed on disk", path.display());
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some("Saving now replaces the newer version on disk with this tab's text."),
+            &["Overwrite", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if receiver.await == Ok(0) {
+                this.update_in(cx, |this, window, cx| {
+                    this.write_buffer_now(editor, path, window, cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn write_buffer_now(
         &mut self,
         editor: Entity<EditorState>,
         path: PathBuf,
@@ -1228,6 +1294,8 @@ impl Nanosub {
                     editor.set_highlighter(language, cx);
                 }
             });
+            self.buffers[index].stamp = disk_stamp(&path);
+            self.buffers[index].conflict = false;
             self.buffers[index].path = Some(std::fs::canonicalize(&path).unwrap_or(path));
             self.buffers[index].dirty = false;
             if index == self.active {
@@ -1534,6 +1602,54 @@ impl Nanosub {
             });
         }
         self.activate(self.active, window, cx);
+    }
+
+    /// Called every two seconds. A clean tab whose file changed is reloaded; a tab with unsaved
+    /// changes is marked instead and asks before it saves over the newer file.
+    fn check_external_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for index in 0..self.buffers.len() {
+            let Some(path) = self.buffers[index].path.clone() else {
+                continue;
+            };
+            let now = disk_stamp(&path);
+            if now == self.buffers[index].stamp {
+                continue;
+            }
+            if self.buffers[index].dirty {
+                if now.is_some() && !self.buffers[index].conflict {
+                    self.buffers[index].conflict = true;
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(now_stamp) = now else {
+                // Deleted while clean: keep the tab, remember that it is gone.
+                self.buffers[index].stamp = None;
+                continue;
+            };
+            let Ok((text, encoding)) = std::fs::read(&path).map_err(|e| e.to_string()).and_then(decode) else {
+                self.buffers[index].stamp = Some(now_stamp);
+                continue;
+            };
+            let editor = self.buffers[index].editor.clone();
+            let cursor = editor.read(cx).cursor_position();
+            let buffer = &mut self.buffers[index];
+            buffer.stamp = Some(now_stamp);
+            buffer.encoding = encoding;
+            buffer.line_ending = line_ending_label(&text);
+            editor.update(cx, |editor, cx| {
+                editor.set_value(text, window, cx);
+                editor.set_cursor_position(cursor, window, cx);
+            });
+            changed = true;
+        }
+        if changed {
+            if let Some(buffer) = self.buffers.get(self.active) {
+                window.set_window_title(&buffer.window_title());
+            }
+            cx.notify();
+        }
     }
 
     fn reopen_closed_tab(&mut self, _: &ReopenClosedTab, window: &mut Window, cx: &mut Context<Self>) {

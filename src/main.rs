@@ -493,7 +493,8 @@ struct Nanosub {
     plugins: Vec<plugin::Host>,
     /// Every plugin command: plugin index, command index, palette title.
     plugin_commands: Vec<(usize, usize, String)>,
-    /// A task polls the plugin processes while any of them runs.
+    /// A task polls the plugin processes while any of them runs (every 10 ms while busy,
+    /// every 100 ms when idle).
     plugin_polling: bool,
     /// A short message in the status bar (plugin messages and plugin errors), and when it
     /// was set; it disappears after `NOTICE_SECONDS`.
@@ -4941,15 +4942,23 @@ impl Nanosub {
         }
         self.plugin_polling = true;
         cx.spawn_in(window, async move |this, cx| {
+            // Every 10 ms while a command runs or messages came in during the last second,
+            // otherwise every 100 ms (an idle plugin only hears about events).
+            let mut last_busy = Instant::now();
             loop {
-                cx.background_executor().timer(Duration::from_millis(10)).await;
-                let keep = this
+                let fast = last_busy.elapsed() < Duration::from_secs(1);
+                cx.background_executor().timer(Duration::from_millis(if fast { 10 } else { 100 })).await;
+                let (keep, busy) = this
                     .update_in(cx, |this, window, cx| {
-                        let keep = this.pump_plugins(window, cx);
+                        let busy = this.pump_plugins(window, cx);
+                        let keep = this.plugins.iter().any(plugin::Host::is_running);
                         this.plugin_polling = keep;
-                        keep
+                        (keep, busy)
                     })
-                    .unwrap_or(false);
+                    .unwrap_or((false, false));
+                if busy {
+                    last_busy = Instant::now();
+                }
                 if !keep {
                     break;
                 }
@@ -4958,11 +4967,14 @@ impl Nanosub {
         .detach();
     }
 
-    /// Handles what the plugins sent since the last poll. True while any plugin runs.
+    /// Handles what the plugins sent since the last poll. True if anything arrived or a
+    /// command is in flight.
     fn pump_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
+        let mut busy = self.plugins.iter().any(|host| host.command.is_some());
         for index in 0..self.plugins.len() {
             for output in self.plugins[index].poll(now) {
+                busy = true;
                 match output {
                     plugin::Output::Call { id, method, params } => {
                         let outcome = self.plugin_call(index, &method, &params, window, cx);
@@ -4978,7 +4990,7 @@ impl Nanosub {
                 }
             }
         }
-        self.plugins.iter().any(plugin::Host::is_running)
+        busy
     }
 
     /// Carries out one editor call of plugin `index`. Only `show_message` works at any time;

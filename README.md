@@ -36,7 +36,7 @@ What it is now: a multi-tab editor with a command palette, fuzzy file open, proj
 | cmd-, | Open the settings file |
 | cmd-q | Quit (the session is saved, so it does not ask) |
 
-A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). `cmd-alt-up` and `cmd-alt-down` add a cursor above or below. A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder tabs (gpui-kit's `Tab` has no drag support), a minimap, snippets, regex in the file-level find bar, multiple windows, plugins, and Sublime's own `.sublime-color-scheme` files. Saving under a new extension re-applies syntax highlighting (compiles; not exercised). Escape closing a prompt, cmd-q and `--wait` being released by closing the tab (rather than quitting) have never been checked with real input, because the test tool cannot send Escape or cmd-q.
+A dot after a tab title means unsaved changes. Quitting or closing the window saves the session (every tab, unsaved and untitled text in full, cursor positions, the active tab) to `~/Library/Application Support/nanosub/session.json` and the next start restores it, then opens any files given on the command line; it is also written every 30 seconds. Only if the session file cannot be written does quitting fall back to asking about unsaved tabs. Files that cannot be read or written show an error dialog. Each tab has a close button (an unsaved tab asks first). `cmd-alt-up` and `cmd-alt-down` add a cursor above or below. A status bar shows line and column (with the selection length), line ending, encoding and syntax. In the palettes, up and down (or ctrl-p and ctrl-n) move the selection, Enter accepts, Escape or clicking away closes. Not there yet: drag to reorder tabs (gpui-kit's `Tab` has no drag support), a minimap, snippets, regex in the file-level find bar, multiple windows, and Sublime's own `.sublime-color-scheme` files. Saving under a new extension re-applies syntax highlighting (compiles; not exercised). Escape closing a prompt, cmd-q and `--wait` being released by closing the tab (rather than quitting) have never been checked with real input, because the test tool cannot send Escape or cmd-q.
 
 ```
 cargo build --release
@@ -120,7 +120,7 @@ Same machine, screen unlocked, release build with tabs, status bar, session rest
 
 ## What is still missing compared with Sublime Text
 
-Multiple selections and column select, block and per-language folding controls beyond what gpui-kit's editor offers, a minimap, multiple windows, snippets and completion, regex find and replace across files, build systems, a plugin API and themes. This prototype only claims the features listed in the sections above, and several of those were checked only partly (see each section's "not verified" notes).
+Multiple selections and column select, block and per-language folding controls beyond what gpui-kit's editor offers, a minimap, multiple windows, snippets and completion, regex find and replace across files, build systems and themes (a plugin API now exists: see Plugins). This prototype only claims the features listed in the sections above, and several of those were checked only partly (see each section's "not verified" notes).
 
 ## Already in gpui-kit's editor
 
@@ -453,3 +453,218 @@ Limits:
 - **Modes and cursors:** modes are per tab, so switching tabs keeps each tab's mode. Cursors added with alt-click are not detected.
 
 Re-run after the merge into `main`: 161 unit tests pass, `NANOSUB_SELFTEST_VI` finished with 0 failures (exit 0) and the split-pane self-test still had 0 failures. No key was pressed on a real keyboard and nothing was looked at on screen (the screen was locked), so the caret, the status text, the visual selection, the physical Escape key and typing under an input method such as Zhuyin remain unchecked. Turn it on with `"vi_mode": true` or `Preferences: Toggle Vi Mode` and look before relying on it.
+
+## Plugins
+
+nanosub's counterpart of Sublime Text's Python plugins, but out of process and in any language: a plugin is a program that nanosub starts and talks to over the program's standard input and output, one JSON-RPC 2.0 message per line (a much smaller cousin of LSP). Nothing happens unless the plugins folder has plugins in it. The pure parts are in `src/plugin.rs` (no gpui): the manifest, line framing, message parsing, request matching with timeouts, the checks on every editor call, and the per-plugin state machine (lazy start, restarts, the command in flight). The glue is in `main.rs`.
+
+**Safety.** A plugin is an ordinary program that runs with your user account's privileges, exactly like a command you type in a shell. It can read and write any of your files, start other programs and use the network, whatever nanosub's API allows. Install only plugins you trust. What nanosub itself guarantees:
+
+- Plugins are loaded only from your plugins folder. Nothing in an opened project (including `.nanosub-project`) can add or start one.
+- The API has no call that writes a file or runs a command. A plugin's edits go into the buffer like typing, and you save as usual.
+- The API refuses to read or edit a tab shown in the read-only large-file viewer.
+- A plugin that sends broken or oversized messages, hangs or crashes cannot crash or freeze nanosub. The self-test below checks each of these.
+
+### Installing a plugin
+
+Each plugin is a folder `~/Library/Application Support/nanosub/plugins/<folder>/` with a `plugin.json` (`NANOSUB_PLUGINS_DIR` points nanosub at another plugins folder):
+
+```json
+{
+  "name": "Word Count",
+  "command": ["python3", "word_count.py"],
+  "commands": [{"id": "count", "title": "Count Words"}],
+  "events": ["on_save", "on_load"],
+  "timeout_ms": 10000
+}
+```
+
+- `name` (required) is shown before every command title: the palette lists `Word Count: Count Words`, and `keymap.json` binds that title like any other command, for example `{"keys": "f6", "command": "Word Count: Count Words"}`.
+- `command` (required) is the program and its arguments. The program runs in the plugin's folder. A program with a `/` in it (`./run.sh`) is taken relative to that folder. A bare name (`python3`) is looked up on `PATH`. A nanosub started from the Finder gets the system's short `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`), so write `/opt/homebrew/bin/node` and the like in full.
+- `commands` lists `{"id", "title"}`, both non-empty strings.
+- `events` can hold `on_save` and `on_load`. Other names are reported and ignored.
+- `timeout_ms` is how long nanosub waits for the answer to a command. The default is 10,000 and the allowed range is 100 to 120,000.
+
+Plugins are read once at start, in folder-name order, at most 64. Restart nanosub to add, remove or change one. A plugin whose `plugin.json` is broken is skipped, and the reason is printed on stderr (`nanosub: plugins: <folder>: ...`) and shown in the status bar at start. The same happens to a command whose full title is already taken (by a built-in command or an earlier plugin) and to a second plugin with the same name.
+
+### How a plugin runs
+
+- **Start.** A plugin is started on first use: when one of its commands runs or an event it subscribed to happens. It is never started at launch for nothing.
+- **The process.** Its standard input and output are pipes to nanosub. Its standard error is nanosub's own, which goes to the terminal when nanosub was started from one and nowhere useful when it was started from the Finder. `NANOSUB_PLUGIN_NAME` holds its name. It runs in a process group of its own.
+- **Staying up.** It should keep running and read messages until its standard input closes, then exit.
+- **Quit.** When nanosub quits, every plugin's process group is killed (`SIGKILL`), so programs a plugin started go too. If nanosub itself dies, the plugins see their input close.
+- **Exits and timeouts.** If a plugin exits, or does not answer a command in time (nanosub then kills it), the status bar says so and the next use starts it again. After 3 such ends it is turned off until nanosub restarts, with a dialog saying so. A plugin whose program cannot be started (missing, not executable) gets a dialog once and is turned off.
+- **Busy.** A plugin runs one command at a time. A second command of the same plugin while the first is still running is refused with a notice.
+- **Polling.** Nothing waits for a plugin on the window's thread. Writes go through a writer thread per plugin, and a reader thread cuts and parses the plugin's output. The window picks the results up every 10 ms while a command runs and every 100 ms when the plugin is idle.
+
+### Messages
+
+One JSON object per line, UTF-8, ending in `\n`. A line may be at most 32 MB (33,554,432 bytes). A longer line is dropped without being kept in memory and reported in the status bar, and the next line is read normally. Blank lines are ignored. `"jsonrpc": "2.0"` is sent on every message; on messages from plugins it may be left out, but if present it must be `"2.0"`.
+
+From nanosub to the plugin:
+
+| Message | Kind | `params` |
+|---|---|---|
+| `run_command` | request (has an `id`, answer it) | `id` (the command id from `plugin.json`), `file` (path or `null` for an untitled tab), `language` (the file extension in lower case, or `null`), `selection` (`{"start", "end"}`, byte offsets), `cursor_line` (1-based), `read_only` (true for the large-file viewer) |
+| `on_load` | notification (no `id`, do not answer) | `file`: a file was opened in a tab |
+| `on_save` | notification | `file`: a tab was written to disk successfully |
+
+Answer `run_command` with `{"jsonrpc": "2.0", "id": <the same id>, "result": <anything>}`, or with `"error": {"code": <number>, "message": "..."}`, which the status bar shows as `<Plugin>: <Command> failed: <message> (<code>)`. Until that answer arrives, the plugin can call the editor.
+
+From the plugin to nanosub, requests with an `id` (a number or a string) that nanosub answers on the plugin's standard input:
+
+| Method | `params` | `result` |
+|---|---|---|
+| `get_text` | none for the whole text, or `start` and `end` | `text`, `start`, `end`, `length` (of the whole text). More than 16 MB is refused: ask for a range |
+| `get_selection` | | `start`, `end` |
+| `replace_range` | `start`, `end`, `text` | `start`, `end` of the new text. One undo step; the caret ends after the new text |
+| `set_selection` | `start`, `end` | `{}` |
+| `insert_at_cursor` | `text` | `start`, `end`. Replaces the selection, as typing does; one undo step |
+| `get_file_path` | | `file` (path or `null`) |
+| `show_message` | `text`, optional `dialog: true` | `{}`. The status bar for 8 seconds (one line, 2,000 characters at most), or a dialog |
+
+Rules for these calls:
+
+- **Offsets.** Every offset is a UTF-8 byte offset into the tab's text. In Python that is `len(text[:i].encode())`, not `i`. An offset inside a character, between the `\r` and `\n` of a line ending, or past the end is refused.
+- **Which tab.** Every call except `show_message` works only while the plugin's own `run_command` is unanswered. It works on the tab that was active when the command started, even if you switched tabs since.
+- **When the tab changes.** If that tab was closed, or its text was changed by anything other than this plugin's own calls (your typing, a reload from disk, trim on save), every further call of that command is refused and nothing is changed. This is checked with a hash of the whole text at each call, not with a counter of change events, because the editor reports its own changes a frame late and some changes, such as a reload, report none.
+- **Saving.** Edits mark the tab unsaved. nanosub never saves for a plugin.
+- **Other messages.** Notifications from a plugin are ignored. An answer whose `id` nanosub is not waiting for (never sent, or already timed out) is ignored and reported in the status bar. So is any line that is not valid JSON-RPC.
+
+Error codes in answers to the plugin: `-32601` unknown method (for example `write_file`, which does not exist), `-32602` bad parameters (wrong type, a range out of bounds or not on a character boundary), `-32001` no command is running, `-32002` the tab was closed or its text changed, `-32003` read-only large-file viewer, `-32004` the text asked for is over 16 MB.
+
+A conversation for the command above with `hello world` selected in `notes.txt`. nanosub's lines start with `>` and the plugin's with `<`. The plugin lines are what the example below printed when these nanosub lines (written from the code, not captured from a running nanosub) were piped into it. Key order is not part of the protocol, so parse with a JSON library:
+
+```
+> {"jsonrpc":"2.0","id":1,"method":"run_command","params":{"file":"/Users/me/notes.txt","language":"txt","selection":{"start":0,"end":11},"cursor_line":1,"read_only":false,"id":"count"}}
+< {"id": 1, "method": "get_text", "params": {"start": 0, "end": 11}, "jsonrpc": "2.0"}
+> {"jsonrpc":"2.0","id":1,"result":{"text":"hello world","start":0,"end":11,"length":12}}
+< {"id": 2, "method": "show_message", "params": {"text": "2 words in the selection"}, "jsonrpc": "2.0"}
+> {"jsonrpc":"2.0","id":2,"result":{}}
+< {"id": 1, "result": null, "jsonrpc": "2.0"}
+```
+
+The plugin's request ids and nanosub's are separate: `"id": 1` from the plugin is the plugin's own request, while `"id": 1` with `"result"` answers nanosub's request 1.
+
+### A complete example: Word Count in Python
+
+`~/Library/Application Support/nanosub/plugins/word-count/plugin.json`:
+
+```json
+{
+  "name": "Word Count",
+  "command": ["python3", "word_count.py"],
+  "commands": [{"id": "count", "title": "Count Words"}]
+}
+```
+
+`~/Library/Application Support/nanosub/plugins/word-count/word_count.py` (no need to make it executable, since `python3` runs it). This is, character for character, the file the self-test below installs and runs with `/usr/bin/python3` (3.9 on this machine); it uses only the standard library:
+
+```python
+#!/usr/bin/env python3
+"""Word Count: a nanosub plugin that counts the words of the selection, or of the file."""
+import json
+import sys
+
+next_id = 0
+
+
+def send(message):
+    message["jsonrpc"] = "2.0"
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def call(method, **params):
+    """Calls nanosub and returns its answer (events that arrive meanwhile are skipped)."""
+    global next_id
+    next_id += 1
+    send({"id": next_id, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit(0)  # nanosub has gone
+        message = json.loads(line)
+        if message.get("id") == next_id and "method" not in message:
+            if "error" in message:
+                raise RuntimeError(message["error"]["message"])
+            return message["result"]
+
+
+def count_words(params):
+    selection = params["selection"]
+    if selection["start"] < selection["end"]:
+        text = call("get_text", start=selection["start"], end=selection["end"])["text"]
+        where = "selection"
+    else:
+        text = call("get_text")["text"]
+        where = "file"
+    call("show_message", text=f"{len(text.split())} words in the {where}")
+
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break  # nanosub closed our input: quit
+    message = json.loads(line)
+    if message.get("method") != "run_command":
+        continue  # events and anything else this plugin does not use
+    try:
+        if message["params"]["id"] == "count":
+            count_words(message["params"])
+        send({"id": message["id"], "result": None})
+    except Exception as error:
+        send({"id": message["id"], "error": {"code": -32000, "message": str(error)}})
+```
+
+Then run Word Count: Count Words from the command palette (cmd-shift-p), or bind it in `keymap.json`. With nothing selected it counts the whole file, and the status bar shows `Word Count: 3 words in the file`.
+
+### How it was checked
+
+- **Unit tests.** `cargo test --release` runs 195 tests (161 before). The 34 new ones are in `src/plugin.rs`:
+  - manifests: valid, broken in ten ways, partly bad (warnings), the timeout clamped, the folder override;
+  - discovery: folder order, a broken folder, a duplicate name, a title that clashes with a built-in;
+  - framing: partial lines, several messages per read, a byte at a time, CRLF, blank lines, an oversized line dropped without being buffered while the next line survives;
+  - message parsing: 13 kinds of malformed input, all errors and none a panic;
+  - id matching and timeouts on a fake clock: a string id is not a numeric id, answered twice, a late answer after the timeout;
+  - parameter types (negative, fractional, missing), unknown methods including `write_file`;
+  - ranges on character boundaries and not inside CRLF; the 16 MB `get_text` limit;
+  - the stale, closed and read-only checks;
+  - the state machine, driven through a fake process: lazy start, one command at a time, timeout then stop then restart, a disabled plugin after 3 exits, a plugin that cannot start, events only to subscribers, a flood handled 64 messages per poll, and calls sent just before the answer still running inside the command;
+  - three with real `/bin/sh` processes: an echo and its exit code, killing the process group (a backgrounded `sleep` dies with it), a missing program.
+- **`NANOSUB_SELFTEST_PLUGINS=1 target/release/nanosub`.** It writes a scratch folder in the temporary directory (removed at the end when every check passed, kept otherwise) and points the settings, snippets, keymap and session files there itself, so it never reads the real Application Support folder. The single-instance socket is never used under a self-test. The folder holds six plugins, a broken `plugin.json`, two text files, a 1.26 MB file for the large-file viewer (threshold set to 1 MB in the scratch settings), and a keymap binding `f6` to `Edit Demo: Stamp Selection`. The plugins are real processes: Edit Demo, Crash Demo, Hang Demo and Garbage Demo are `/bin/sh` scripts using `sed`, Missing Demo names a program that does not exist, and Word Count is the Python example above. The test opens the files in a real window and runs every command through `run_palette_command`, the function the palette and key bindings call. It quits through `cx.quit()` so the real quit hook stops the plugins, then checks from outside that every recorded plugin process (and the hanging plugin's `sleep`) is gone, and exits with the number of failures. It takes about 9 seconds. All 30 checks passed (exit status 0), in three runs:
+  1. The plugin commands are listed with their plugin's name; the broken `plugin.json` is reported at start; no plugin runs before it is used.
+  2. Opening a file delivers `on_load` with the canonical path to the one plugin that subscribed, which starts then, and to no other.
+  3. In the real command palette, typing `stamp selection` puts `Edit Demo: Stamp Selection` on top, and Enter runs it. The plugin reads the selection with `get_text`, replaces it with `replace_range` (`hello` became `[hello]`) and calls `show_message`. The tab is unsaved and the file on disk unchanged.
+  4. One Undo (the editor's own action) brings back `hello world`.
+  5. `f6`, sent through `Window::dispatch_keystroke`, runs the command through the `keymap.json` binding.
+  6. `get_file_path` gives the file. After a save, `on_save` arrives and the file has the plugin's edit.
+  7. Typing into the tab while the plugin sleeps between `get_text` and `replace_range` makes the edit fail with `-32002`, and the text has only the typing.
+  8. An edit sent after the plugin answered `run_command` fails with `-32001`. `write_file` fails with `-32601`, a range past the end with `-32602`, and no file appears.
+  9. A second command while one runs is refused. Closing the tab while the plugin sleeps makes its edit fail with `-32002`.
+  10. On the large-file viewer tab, `get_text` fails with `-32003`, the tab stays clean and the file's bytes are unchanged.
+  11. A plugin that exits with code 7 is reported three times and restarted twice. After the third exit it is turned off with a dialog, and a fourth run does not start it.
+  12. A plugin that never answers: during the wait a 100 ms timer on the window's thread fired at most 6 ms late (so the window was not blocked). After the 1 s `timeout_ms` the command failed with the timeout message and the plugin was stopped.
+  13. A plugin that sends non-JSON, a cut-off object, a JSON array, a 33,554,500-byte line, an answer to an id nanosub never used and a notification, then its real answer: each problem is a notice, nothing crashes, and the real answer still ends the command normally.
+  14. The plugin whose program is missing gets the "could not be started" dialog.
+  15. The Python example reports `3 words in the file`.
+  16. After quit, all 7 recorded plugin processes are gone. I also checked from the shell that no plugin process (including Python) was left after the runs. After an earlier run where nanosub was killed with `SIGTERM` instead of quitting, the shell and Python plugins all exited by themselves when their input closed.
+- **A deliberate break.** I removed the stale-text check from `plugin_call`. The self-test then failed exactly one check: the late edit went into the buffer (`STALEUSER hello [world]`). The check was restored.
+
+What the self-test cannot show:
+
+- **Nothing was looked at.** The screen of the test machine was locked: the plugin rows in the palette as drawn, the notice in the status bar, and the dialogs. Under the self-test the dialogs are recorded instead of opened. The first run showed that an open dialog keeps `cx.quit()` from quitting, as the large-file guard self-test had already found. So the "could not be started", "turned off" and `"dialog": true` dialogs have never been opened.
+- **No real input.** No key was pressed on a real keyboard: `f6` and the palette typing went through gpui's own keystroke dispatch, not macOS.
+- **Other environments.** A nanosub started from the Finder (short `PATH`, standard error going nowhere) was not tried.
+- **Not measured or not tried.** Several plugins with commands in flight at once; `get_text` on a large text (each call copies the whole text once to hash it, so a 10 MB file costs a few milliseconds per call); whether the editor merges two quick `replace_range` calls into one undo step (each call is one `replace`, so at least one step each).
+
+### Limits
+
+- Two events only (`on_save`, `on_load`). There is no `on_modified`, and opening a tab from a restored session, or a reload from disk, sends no `on_load`.
+- Editor calls only inside a command. A plugin cannot change text in response to an event or on its own timer.
+- Only the main selection is seen and set; extra cursors are ignored.
+- No output panel or palette of its own: status-bar notices and dialogs only.
+- Plugins are read at start only. A turned-off plugin stays off until nanosub restarts.
+- The process is stopped with `SIGKILL` to its group, with no grace period. A plugin that wants to clean up should do it when its input closes.
+- When a command starts while the plugin is idle, the first poll can be up to 100 ms away.
+- A plugin's standard error is not captured or shown in nanosub.

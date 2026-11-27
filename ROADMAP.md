@@ -32,7 +32,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Sidebar | folders, git badges, `sidebar_on_right`, resize | read-only tree | partial |
 | Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git` only | none |
 | Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | file arguments only | none |
-| Git | status badges, branch name, diff against index or HEAD | none | none |
+| Git | status badges, branch name, diff against index or HEAD | branch name, sidebar badges | partial (no diff against git) |
 | Incremental diff | gutter markers, next/previous change, hunk view and revert | none | none |
 | Completions and snippets | word and index completions, snippets with tab stops | none | none (gpui-kit exports completion types) |
 | Indexing, Goto Definition and Symbol | background symbol index | none | none (large) |

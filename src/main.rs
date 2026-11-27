@@ -346,6 +346,8 @@ struct Nanosub {
     /// The git branch of the active file, shown in the status bar.
     branch: Option<String>,
     distraction_free: bool,
+    /// Counts the two-second checks, to run slower work every few of them.
+    tick: u32,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
     recent_paths: Vec<PathBuf>,
     /// `--wait` clients: the files they wait for and the connection to close afterwards.
@@ -856,8 +858,91 @@ fn project_files(root: &Path) -> Vec<PathBuf> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GitStatus {
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Renamed,
+    Conflict,
+}
+
+impl GitStatus {
+    fn badge(self) -> &'static str {
+        match self {
+            GitStatus::Modified => "M",
+            GitStatus::Added => "A",
+            GitStatus::Untracked => "U",
+            GitStatus::Deleted => "D",
+            GitStatus::Renamed => "R",
+            GitStatus::Conflict => "!",
+        }
+    }
+
+    fn color(self) -> Hsla {
+        match self {
+            GitStatus::Modified | GitStatus::Renamed => hsla(0.09, 0.85, 0.42, 1.0),
+            GitStatus::Added | GitStatus::Untracked => hsla(0.36, 0.6, 0.38, 1.0),
+            GitStatus::Deleted => hsla(0.0, 0.7, 0.45, 1.0),
+            GitStatus::Conflict => hsla(0.83, 0.65, 0.45, 1.0),
+        }
+    }
+}
+
+/// Parses `git status --porcelain=v1 -z` output. Paths are relative to the work tree's top;
+/// `prefix` (like `src/`, empty at the top) is stripped, and paths outside it are dropped.
+fn parse_porcelain(output: &[u8], prefix: &str) -> std::collections::HashMap<PathBuf, GitStatus> {
+    let mut statuses = std::collections::HashMap::new();
+    let mut fields = output.split(|byte| *byte == 0).filter(|field| !field.is_empty());
+    while let Some(field) = fields.next() {
+        if field.len() < 4 || field[2] != b' ' {
+            continue;
+        }
+        let (index, tree) = (field[0], field[1]);
+        let Ok(path) = std::str::from_utf8(&field[3..]) else {
+            continue;
+        };
+        if matches!(index, b'R' | b'C') {
+            fields.next(); // the path it was renamed or copied from
+        }
+        let status = match (index, tree) {
+            (b'?', b'?') => GitStatus::Untracked,
+            (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => GitStatus::Conflict,
+            (b'D', _) | (_, b'D') => GitStatus::Deleted,
+            (b'R', _) | (_, b'R') => GitStatus::Renamed,
+            (b'A', _) => GitStatus::Added,
+            _ => GitStatus::Modified,
+        };
+        if let Some(relative) = path.strip_prefix(prefix) {
+            statuses.insert(PathBuf::from(relative), status);
+        }
+    }
+    statuses
+}
+
+/// Changed paths of the work tree around `root`, relative to `root`. None when `root` is not in
+/// a git work tree or `git` is not available.
+fn git_statuses(root: &Path) -> Option<std::collections::HashMap<PathBuf, GitStatus>> {
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    };
+    let prefix = String::from_utf8(run(&["rev-parse", "--show-prefix"])?.stdout).ok()?;
+    let output = run(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    Some(parse_porcelain(&output.stdout, prefix.trim()))
+}
+
 struct Sidebar {
     root: PathBuf,
+    git: std::collections::HashMap<PathBuf, GitStatus>,
+    /// Every folder that contains a changed path, so a folder can show it too.
+    changed_dirs: std::collections::HashSet<PathBuf>,
     /// Relative file paths, ordered so that at every level folders come before files.
     files: Vec<PathBuf>,
     expanded: std::collections::HashSet<PathBuf>,
@@ -883,7 +968,22 @@ impl Sidebar {
         if let Some(relative) = active.and_then(|path| path.strip_prefix(&root).ok()) {
             expanded.extend(relative.ancestors().skip(1).map(Path::to_path_buf));
         }
-        Self { root, files, expanded }
+        Self {
+            root,
+            git: Default::default(),
+            changed_dirs: Default::default(),
+            files,
+            expanded,
+        }
+    }
+
+    fn set_git(&mut self, statuses: std::collections::HashMap<PathBuf, GitStatus>) {
+        self.changed_dirs = statuses
+            .keys()
+            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>())
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        self.git = statuses;
     }
 
     fn rows(&self) -> Vec<SidebarRow> {
@@ -1253,6 +1353,7 @@ impl Nanosub {
             closed_paths: Vec::new(),
             branch: None,
             distraction_free: false,
+            tick: 0,
             recent_paths: Vec::new(),
             waiters: Vec::new(),
             settings: Settings::load(),
@@ -1907,7 +2008,7 @@ impl Nanosub {
         self.open_palette(PaletteMode::Files, window, cx);
     }
 
-    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar.take().is_none() {
             let active_file = self
                 .buffers
@@ -1916,9 +2017,31 @@ impl Nanosub {
             if let Some(root) = project_root(active_file.as_deref()) {
                 let files = project_files(&root);
                 self.sidebar = Some(Sidebar::new(root, files, active_file.as_deref()));
+                self.refresh_git_status(window, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Re-reads `git status` for the sidebar's project on a background thread.
+    fn refresh_git_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.sidebar.as_ref().map(|sidebar| sidebar.root.clone()) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let lookup = root.clone();
+            let statuses = cx.background_executor().spawn(async move { git_statuses(&lookup) }).await;
+            this.update(cx, |this, cx| {
+                if let Some(sidebar) = this.sidebar.as_mut()
+                    && sidebar.root == root
+                {
+                    sidebar.set_git(statuses.unwrap_or_default());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -2009,6 +2132,10 @@ impl Nanosub {
     /// Called every two seconds. A clean tab whose file changed is reloaded; a tab with unsaved
     /// changes is marked instead and asks before it saves over the newer file.
     fn check_external_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.tick % 3 == 0 {
+            self.refresh_git_status(window, cx);
+        }
         let mut changed = false;
         let branch = self.buffers.get(self.active).and_then(|buffer| buffer.path.as_deref()).and_then(git_branch);
         if branch != self.branch {
@@ -2841,18 +2968,27 @@ impl Render for Nanosub {
                 };
                 let relative = row.relative.clone();
                 let is_dir = row.is_dir;
+                let status = sidebar.git.get(&row.relative).copied();
+                let tint = status.map(GitStatus::color).or_else(|| {
+                    (row.is_dir && sidebar.changed_dirs.contains(&row.relative))
+                        .then(|| GitStatus::Modified.color())
+                });
                 div()
                     .id(("sidebar-row", index))
                     .h(px(22.0))
                     .flex()
                     .items_center()
+                    .justify_between()
+                    .pr(px(8.0))
                     .pl(px(8.0 + 12.0 * row.depth as f32))
+                    .when_some(tint, |row, color| row.text_color(color))
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .when(is_active, |row| row.bg(cx.theme().border))
                     .hover(|style| style.bg(cx.theme().border))
                     .child(format!("{marker}{}", row.name))
+                    .children(status.map(|status| div().text_size(px(11.0)).child(status.badge())))
                     .on_click(move |_, window, cx| {
                         let relative = relative.clone();
                         let full_path = full_path.clone();
@@ -3298,6 +3434,51 @@ mod tests {
         std::fs::write(&literal, "x").unwrap();
         assert_eq!(parse_path_arg(literal.to_str().unwrap()).line, None);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn git_status_output_is_parsed() {
+        let output = b" M src/a.rs\0A  new.txt\0?? notes/todo.md\0 D gone.txt\0R  moved.rs\0old.rs\0UU clash.c\0MM both.rs\0";
+        let statuses = parse_porcelain(output, "");
+        assert_eq!(statuses[Path::new("src/a.rs")], GitStatus::Modified);
+        assert_eq!(statuses[Path::new("new.txt")], GitStatus::Added);
+        assert_eq!(statuses[Path::new("notes/todo.md")], GitStatus::Untracked);
+        assert_eq!(statuses[Path::new("gone.txt")], GitStatus::Deleted);
+        assert_eq!(statuses[Path::new("moved.rs")], GitStatus::Renamed);
+        assert!(!statuses.contains_key(Path::new("old.rs")), "the old name of a rename is not a path of its own");
+        assert_eq!(statuses[Path::new("clash.c")], GitStatus::Conflict);
+        assert_eq!(statuses[Path::new("both.rs")], GitStatus::Modified);
+        // Run from a sub-folder: only what is under it, with the prefix removed.
+        let inside = parse_porcelain(b" M src/a.rs\0 M other/b.rs\0", "src/");
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[Path::new("a.rs")], GitStatus::Modified);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_real_repository_reports_its_changes() {
+        let root = scratch("gitstatus");
+        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&root).args(args).output();
+        if !git(&["init", "-q"]).is_ok_and(|output| output.status.success()) {
+            return; // no git here
+        }
+        let _ = git(&["config", "user.email", "t@example.com"]);
+        let _ = git(&["config", "user.name", "t"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "one\n").unwrap();
+        std::fs::write(root.join("keep.txt"), "k\n").unwrap();
+        let _ = git(&["add", "-A"]);
+        let _ = git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(root.join("src/a.rs"), "changed\n").unwrap();
+        std::fs::write(root.join("fresh.txt"), "n\n").unwrap();
+        let statuses = git_statuses(&root).unwrap();
+        assert_eq!(statuses[Path::new("src/a.rs")], GitStatus::Modified);
+        assert_eq!(statuses[Path::new("fresh.txt")], GitStatus::Untracked);
+        assert!(!statuses.contains_key(Path::new("keep.txt")));
+        // From inside src/, paths are relative to it.
+        let inside = git_statuses(&root.join("src")).unwrap();
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[Path::new("a.rs")], GitStatus::Modified);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[core::prelude::v1::test]

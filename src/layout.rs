@@ -262,20 +262,6 @@ impl Groups {
         self.focused = self.focused.min(self.groups.len() - 1);
     }
 
-    /// Puts `new` where `old` was (same group, same place, active if `old` was).
-    pub fn replace(&mut self, old: u64, new: u64) {
-        for group in &mut self.groups {
-            for tab in &mut group.tabs {
-                if *tab == old {
-                    *tab = new;
-                }
-            }
-            if group.active == Some(old) {
-                group.active = Some(new);
-            }
-        }
-    }
-
     /// Moves `id` to the end of group `target`, where it becomes the active tab and gets the
     /// focus. The group it leaves may become empty; it stays open (only closing a tab closes
     /// a group). False when `target` does not exist or already holds the tab.
@@ -593,14 +579,12 @@ mod tests {
     }
 
     #[test]
-    fn replace_keeps_the_place_and_retain_drops_unknown_tabs() {
+    fn retain_drops_unknown_tabs() {
         let mut groups = Groups::new();
-        for id in [1, 2, 3] {
+        for id in [1, 7, 3] {
             groups.activate(id);
         }
-        groups.activate(2);
-        groups.replace(2, 7);
-        assert_eq!(groups.groups()[0], group(&[1, 7, 3], Some(7)));
+        groups.activate(7);
         groups.retain(|id| id != 7);
         assert_eq!(groups.groups()[0], group(&[1, 3], Some(1)));
     }

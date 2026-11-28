@@ -12,6 +12,7 @@ mod layout;
 mod vi;
 mod plugin;
 mod minimap;
+mod settings_ui;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,8 @@ actions!(
         FindInProject,
         ToggleSidebar,
         OpenSettings,
+        OpenSettingsFile,
+        CloseSettings,
         OpenKeyBindings,
         OpenSnippets,
         ExpandSnippet,
@@ -521,6 +524,9 @@ struct Nanosub {
     /// The theme last applied (name and whether it is dark), to notice a change.
     applied_theme: (SharedString, bool),
     _appearance: Option<Subscription>,
+    /// The settings screen (`cmd-,`) is shown over the editor.
+    settings_open: bool,
+    settings_focus: FocusHandle,
     /// Where each tab's minimap was painted this frame (window coordinates), by tab id. Cleared
     /// at the start of every render, so it lists only the strips on screen.
     minimap_bounds: Rc<RefCell<std::collections::HashMap<u64, Bounds<Pixels>>>>,
@@ -753,6 +759,7 @@ enum PaletteCommand {
     MoveTabToPreviousGroup,
     ToggleViMode,
     ToggleMinimap,
+    OpenSettingsFile,
     SelectTheme,
     SelectFont,
     IncreaseFontSize,
@@ -835,6 +842,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Preferences: Increase Font Size", "cmd-=", PaletteCommand::IncreaseFontSize),
     ("Preferences: Decrease Font Size", "cmd--", PaletteCommand::DecreaseFontSize),
     ("Preferences: Reset Font Size", "cmd-0", PaletteCommand::ResetFontSize),
+    ("Preferences: Open Settings File (JSON)", "", PaletteCommand::OpenSettingsFile),
 ];
 
 /// Key bindings of the split-pane and font-size commands, taken from the shortcut column of
@@ -2038,6 +2046,8 @@ impl Nanosub {
             font_families: None,
             applied_theme: (SharedString::default(), false),
             _appearance: None,
+            settings_open: false,
+            settings_focus: cx.focus_handle(),
             minimap_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
         };
         this.minimap_enabled = this.settings.minimap;
@@ -3062,6 +3072,7 @@ impl Nanosub {
             PaletteCommand::FindInProject => self.find_in_project(&FindInProject, window, cx),
             PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
             PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
+            PaletteCommand::OpenSettingsFile => self.open_settings_file(&OpenSettingsFile, window, cx),
             PaletteCommand::OpenKeyBindings => self.open_key_bindings(&OpenKeyBindings, window, cx),
             PaletteCommand::OpenSnippets => self.open_snippets(&OpenSnippets, window, cx),
             PaletteCommand::FindInLargeFile => {
@@ -3211,7 +3222,31 @@ impl Nanosub {
         self.open_paths(vec![path], window, cx);
     }
 
+    /// Shows or hides the settings screen (`cmd-,`).
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(&CloseSettings, window, cx);
+            return;
+        }
+        self.close_palette(window, cx);
+        self.goto = None;
+        self.font_families(cx);
+        self.settings_open = true;
+        self.settings_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, _: &CloseSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.refocus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens `settings.json` in a tab, creating it with the defaults if it is missing.
+    fn open_settings_file(&mut self, _: &OpenSettingsFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
         let Some(path) = settings_path() else {
             return;
         };
@@ -7336,6 +7371,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::find_in_project))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(Self::open_settings_file))
+            .on_action(cx.listener(Self::close_settings))
             .on_action(cx.listener(Self::open_key_bindings))
             .on_action(cx.listener(Self::open_snippets))
             .on_action(cx.listener(Self::expand_snippet))
@@ -7386,6 +7423,7 @@ impl Render for Nanosub {
             .children(status_bar.filter(|_| !distraction_free))
             .children(goto_overlay)
             .children(palette_overlay)
+            .children(self.settings_open.then(|| self.render_settings_screen(window, cx)))
     }
 }
 
@@ -7594,6 +7632,7 @@ fn main() {
             KeyBinding::new("cmd-shift-f", FindInProject, None),
             KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("escape", CloseSettings, Some("SettingsScreen")),
             KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
             KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),

@@ -23,7 +23,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Find in files | context lines, side by side, max file size, binary patterns, history | `re:` regex, 200 hits, 2 MB cap, no toggles | partial |
 | Replace in files | with preview | `find => replacement`, preview, explicit apply | done |
 | Indentation | detect, tab/space conversion, auto indent, smart indent, `use_tab_stops`, `indent_to_bracket` | `tab_size`, `translate_tabs_to_spaces` | partial |
-| Settings | layered user, syntax-specific and project settings | one JSON file, live reload | partial |
+| Settings | layered user, syntax-specific and project settings | one JSON file, live reload, and a settings screen (`cmd-,`) with search that writes the file key by key | partial (no syntax-specific settings; the screen does not show project overrides) |
 | Key bindings | `.sublime-keymap` | `keymap.json`: any palette command to any keys, `null` unbinds, optional context | partial (no command arguments, restart to apply) |
 | Hot exit and session | `hot_exit`, remember open files, per-project | session restore, autosave 30 s | done (no toggle, not per project) |
 | External changes | `reload_file_in_background`, no undo restore if file changed | none | none |

@@ -96,6 +96,10 @@ actions!(
         ExpandSelectionToBrackets,
         ExpandSelectionToLine,
         ExpandSelectionToIndentation,
+        UseSelectionForFind,
+        FindNext,
+        FindPrevious,
+        IncrementalFind,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -796,6 +800,10 @@ enum PaletteCommand {
     ExpandSelectionToBrackets,
     ExpandSelectionToLine,
     ExpandSelectionToIndentation,
+    UseSelectionForFind,
+    FindNext,
+    FindPrevious,
+    IncrementalFind,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -866,6 +874,10 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Selection: Expand Selection to Brackets", "ctrl-shift-m", PaletteCommand::ExpandSelectionToBrackets),
     ("Selection: Expand Selection to Line", "cmd-l", PaletteCommand::ExpandSelectionToLine),
     ("Selection: Expand Selection to Indentation", "cmd-shift-j", PaletteCommand::ExpandSelectionToIndentation),
+    ("Find: Use Selection for Find", "cmd-e", PaletteCommand::UseSelectionForFind),
+    ("Find: Find Next", "cmd-g", PaletteCommand::FindNext),
+    ("Find: Find Previous", "cmd-shift-g", PaletteCommand::FindPrevious),
+    ("Find: Incremental Find", "cmd-i", PaletteCommand::IncrementalFind),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -3335,6 +3347,10 @@ impl Nanosub {
             PaletteCommand::ExpandSelectionToBrackets => self.run_text_command(textops::expand_to_brackets, window, cx),
             PaletteCommand::ExpandSelectionToLine => self.run_text_command(textops::expand_to_line, window, cx),
             PaletteCommand::ExpandSelectionToIndentation => self.run_text_command(textops::expand_to_indentation, window, cx),
+            PaletteCommand::UseSelectionForFind => self.use_selection_for_find(window, cx),
+            PaletteCommand::FindNext => self.find_next(true, window, cx),
+            PaletteCommand::FindPrevious => self.find_next(false, window, cx),
+            PaletteCommand::IncrementalFind => self.run_palette_command(PaletteCommand::FindInFile, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -4138,6 +4154,72 @@ impl Nanosub {
         if self.quick_add.is_some() {
             self.vi_step_aside(cx);
         }
+    }
+
+    /// Sublime's cmd-e: the selection, or the word under the cursor, becomes the search text
+    /// (its matches are highlighted) for Find Next and Find Previous. With the find panel open,
+    /// the panel takes it up instead.
+    fn use_selection_for_find(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_huge() {
+            return;
+        }
+        let Some(buffer) = self.active_buffer() else {
+            return;
+        };
+        buffer.editor.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let mut selected = state.selected_range();
+            if selected.is_empty() {
+                let Some(word) = multi::word_range_at(&text, selected.start) else {
+                    return;
+                };
+                selected = word;
+            }
+            if state.search_session().open {
+                state.set_selected_range(selected, cx);
+                state.open_search(false, cx);
+            } else {
+                let case_insensitive = state.search_session().case_insensitive;
+                state.set_search_query(text[selected].to_string(), case_insensitive, cx);
+            }
+        });
+    }
+
+    /// Sublime's cmd-g and cmd-shift-g: selects the next (or previous) match of the search text
+    /// from the selection, wrapping around. The search text is the find panel's, or the one
+    /// cmd-e set; the panel's case setting applies.
+    fn find_next(&mut self, forward: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_is_huge() {
+            return;
+        }
+        let Some(buffer) = self.active_buffer() else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        editor.update(cx, |state, cx| {
+            let session = state.search_session();
+            let (query, case_insensitive) = (session.query.clone(), session.case_insensitive);
+            if query.is_empty() {
+                return;
+            }
+            let text = state.value().to_string();
+            let selected = state.selected_range();
+            let from = if forward { selected.end } else { selected.start };
+            if let Some(found) = multi::find_from(&text, &query, from, case_insensitive, forward) {
+                state.set_search_query(query, case_insensitive, cx);
+                // Step the panel's own matcher onto this match so its `n/m` agrees (it has no
+                // setter); skipped for very many matches.
+                let count = state.search_session().matcher.len();
+                if count <= 2_000 && state.search_session().matcher.matched_ranges().contains(&found) {
+                    for _ in 0..count {
+                        if state.next_search_match(cx).as_ref() == Some(&found) {
+                            break;
+                        }
+                    }
+                }
+                state.set_selected_range(found, cx);
+            }
+        });
     }
 
     /// Runs a text command from `textops` on the active tab: one edit, one undo step, then the
@@ -7677,6 +7759,10 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &ExpandSelectionToBrackets, window, cx| this.run_palette_command(PaletteCommand::ExpandSelectionToBrackets, window, cx)))
             .on_action(cx.listener(|this, _: &ExpandSelectionToLine, window, cx| this.run_palette_command(PaletteCommand::ExpandSelectionToLine, window, cx)))
             .on_action(cx.listener(|this, _: &ExpandSelectionToIndentation, window, cx| this.run_palette_command(PaletteCommand::ExpandSelectionToIndentation, window, cx)))
+            .on_action(cx.listener(|this, _: &UseSelectionForFind, window, cx| this.run_palette_command(PaletteCommand::UseSelectionForFind, window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.run_palette_command(PaletteCommand::FindNext, window, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.run_palette_command(PaletteCommand::FindPrevious, window, cx)))
+            .on_action(cx.listener(|this, _: &IncrementalFind, window, cx| this.run_palette_command(PaletteCommand::IncrementalFind, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -8072,6 +8158,10 @@ fn main() {
             KeyBinding::new("ctrl-shift-m", ExpandSelectionToBrackets, None),
             KeyBinding::new("cmd-l", ExpandSelectionToLine, None),
             KeyBinding::new("cmd-shift-j", ExpandSelectionToIndentation, None),
+            KeyBinding::new("cmd-e", UseSelectionForFind, None),
+            KeyBinding::new("cmd-g", FindNext, None),
+            KeyBinding::new("cmd-shift-g", FindPrevious, None),
+            KeyBinding::new("cmd-i", IncrementalFind, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
             KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
             KeyBinding::new("cmd-u", UndoSelection, None),

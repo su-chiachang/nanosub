@@ -8,7 +8,37 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName};
 use std::collections::{HashMap, HashSet};
 
+/// One tree per project folder, in the order the folders were added.
 pub(super) struct Sidebar {
+    pub(super) folders: Vec<FolderTree>,
+}
+
+impl Sidebar {
+    pub(super) fn new(roots: Vec<PathBuf>, active: Option<&Path>) -> Self {
+        let folders = roots
+            .into_iter()
+            .map(|root| {
+                let files = project_files(&root);
+                FolderTree::new(root, files, active)
+            })
+            .collect();
+        Self { folders }
+    }
+
+    /// The tree whose folder holds `path` (the innermost one when folders nest).
+    pub(super) fn tree_of(&mut self, path: &Path) -> Option<&mut FolderTree> {
+        self.folders
+            .iter_mut()
+            .filter(|tree| path.starts_with(&tree.root))
+            .max_by_key(|tree| tree.root.components().count())
+    }
+
+    pub(super) fn roots(&self) -> Vec<PathBuf> {
+        self.folders.iter().map(|tree| tree.root.clone()).collect()
+    }
+}
+
+pub(super) struct FolderTree {
     pub(super) root: PathBuf,
     pub(super) git: HashMap<PathBuf, GitStatus>,
     /// Every folder that contains a changed path, so a folder can show it too.
@@ -29,7 +59,7 @@ pub(super) struct SidebarRow {
     pub(super) is_dir: bool,
 }
 
-impl Sidebar {
+impl FolderTree {
     pub(super) fn new(root: PathBuf, files: Vec<PathBuf>, active: Option<&Path>) -> Self {
         let mut sidebar = Self {
             root,
@@ -219,22 +249,36 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 impl Nanosub {
-    pub(super) fn open_sidebar_at(&mut self, root: PathBuf, active: Option<&Path>) {
-        let files = project_files(&root);
-        self.sidebar = Some(Sidebar::new(root, files, active));
+    /// Shows the sidebar with the current project folders (kept open folders and New Folder
+    /// folders of a tree that stays are carried over).
+    pub(super) fn open_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_buffer().and_then(|buffer| buffer.path.clone());
+        let roots = self.project_folders();
+        let mut sidebar = Sidebar::new(roots, active.as_deref());
+        if let Some(old) = self.sidebar.take() {
+            for old_tree in old.folders {
+                if let Some(tree) = sidebar.folders.iter_mut().find(|tree| tree.root == old_tree.root) {
+                    tree.expanded.extend(old_tree.expanded);
+                    tree.root_open = old_tree.root_open;
+                }
+            }
+        }
+        self.sidebar = Some(sidebar);
+        self.refresh_git_status(window, cx);
+        cx.notify();
     }
 
-    /// Re-reads the file list after a change, opening the folders down to `reveal`.
+    /// Re-reads the file lists after a change, opening the folders down to `reveal`.
     fn reload_sidebar(&mut self, reveal: Option<&Path>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.sidebar.as_ref().map(|sidebar| sidebar.root.clone()) else {
+        let Some(sidebar) = self.sidebar.as_mut() else {
             return;
         };
-        let files = project_files(&root);
-        if let Some(sidebar) = self.sidebar.as_mut() {
-            sidebar.set_files(files);
-            if let Some(path) = reveal {
-                sidebar.reveal(path);
-            }
+        for tree in &mut sidebar.folders {
+            let files = project_files(&tree.root);
+            tree.set_files(files);
+        }
+        if let Some(tree) = reveal.and_then(|path| sidebar.tree_of(path)) {
+            tree.reveal(reveal.unwrap_or(Path::new("")));
         }
         self.refresh_git_status(window, cx);
         cx.notify();
@@ -247,6 +291,19 @@ impl Nanosub {
         path: PathBuf,
         is_dir: bool,
         is_root: bool,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        // Only a folder added to the project can be taken out of it.
+        let removable = is_root && self.folders.contains(&path);
+        self.sidebar_menu_inner(path, is_dir, is_root, removable, cx)
+    }
+
+    fn sidebar_menu_inner(
+        &self,
+        path: PathBuf,
+        is_dir: bool,
+        is_root: bool,
+        removable: bool,
         cx: &Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.weak_entity();
@@ -280,6 +337,15 @@ impl Nanosub {
                         Rc::new(move |this, window, cx| this.confirm_delete(path.clone(), window, cx))
                     }));
             }
+            if is_root {
+                menu = menu.separator().item(item("Add Folder to Project\u{2026}", Rc::new(|this, window, cx| this.add_folder_dialog(window, cx))));
+                if removable {
+                    menu = menu.item(item("Remove Folder from Project", {
+                        let path = path.clone();
+                        Rc::new(move |this, window, cx| this.remove_folder(&path, window, cx))
+                    }));
+                }
+            }
             menu.separator()
                 .item(item("Reveal in Finder", {
                     let path = path.clone();
@@ -298,11 +364,14 @@ impl Nanosub {
     pub(super) fn start_file_op(&mut self, op: FileOp, window: &mut Window, cx: &mut Context<Self>) {
         // Paths in the title are shown from the sidebar's folder: `proj/src/`.
         let short = |path: &Path| {
-            let root = self.sidebar.as_ref().map(|sidebar| sidebar.root.as_path());
+            let root = self.sidebar.as_ref().and_then(|sidebar| {
+                sidebar.folders.iter().filter(|tree| path.starts_with(&tree.root)).max_by_key(|tree| tree.root.components().count())
+            });
             let shown = root
+                .map(|tree| tree.root.as_path())
                 .and_then(|root| Some(Path::new(root.file_name()?).join(path.strip_prefix(root).ok()?)))
                 .unwrap_or_else(|| path.to_path_buf());
-            shown.display().to_string()
+            shown.display().to_string().trim_end_matches('/').to_owned()
         };
         let (title, placeholder, value) = match &op {
             FileOp::NewFile(dir) => (format!("New file in {}/", short(dir)), "name.txt, or folder/name.txt", String::new()),
@@ -358,11 +427,11 @@ impl Nanosub {
                 return;
             }
         };
-        if let (FileOp::NewFolder(_), Some(sidebar)) = (&op, self.sidebar.as_mut())
-            && let Ok(relative) = target.strip_prefix(&sidebar.root)
+        if let (FileOp::NewFolder(_), Some(tree)) = (&op, self.sidebar.as_mut().and_then(|sidebar| sidebar.tree_of(&target)))
+            && let Ok(relative) = target.strip_prefix(&tree.root).map(Path::to_path_buf)
         {
-            sidebar.add_folder(relative.to_path_buf());
-            sidebar.expanded.insert(relative.to_path_buf());
+            tree.add_folder(relative.clone());
+            tree.expanded.insert(relative);
         }
         self.reload_sidebar(Some(&target), window, cx);
         if matches!(op, FileOp::NewFile(_)) {
@@ -458,77 +527,84 @@ impl Nanosub {
         };
         let spacer = || div().w(px(12.0)).flex_none();
 
-        let root_name = sidebar
-            .root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| sidebar.root.display().to_string());
-        let root_row = row_base("sidebar-root".into(), 0)
-            .child(chevron(sidebar.root_open))
-            .child(Icon::new(if sidebar.root_open { IconName::FolderOpen } else { IconName::Folder }).size(px(14.0)).text_color(muted))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(root_name))
-            .on_click({
-                let this = this.clone();
-                move |_, _, cx| {
-                    this.update(cx, |this, cx| {
-                        if let Some(sidebar) = this.sidebar.as_mut() {
-                            sidebar.root_open = !sidebar.root_open;
-                        }
-                        cx.notify();
-                    })
-                }
-            })
-            .context_menu(self.sidebar_menu(sidebar.root.clone(), true, true, cx));
-
-        let rows = sidebar.rows().into_iter().enumerate().map(|(index, row)| {
-            let this = this.clone();
-            let full_path = sidebar.root.join(&row.relative);
-            let is_active = !row.is_dir && active_path.as_deref() == std::fs::canonicalize(&full_path).ok().as_deref();
-            let open = row.is_dir && sidebar.expanded.contains(&row.relative);
-            let status = sidebar.git.get(&row.relative).copied();
-            let tint = status.map(|status| status.color(dark)).or_else(|| {
-                (row.is_dir && sidebar.changed_dirs.contains(&row.relative)).then(|| GitStatus::Modified.color(dark))
-            });
-            let icon = if row.is_dir {
-                if open { IconName::FolderOpen } else { IconName::Folder }
-            } else {
-                IconName::File
-            };
-            let (relative, is_dir) = (row.relative.clone(), row.is_dir);
-            let menu = self.sidebar_menu(full_path.clone(), is_dir, false, cx);
-            row_base(("sidebar-row", index).into(), row.depth)
-                .when(is_active, |row| row.bg(cx.theme().border))
-                .child(if is_dir { chevron(open).into_any_element() } else { spacer().into_any_element() })
-                .child(Icon::new(icon).size(px(14.0)).text_color(tint.unwrap_or(muted)))
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .when_some(tint, |name, color| name.text_color(color))
-                        .child(row.name),
-                )
-                .children(status.map(|status| {
-                    div().text_size(px(11.0)).text_color(status.color(dark)).child(status.badge())
-                }))
-                .on_click(move |_, window, cx| {
-                    let relative = relative.clone();
-                    let full_path = full_path.clone();
-                    this.update(cx, |this, cx| {
-                        if is_dir {
-                            if let Some(sidebar) = this.sidebar.as_mut()
-                                && !sidebar.expanded.remove(&relative)
-                            {
-                                sidebar.expanded.insert(relative);
+        let mut children: Vec<AnyElement> = Vec::new();
+        for (folder_index, tree) in sidebar.folders.iter().enumerate() {
+            let root = tree.root.clone();
+            let root_name = root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.display().to_string());
+            // Ids carry the folder's index: the context menu keeps its state by element id.
+            let root_row = row_base(ElementId::Name(format!("sidebar-root-{folder_index}").into()), 0)
+                .child(chevron(tree.root_open))
+                .child(Icon::new(if tree.root_open { IconName::FolderOpen } else { IconName::Folder }).size(px(14.0)).text_color(muted))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(root_name))
+                .on_click({
+                    let (this, root) = (this.clone(), root.clone());
+                    move |_, _, cx| {
+                        this.update(cx, |this, cx| {
+                            if let Some(tree) = this.sidebar.as_mut().and_then(|sidebar| sidebar.folders.iter_mut().find(|tree| tree.root == root)) {
+                                tree.root_open = !tree.root_open;
                             }
                             cx.notify();
-                        } else {
-                            this.open_paths(vec![full_path], window, cx);
-                        }
-                    });
+                        })
+                    }
                 })
-                .context_menu(menu)
-        });
+                .context_menu(self.sidebar_menu(root.clone(), true, true, cx));
+            children.push(root_row.into_any_element());
+
+            let row_id: SharedString = format!("sidebar-row-{folder_index}").into();
+            for (index, row) in tree.rows().into_iter().enumerate() {
+                let this = this.clone();
+                let full_path = root.join(&row.relative);
+                let is_active = !row.is_dir && active_path.as_deref() == std::fs::canonicalize(&full_path).ok().as_deref();
+                let open = row.is_dir && tree.expanded.contains(&row.relative);
+                let status = tree.git.get(&row.relative).copied();
+                let tint = status.map(|status| status.color(dark)).or_else(|| {
+                    (row.is_dir && tree.changed_dirs.contains(&row.relative)).then(|| GitStatus::Modified.color(dark))
+                });
+                let icon = if row.is_dir {
+                    if open { IconName::FolderOpen } else { IconName::Folder }
+                } else {
+                    IconName::File
+                };
+                let (relative, is_dir, root) = (row.relative.clone(), row.is_dir, root.clone());
+                let menu = self.sidebar_menu(full_path.clone(), is_dir, false, cx);
+                let element = row_base((row_id.clone(), index).into(), row.depth)
+                    .when(is_active, |row| row.bg(cx.theme().border))
+                    .child(if is_dir { chevron(open).into_any_element() } else { spacer().into_any_element() })
+                    .child(Icon::new(icon).size(px(14.0)).text_color(tint.unwrap_or(muted)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .when_some(tint, |name, color| name.text_color(color))
+                            .child(row.name),
+                    )
+                    .children(status.map(|status| {
+                        div().text_size(px(11.0)).text_color(status.color(dark)).child(status.badge())
+                    }))
+                    .on_click(move |_, window, cx| {
+                        let relative = relative.clone();
+                        let full_path = full_path.clone();
+                        this.update(cx, |this, cx| {
+                            if is_dir {
+                                if let Some(tree) = this.sidebar.as_mut().and_then(|sidebar| sidebar.folders.iter_mut().find(|tree| tree.root == root))
+                                    && !tree.expanded.remove(&relative)
+                                {
+                                    tree.expanded.insert(relative);
+                                }
+                                cx.notify();
+                            } else {
+                                this.open_paths(vec![full_path], window, cx);
+                            }
+                        });
+                    })
+                    .context_menu(menu);
+                children.push(element.into_any_element());
+            }
+        }
 
         Some(
             div()
@@ -551,8 +627,7 @@ impl Nanosub {
                         .text_color(muted)
                         .child("FOLDERS"),
                 )
-                .child(root_row)
-                .children(rows),
+                .children(children),
         )
     }
 }
@@ -571,8 +646,8 @@ mod tests {
     #[core::prelude::v1::test]
     fn tree_lists_folders_first_and_follows_expansion() {
         let files = ["b.txt", "A.txt", "src/main.rs", "src/util/x.rs", ".gitignore"].map(PathBuf::from).to_vec();
-        let mut sidebar = Sidebar::new(PathBuf::from("/p"), files, Some(Path::new("/p/src/main.rs")));
-        let names = |sidebar: &Sidebar| sidebar.rows().iter().map(|row| (row.depth, row.name.clone())).collect::<Vec<_>>();
+        let mut sidebar = FolderTree::new(PathBuf::from("/p"), files, Some(Path::new("/p/src/main.rs")));
+        let names = |sidebar: &FolderTree| sidebar.rows().iter().map(|row| (row.depth, row.name.clone())).collect::<Vec<_>>();
         assert_eq!(
             names(&sidebar),
             vec![(1, "src".into()), (2, "util".into()), (2, "main.rs".into()), (1, ".gitignore".into()), (1, "A.txt".into()), (1, "b.txt".into())]
@@ -591,7 +666,7 @@ mod tests {
     fn new_folders_without_files_still_show() {
         let root = scratch("extra");
         std::fs::create_dir_all(root.join("new/deeper")).unwrap();
-        let mut sidebar = Sidebar::new(root.clone(), vec![PathBuf::from("z.txt")], None);
+        let mut sidebar = FolderTree::new(root.clone(), vec![PathBuf::from("z.txt")], None);
         sidebar.add_folder(PathBuf::from("new/deeper"));
         sidebar.set_files(vec![PathBuf::from("z.txt")]);
         sidebar.reveal(&root.join("new/deeper/x"));

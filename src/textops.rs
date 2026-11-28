@@ -456,6 +456,153 @@ pub fn swap_case(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
     })
 }
 
+fn closer_for(open: u8) -> Option<u8> {
+    match open {
+        b'(' => Some(b')'),
+        b'[' => Some(b']'),
+        b'{' => Some(b'}'),
+        _ => None,
+    }
+}
+
+fn is_closer(byte: u8) -> bool {
+    matches!(byte, b')' | b']' | b'}')
+}
+
+/// The closer that matches the opener at `open`, skipping nested pairs. Brackets inside
+/// strings and comments are counted too (there is no parse here).
+fn forward_match(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut stack = vec![closer_for(bytes[open])?];
+    for (at, &byte) in bytes.iter().enumerate().skip(open + 1) {
+        if let Some(closer) = closer_for(byte) {
+            stack.push(closer);
+        } else if is_closer(byte) {
+            if stack.pop()? != byte {
+                return None;
+            }
+            if stack.is_empty() {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// The opener that matches the closer at `close`.
+fn backward_match(bytes: &[u8], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for at in (0..close).rev() {
+        let byte = bytes[at];
+        if is_closer(byte) {
+            depth += 1;
+        } else if closer_for(byte).is_some() {
+            if depth == 0 {
+                return (closer_for(byte) == Some(bytes[close])).then_some(at);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// The innermost bracket pair around `range` (opener before its start, closer at or after
+/// its end).
+fn enclosing(bytes: &[u8], range: &Range<usize>) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    for at in (0..range.start.min(bytes.len())).rev() {
+        let byte = bytes[at];
+        if is_closer(byte) {
+            depth += 1;
+        } else if closer_for(byte).is_some() {
+            if depth > 0 {
+                depth -= 1;
+                continue;
+            }
+            if let Some(close) = forward_match(bytes, at) {
+                if close >= range.end {
+                    return Some((at, close));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn select(range: Range<usize>, at: usize) -> Option<Edit> {
+    Some(Edit { range: at..at, text: String::new(), selection: range })
+}
+
+/// Sublime's ctrl-m: from just before a bracket to just before its match (and back); from
+/// just after one to just after its match; elsewhere to the closer of the enclosing pair.
+pub fn jump_to_matching_bracket(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    let bytes = text.as_bytes();
+    let cursor = selection.end;
+    let target = if let Some(&byte) = bytes.get(cursor).filter(|byte| closer_for(**byte).is_some() || is_closer(**byte)) {
+        if is_closer(byte) { backward_match(bytes, cursor)? } else { forward_match(bytes, cursor)? }
+    } else if let Some(&byte) = cursor.checked_sub(1).and_then(|at| bytes.get(at)).filter(|byte| closer_for(**byte).is_some() || is_closer(**byte)) {
+        let at = cursor - 1;
+        1 + if is_closer(byte) { backward_match(bytes, at)? } else { forward_match(bytes, at)? }
+    } else {
+        enclosing(bytes, &(cursor..cursor))?.1
+    };
+    select(target..target, cursor)
+}
+
+/// Sublime's ctrl-shift-m: selects what is inside the enclosing brackets; pressed again, the
+/// brackets too; then the next pair out.
+pub fn expand_to_brackets(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    let bytes = text.as_bytes();
+    let (open, close) = enclosing(bytes, &selection)?;
+    let inside = open + 1..close;
+    let range = if selection == inside { open..close + 1 } else { inside };
+    select(range, selection.start)
+}
+
+/// Sublime's cmd-l: selects the cursor's line with its break; pressed again, the next line
+/// too.
+pub fn expand_to_line(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    let start = line_start(text, selection.start);
+    let whole = |end: usize| text[end..].find('\n').map_or(text.len(), |at| end + at + 1);
+    let mut end = whole(selection.end.saturating_sub(usize::from(selection.end > selection.start && line_start(text, selection.end) == selection.end)));
+    if (start..end) == selection && end < text.len() {
+        end = whole(end);
+    }
+    select(start..end, selection.start)
+}
+
+/// Sublime's cmd-shift-j: selects the run of lines around the cursor that are indented at
+/// least as deep as its line (blank lines inside the run included).
+pub fn expand_to_indentation(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).filter(|&at| at < text.len() || at == 0).collect();
+    let row_of = |offset: usize| starts.partition_point(|&start| start <= offset) - 1;
+    let line = |row: usize| {
+        let start = starts[row];
+        &text[start..line_end(text, start)]
+    };
+    let blank = |row: usize| line(row).trim().is_empty();
+    let row = row_of(selection.start);
+    if blank(row) {
+        return None;
+    }
+    let depth = indent_len(line(row));
+    let inside = |row: usize| blank(row) || indent_len(line(row)) >= depth;
+    let mut first = row;
+    while first > 0 && inside(first - 1) {
+        first -= 1;
+    }
+    let mut last = row;
+    while last + 1 < starts.len() && inside(last + 1) {
+        last += 1;
+    }
+    while first < row && blank(first) {
+        first += 1;
+    }
+    while last > row && blank(last) {
+        last -= 1;
+    }
+    select(starts[first]..line_end(text, starts[last]), selection.start)
+}
+
 /// Applies an edit to a string (for tests and for callers that want the result).
 #[cfg(test)]
 pub fn apply(text: &str, edit: &Edit) -> String {
@@ -609,5 +756,45 @@ mod tests {
         assert_eq!((german.as_str(), selection), ("STRASSE", 0..7));
         assert!(upper_case("ABC", 0..3, "").is_none());
         assert!(upper_case("  ", 1..1, "").is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn brackets_match_and_expand() {
+        let text = "f(a, [b, {cc}], d)";
+        let at = |needle: &str| text.find(needle).unwrap();
+        let close = text.len() - 1;
+        let (_, there) = run(text, 1..1, jump_to_matching_bracket);
+        assert_eq!(there, close..close); // before ( -> before )
+        let (_, back) = run(text, close..close, jump_to_matching_bracket);
+        assert_eq!(back, 1..1);
+        let (_, after) = run(text, 6..6, jump_to_matching_bracket); // just after [
+        assert_eq!(after, at("]") + 1..at("]") + 1);
+        let middle = at("cc") + 1;
+        let (_, out) = run(text, middle..middle, jump_to_matching_bracket); // inside {}
+        assert_eq!(out, at("}")..at("}"));
+        let (_, inside) = run(text, middle..middle, expand_to_brackets);
+        assert_eq!(&text[inside.clone()], "cc");
+        let (_, with) = run(text, inside, expand_to_brackets);
+        assert_eq!(&text[with.clone()], "{cc}");
+        let (_, outer) = run(text, with, expand_to_brackets);
+        assert_eq!(&text[outer], "b, {cc}");
+        assert!(jump_to_matching_bracket("no brackets", 3..3, "").is_none());
+        assert!(expand_to_brackets("(unclosed", 3..3, "").is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn lines_and_indentation_expand() {
+        let text = "a\nbb\nccc";
+        let (_, line) = run(text, 3..3, expand_to_line);
+        assert_eq!(&text[line.clone()], "bb\n");
+        let (_, two) = run(text, line, expand_to_line);
+        assert_eq!(&text[two.clone()], "bb\nccc");
+        let (_, same) = run(text, two.clone(), expand_to_line);
+        assert_eq!(same, two);
+        let code = "fn a() {\n    x();\n\n    if y {\n        z();\n    }\n}\n";
+        let (_, block) = run(code, code.find("x()").unwrap()..code.find("x()").unwrap(), expand_to_indentation);
+        assert_eq!(&code[block], "    x();\n\n    if y {\n        z();\n    }");
+        let (_, inner) = run(code, code.find("z()").unwrap()..code.find("z()").unwrap(), expand_to_indentation);
+        assert_eq!(&code[inner], "        z();");
     }
 }

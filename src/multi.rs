@@ -105,6 +105,59 @@ impl Run {
     }
 }
 
+/// Every place `needle` starts in `text`, ignoring case when asked. ASCII needles compare
+/// byte for byte after folding ASCII case (offsets stay the same); others compare characters
+/// folded to lower case.
+fn match_starts(text: &str, needle: &str, case_insensitive: bool) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    if !case_insensitive {
+        return text.match_indices(needle).map(|(at, _)| at).collect();
+    }
+    if needle.is_ascii() {
+        let folded = text.to_ascii_lowercase();
+        return folded.match_indices(&needle.to_ascii_lowercase()).map(|(at, _)| at).collect();
+    }
+    let wanted: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    text.char_indices()
+        .filter(|(at, _)| {
+            let mut have = text[*at..].chars().flat_map(char::to_lowercase);
+            wanted.iter().all(|want| have.next() == Some(*want))
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The length in `text` of the match of `needle` that starts at `at`.
+fn match_len(text: &str, at: usize, needle: &str, case_insensitive: bool) -> usize {
+    if !case_insensitive || needle.is_ascii() {
+        return needle.len();
+    }
+    let wanted = needle.chars().flat_map(char::to_lowercase).count();
+    let mut folded = 0;
+    for (offset, character) in text[at..].char_indices() {
+        if folded >= wanted {
+            return offset;
+        }
+        folded += character.to_lowercase().count();
+    }
+    text.len() - at
+}
+
+/// Sublime's cmd-g and cmd-shift-g: the next match starting at or after `from`, or the last
+/// one ending at or before `from` going backwards; both wrap around.
+pub fn find_from(text: &str, needle: &str, from: usize, case_insensitive: bool, forward: bool) -> Option<Range<usize>> {
+    let starts = match_starts(text, needle, case_insensitive);
+    let range = |at: usize| at..at + match_len(text, at, needle, case_insensitive);
+    let pick = if forward {
+        starts.iter().copied().find(|&at| at >= from).or(starts.first().copied())
+    } else {
+        starts.iter().copied().rev().find(|&at| range(at).end <= from).or(starts.last().copied())
+    };
+    pick.map(range)
+}
+
 /// Every non-overlapping place `needle` occurs, at most `limit` of them.
 pub fn all_occurrences(text: &str, needle: &str, limit: usize) -> Vec<Range<usize>> {
     if needle.is_empty() {
@@ -210,5 +263,18 @@ mod tests {
         assert_eq!(line_ends_within("a\r\nb\r\nc", 0..7), vec![1, 4, 7]);
         // A selection that ends exactly at a line start does not add a cursor on the next line.
         assert_eq!(line_ends_within("ab\ncd\n", 0..3), vec![2]);
+    }
+
+    #[core::prelude::v1::test]
+    fn find_next_and_previous_wrap_and_fold_case() {
+        let text = "Foo bar foo BAR foo";
+        assert_eq!(find_from(text, "foo", 1, true, true), Some(8..11));
+        assert_eq!(find_from(text, "foo", 17, true, true), Some(0..3));
+        assert_eq!(find_from(text, "foo", 1, false, true), Some(8..11));
+        assert_eq!(find_from(text, "Foo", 1, false, true), Some(0..3));
+        assert_eq!(find_from(text, "bar", 8, true, false), Some(4..7));
+        assert_eq!(find_from(text, "bar", 2, true, false), Some(12..15));
+        assert_eq!(find_from("ÄRGER ärger", "ärger", 1, true, true), Some(7..13));
+        assert_eq!(find_from(text, "zzz", 0, true, true), None);
     }
 }

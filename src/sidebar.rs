@@ -18,8 +18,10 @@ impl Sidebar {
         let folders = roots
             .into_iter()
             .map(|root| {
-                let files = project_files(&root);
-                FolderTree::new(root, files, active)
+                let listing = tree_listing(&root);
+                let mut tree = FolderTree::new(root, Vec::new(), active);
+                tree.set_listing(listing);
+                tree
             })
             .collect();
         Self { folders }
@@ -38,8 +40,19 @@ impl Sidebar {
     }
 }
 
+/// A folder's files and its folders without files, both relative to it.
+pub(super) type Listing = (Vec<PathBuf>, Vec<PathBuf>);
+
+pub(super) fn tree_listing(root: &Path) -> Listing {
+    let files = project_files(root);
+    let dirs = empty_dirs(root, &files);
+    (files, dirs)
+}
+
 pub(super) struct FolderTree {
     pub(super) root: PathBuf,
+    /// What the tree was last built from, to skip rebuilding when nothing changed on disk.
+    listing: Listing,
     pub(super) git: HashMap<PathBuf, GitStatus>,
     /// Every folder that contains a changed path, so a folder can show it too.
     pub(super) changed_dirs: HashSet<PathBuf>,
@@ -66,6 +79,7 @@ impl FolderTree {
             git: Default::default(),
             changed_dirs: Default::default(),
             children: Default::default(),
+            listing: Default::default(),
             extra_dirs: Default::default(),
             expanded: Default::default(),
             root_open: true,
@@ -77,8 +91,19 @@ impl FolderTree {
         sidebar
     }
 
-    /// Replaces the file list, keeping what is expanded and the New Folder folders that still
-    /// exist.
+    /// Rebuilds the tree from a fresh listing, unless it is the same as last time.
+    pub(super) fn set_listing(&mut self, listing: Listing) {
+        if listing == self.listing && !self.children.is_empty() {
+            return;
+        }
+        self.listing = listing.clone();
+        let (files, dirs) = listing;
+        self.extra_dirs.extend(dirs);
+        self.set_files(files);
+    }
+
+    /// Replaces the file list, keeping what is expanded and the extra folders (New Folder
+    /// ones and folders without files) that still exist.
     pub(super) fn set_files(&mut self, files: Vec<PathBuf>) {
         let root = self.root.clone();
         self.extra_dirs.retain(|dir| root.join(dir).is_dir());
@@ -274,8 +299,9 @@ impl Nanosub {
             return;
         };
         for tree in &mut sidebar.folders {
-            let files = project_files(&tree.root);
-            tree.set_files(files);
+            let listing = tree_listing(&tree.root);
+            tree.listing = Default::default(); // always rebuild after an operation
+            tree.set_listing(listing);
         }
         if let Some(tree) = reveal.and_then(|path| sidebar.tree_of(path)) {
             tree.reveal(reveal.unwrap_or(Path::new("")));
@@ -672,6 +698,28 @@ mod tests {
         sidebar.reveal(&root.join("new/deeper/x"));
         let rows: Vec<_> = sidebar.rows().into_iter().map(|row| (row.name, row.is_dir)).collect();
         assert_eq!(rows, vec![("new".into(), true), ("deeper".into(), true), ("z.txt".into(), false)]);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[core::prelude::v1::test]
+    fn a_fresh_listing_brings_outside_changes_and_keeps_open_folders() {
+        let root = scratch("listing");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "a").unwrap();
+        let mut tree = FolderTree::new(root.clone(), Vec::new(), Some(&root.join("src/a.rs")));
+        tree.set_listing(tree_listing(&root));
+        let names = |tree: &FolderTree| tree.rows().into_iter().map(|row| row.name).collect::<Vec<_>>();
+        assert_eq!(names(&tree), vec!["src", "a.rs"]);
+        // Made outside nanosub: a file, and an empty folder.
+        std::fs::write(root.join("src/b.rs"), "b").unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        tree.set_listing(tree_listing(&root));
+        assert_eq!(names(&tree), vec!["docs", "src", "a.rs", "b.rs"], "src stays open");
+        // Deleted outside: both go.
+        std::fs::remove_file(root.join("src/a.rs")).unwrap();
+        std::fs::remove_dir(root.join("docs")).unwrap();
+        tree.set_listing(tree_listing(&root));
+        assert_eq!(names(&tree), vec!["src", "b.rs"]);
         std::fs::remove_dir_all(root).ok();
     }
 

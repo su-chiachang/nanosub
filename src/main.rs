@@ -26,7 +26,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeSet};
+use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry, ThemeSet};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -124,6 +124,7 @@ fn automation_running() -> bool {
         "NANOSUB_SELFTEST_VI",
         "NANOSUB_SELFTEST_PLUGINS",
         "NANOSUB_SELFTEST_MINIMAP",
+        "NANOSUB_SELFTEST_THEMES",
         "NANOSUB_BENCH_SCROLL",
         "NANOSUB_BENCH_TYPE",
         "NANOSUB_BENCH_HUGE",
@@ -515,6 +516,11 @@ struct Nanosub {
     minimap_enabled: bool,
     /// A press in a minimap that has not been released yet.
     minimap_drag: Option<MinimapDrag>,
+    /// Installed font families and whether each is monospaced, listed once on first use.
+    font_families: Option<Vec<(String, bool)>>,
+    /// The theme last applied (name and whether it is dark), to notice a change.
+    applied_theme: (SharedString, bool),
+    _appearance: Option<Subscription>,
     /// Where each tab's minimap was painted this frame (window coordinates), by tab id. Cleared
     /// at the start of every render, so it lists only the strips on screen.
     minimap_bounds: Rc<RefCell<std::collections::HashMap<u64, Bounds<Pixels>>>>,
@@ -694,6 +700,8 @@ enum PaletteMode {
     Encodings,
     Builds,
     Symbols,
+    Themes,
+    Fonts,
 }
 
 #[derive(Clone, Copy)]
@@ -745,6 +753,11 @@ enum PaletteCommand {
     MoveTabToPreviousGroup,
     ToggleViMode,
     ToggleMinimap,
+    SelectTheme,
+    SelectFont,
+    IncreaseFontSize,
+    DecreaseFontSize,
+    ResetFontSize,
     /// The plugin command at this index of `plugin_commands()`.
     Plugin(usize),
     Quit,
@@ -817,10 +830,15 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Quit", "cmd-q", PaletteCommand::Quit),
     ("Preferences: Toggle Vi Mode", "", PaletteCommand::ToggleViMode),
     ("View: Toggle Minimap", "", PaletteCommand::ToggleMinimap),
+    ("Preferences: Select Theme...", "", PaletteCommand::SelectTheme),
+    ("Preferences: Select Font...", "", PaletteCommand::SelectFont),
+    ("Preferences: Increase Font Size", "cmd-=", PaletteCommand::IncreaseFontSize),
+    ("Preferences: Decrease Font Size", "cmd--", PaletteCommand::DecreaseFontSize),
+    ("Preferences: Reset Font Size", "cmd-0", PaletteCommand::ResetFontSize),
 ];
 
-/// Key bindings of the split-pane commands, taken from the shortcut column of `COMMANDS` so
-/// the palette shows what is bound. They go through `RunCommand`, as custom bindings do.
+/// Key bindings of the split-pane and font-size commands, taken from the shortcut column of
+/// `COMMANDS` so the palette shows what is bound. They go through `RunCommand`, as custom bindings do.
 /// Shifted digits are avoided on purpose: macOS reports ctrl-shift-1 as `ctrl-!` on a US
 /// layout (and as something else on others), so Sublime's ctrl-shift-N cannot be matched
 /// reliably; ctrl-alt-N moves a tab instead.
@@ -839,6 +857,9 @@ fn group_key_bindings() -> Vec<KeyBinding> {
                         | PaletteCommand::FocusPreviousGroup
                         | PaletteCommand::MoveTabToNextGroup
                         | PaletteCommand::MoveTabToPreviousGroup
+                        | PaletteCommand::IncreaseFontSize
+                        | PaletteCommand::DecreaseFontSize
+                        | PaletteCommand::ResetFontSize
                 )
         })
         .map(|(index, (_, keys, _))| KeyBinding::new(keys, RunCommand { index }, None))
@@ -852,6 +873,8 @@ enum PaletteTarget {
     Encoding(Encoding),
     Build(build::BuildSystem, PathBuf),
     Command(PaletteCommand),
+    /// Writes this value of this key to the user's settings file.
+    Setting(&'static str, serde_json::Value),
 }
 
 struct PaletteItem {
@@ -1305,14 +1328,20 @@ impl GitStatus {
         }
     }
 
-    fn color(self) -> Hsla {
-        match self {
+    fn color(self, dark: bool) -> Hsla {
+        for_mode(match self {
             GitStatus::Modified | GitStatus::Renamed => hsla(0.09, 0.85, 0.42, 1.0),
             GitStatus::Added | GitStatus::Untracked => hsla(0.36, 0.6, 0.38, 1.0),
             GitStatus::Deleted => hsla(0.0, 0.7, 0.45, 1.0),
             GitStatus::Conflict => hsla(0.83, 0.65, 0.45, 1.0),
-        }
+        }, dark)
     }
+}
+
+/// A fixed status colour, chosen for a light background, made lighter on a dark one so it
+/// keeps about the same contrast.
+fn for_mode(color: Hsla, dark: bool) -> Hsla {
+    if dark { Hsla { l: (color.l + 0.2).min(0.75), ..color } } else { color }
 }
 
 /// Parses `git status --porcelain=v1 -z` output. Paths are relative to the work tree's top;
@@ -1508,6 +1537,53 @@ impl Default for Settings {
     }
 }
 
+/// The values the `theme` setting takes, with the name Preferences: Select Theme shows.
+const THEME_CHOICES: &[(&str, &str)] = &[
+    ("light", "Light"),
+    ("dark", "Dark"),
+    ("system", "System (follow the macOS appearance)"),
+    ("foxberry", "Foxberry (light)"),
+    ("foxberry-contrast", "Foxberry Contrast (light)"),
+];
+
+/// Foxberry, converted from its Zed theme (see `src/themes/FOXBERRY-LICENSE.md`).
+const FOXBERRY_THEMES: &str = include_str!("themes/foxberry.json");
+
+/// The bundled theme a `theme` value names, if it names one rather than a built-in mode.
+fn bundled_theme(name: &str) -> Option<ThemeConfig> {
+    let wanted = match name {
+        "foxberry" => "Foxberry",
+        "foxberry-contrast" => "Foxberry Contrast",
+        _ => return None,
+    };
+    serde_json::from_str::<ThemeSet>(FOXBERRY_THEMES)
+        .ok()?
+        .themes
+        .into_iter()
+        .find(|theme| theme.name.as_ref() == wanted)
+}
+
+/// The settings file text with `key` set to `value`, every other key kept as it was and in
+/// its place. `text` is the file's current text (None when there is no file yet, which starts
+/// from the defaults). A file that is not a JSON object is refused rather than overwritten.
+fn set_setting(text: Option<&str>, key: &str, value: serde_json::Value) -> Result<String, String> {
+    let text = text.filter(|text| !text.trim().is_empty()).unwrap_or(DEFAULT_SETTINGS_JSON);
+    let mut root: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("The settings file is not valid JSON ({error}). Fix or delete it first; nothing was changed."))?;
+    let object = root
+        .as_object_mut()
+        .ok_or_else(|| "The settings file is not a JSON object. Fix or delete it first; nothing was changed.".to_owned())?;
+    object.insert(key.to_owned(), value);
+    let mut out = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// The next font size after `current` (`step` of +1 or -1), kept to what `font_size` accepts.
+fn step_font_size(current: f32, step: f32) -> f32 {
+    (current.round() + step).clamp(6.0, 72.0)
+}
+
 const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
@@ -1672,7 +1748,7 @@ impl Settings {
             Some("lf") => settings.default_line_ending = "LF",
             _ => {}
         }
-        if let Some(theme) = value["theme"].as_str().filter(|theme| !editor_only && matches!(*theme, "light" | "dark" | "system")) {
+        if let Some(theme) = value["theme"].as_str().filter(|theme| !editor_only && THEME_CHOICES.iter().any(|(name, _)| name == theme)) {
             settings.theme = theme.to_owned();
         }
         if !editor_only && let Some(megabytes) = value["large_file_threshold_mb"].as_u64() {
@@ -1695,8 +1771,22 @@ impl Settings {
     /// Applies the theme and publishes the settings the highlighter reads as globals.
     fn apply_theme(&self, window: &mut Window, cx: &mut App) {
         highlight::PARALLEL_PARSE.store(self.parallel_parse, std::sync::atomic::Ordering::Relaxed);
+        // Start from the built-in light and dark themes, so that leaving Foxberry or a colour
+        // scheme file goes back to them; then put the chosen bundled theme in the light slot.
+        let registry = ThemeRegistry::global(cx);
+        let mut light = registry.default_light_theme().clone();
+        let dark = registry.default_dark_theme().clone();
+        if let Some(config) = bundled_theme(&self.theme) {
+            light = std::rc::Rc::new(config);
+        }
+        {
+            let theme = Theme::global_mut(cx);
+            theme.light_theme = light;
+            theme.dark_theme = dark;
+        }
         // A colour scheme file: gpui-component's theme-set JSON (`themes`, each with `mode`,
-        // `colors` and `highlight`). A file that cannot be read or parsed is ignored.
+        // `colors` and `highlight`). A file that cannot be read or parsed is ignored. It
+        // replaces whichever of the light and dark themes it has a mode for.
         let custom = self
             .theme_file
             .as_deref()
@@ -1708,11 +1798,12 @@ impl Settings {
                 Theme::global_mut(cx).apply_config(&std::rc::Rc::new(config));
             }
         }
-        match self.theme.as_str() {
-            "dark" => Theme::change(ThemeMode::Dark, Some(window), cx),
-            "system" => Theme::sync_system_appearance(Some(window), cx),
-            _ => Theme::change(ThemeMode::Light, Some(window), cx),
-        }
+        let mode = match self.theme.as_str() {
+            "dark" => ThemeMode::Dark,
+            "system" => window.appearance().into(),
+            _ => ThemeMode::Light,
+        };
+        Theme::change(mode, Some(window), cx);
     }
 
     fn apply(
@@ -1944,6 +2035,9 @@ impl Nanosub {
             notice_log: Vec::new(),
             minimap_enabled: false,
             minimap_drag: None,
+            font_families: None,
+            applied_theme: (SharedString::default(), false),
+            _appearance: None,
             minimap_bounds: Rc::new(RefCell::new(std::collections::HashMap::new())),
         };
         this.minimap_enabled = this.settings.minimap;
@@ -1971,6 +2065,13 @@ impl Nanosub {
                 .unwrap_or(true)
         });
         this.settings.apply_theme(window, cx);
+        this.theme_maybe_changed(window, cx);
+        this._appearance = Some(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.theme == "system" {
+                this.settings.apply_theme(window, cx);
+                this.theme_maybe_changed(window, cx);
+            }
+        }));
         this.session_enabled = !automation_running();
         if this.session_enabled && this.settings.hot_exit {
             this.restore_session(window, cx);
@@ -2033,6 +2134,8 @@ impl Nanosub {
             this.start_plugin_self_test(window, cx);
         } else if std::env::var_os("NANOSUB_SELFTEST_MINIMAP").is_some() {
             this.start_minimap_self_test(window, cx);
+        } else if std::env::var_os("NANOSUB_SELFTEST_THEMES").is_some() {
+            this.start_themes_self_test(window, cx);
         }
         if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
             println!("tabs at start: {}", this.summary());
@@ -3004,6 +3107,15 @@ impl Nanosub {
                 self.minimap_drag = None;
                 cx.notify();
             }
+            PaletteCommand::SelectTheme => self.open_palette(PaletteMode::Themes, window, cx),
+            PaletteCommand::SelectFont => self.open_palette(PaletteMode::Fonts, window, cx),
+            PaletteCommand::IncreaseFontSize | PaletteCommand::DecreaseFontSize => {
+                let step = if matches!(command, PaletteCommand::IncreaseFontSize) { 1.0 } else { -1.0 };
+                let current = self.settings.font_size.unwrap_or(cx.theme().mono_font_size.as_f32());
+                let size = step_font_size(current, step);
+                self.write_setting("font_size", serde_json::json!(size as u32), window, cx);
+            }
+            PaletteCommand::ResetFontSize => self.write_setting("font_size", serde_json::Value::Null, window, cx),
             PaletteCommand::Plugin(index) => self.run_plugin_command(index, window, cx),
             PaletteCommand::Quit => self.quit(&Quit, window, cx),
         }
@@ -3323,6 +3435,103 @@ impl Nanosub {
         settings
     }
 
+    /// Installed font families, monospaced ones first, each group in name order. Measured
+    /// once: a family is monospaced when `i` and `M` are equally wide.
+    fn font_families(&mut self, cx: &App) -> &[(String, bool)] {
+        self.font_families.get_or_insert_with(|| {
+            let started = Instant::now();
+            let text_system = cx.text_system();
+            let mut names = text_system.all_font_names();
+            names.retain(|name| !name.starts_with('.'));
+            names.sort_by_key(|name| name.to_lowercase());
+            names.dedup();
+            let size = px(20.0);
+            let mut families: Vec<(String, bool)> = names
+                .into_iter()
+                .map(|name| {
+                    let id = text_system.resolve_font(&font(SharedString::from(name.clone())));
+                    let width = |ch| text_system.advance(id, size, ch).map(|advance| advance.width.as_f32()).ok();
+                    let mono = matches!((width('i'), width('M')), (Some(i), Some(m)) if i > 0.0 && (i - m).abs() < 0.01);
+                    (name, mono)
+                })
+                .collect();
+            families.sort_by_key(|(_, mono)| !mono);
+            if std::env::var_os("NANOSUB_SELFTEST_THEMES").is_some() {
+                println!("selftest themes: listed {} font families in {:?}", families.len(), started.elapsed());
+            }
+            families
+        })
+    }
+
+    /// Sets one key in the user's settings file and applies the result, as if the file had
+    /// been edited and saved. Refused while the settings file is open with unsaved changes.
+    fn write_setting(&mut self, key: &str, value: serde_json::Value, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = settings_path() else {
+            return;
+        };
+        let canonical = std::fs::canonicalize(&path).ok();
+        let open_and_dirty = self.buffers.iter().any(|buffer| {
+            buffer.dirty && buffer.path.as_deref().is_some_and(|open| Some(open) == canonical.as_deref() || open == path)
+        });
+        if open_and_dirty {
+            show_error(window, "settings.json has unsaved changes", "Save or revert it first; nothing was changed.", cx);
+            return;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                show_error(window, &format!("Could not read {}", path.display()), &error.to_string(), cx);
+                return;
+            }
+        };
+        let written = set_setting(text.as_deref(), key, value).and_then(|text| {
+            path.parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .and_then(|_| std::fs::write(&path, text))
+                .map_err(|error| error.to_string())
+        });
+        if let Err(detail) = written {
+            show_error(window, &format!("Could not change {}", path.display()), &detail, cx);
+            return;
+        }
+        self.refresh_settings(window, cx);
+        let project_overrides = self
+            .active_buffer()
+            .and_then(|buffer| buffer.path.as_deref())
+            .and_then(load_project)
+            .is_some_and(|project| !project.settings[key].is_null());
+        if project_overrides {
+            self.show_notice(&format!("{key} saved, but this project's {PROJECT_FILE} sets it for its files"), cx);
+        }
+    }
+
+    /// Called after the theme may have changed: when it did, every editor's highlighter is
+    /// rebuilt (it decides once which names the theme leaves uncoloured, and the new theme may
+    /// colour them) and the change markers are redrawn in the new mode's colours.
+    fn theme_maybe_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = (cx.theme().theme_name().clone(), cx.theme().is_dark());
+        if now == self.applied_theme {
+            return;
+        }
+        let first = self.applied_theme.0.is_empty();
+        self.applied_theme = now;
+        if first {
+            return;
+        }
+        for index in 0..self.buffers.len() {
+            if self.buffers[index].huge.is_some() {
+                continue;
+            }
+            self.buffers[index].editor.update(cx, |editor, cx| {
+                let language = editor.language_name().clone();
+                editor.set_highlighter(language, cx);
+            });
+            self.schedule_diff(index, window, cx);
+        }
+    }
+
     /// Re-reads the user settings and every tab's project settings and applies them.
     fn refresh_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vi_before = self.settings.vi_mode;
@@ -3337,6 +3546,7 @@ impl Nanosub {
             self.minimap_drag = None;
         }
         self.settings.apply_theme(window, cx);
+        self.theme_maybe_changed(window, cx);
         for index in 0..self.buffers.len() {
             let settings = self.settings_for(self.buffers[index].path.as_deref());
             if let Some(view) = self.buffers[index].huge.clone() {
@@ -3389,11 +3599,12 @@ impl Nanosub {
         else {
             return;
         };
-        let color = |kind: diff::Kind| match kind {
+        let dark = cx.theme().is_dark();
+        let color = |kind: diff::Kind| for_mode(match kind {
             diff::Kind::Added => hsla(0.36, 0.65, 0.42, 1.0),
             diff::Kind::Modified => hsla(0.09, 0.9, 0.5, 1.0),
             diff::Kind::Deleted => hsla(0.0, 0.75, 0.5, 1.0),
-        };
+        }, dark);
         marks.hunk_lines = hunks.iter().map(|hunk| hunk.line).collect();
         marks.gutter.set(
             hunks
@@ -3756,7 +3967,12 @@ impl Nanosub {
         let active_file = self.active_buffer()
             .and_then(|buffer| buffer.path.as_deref());
         let (root, files) = match mode {
-            PaletteMode::Commands | PaletteMode::Encodings | PaletteMode::Builds | PaletteMode::Symbols => {
+            PaletteMode::Commands
+            | PaletteMode::Encodings
+            | PaletteMode::Builds
+            | PaletteMode::Symbols
+            | PaletteMode::Themes
+            | PaletteMode::Fonts => {
                 (None, Vec::new())
             }
             _ => match project_root(active_file) {
@@ -3837,6 +4053,35 @@ impl Nanosub {
                     })
                     .collect()
             }
+            PaletteMode::Themes => THEME_CHOICES
+                .iter()
+                .map(|(name, label)| PaletteItem {
+                    label: (*label).to_owned(),
+                    hint: if self.settings.theme == *name { "current".to_owned() } else { String::new() },
+                    target: PaletteTarget::Setting("theme", serde_json::json!(name)),
+                })
+                .collect(),
+            PaletteMode::Fonts => {
+                let default_font = cx.theme().mono_font_family.to_string();
+                let current = self.settings.font_family.clone();
+                let mark = |family: Option<&str>| if current.as_deref() == family { "current" } else { "" };
+                std::iter::once(PaletteItem {
+                    label: format!("Default ({default_font})"),
+                    hint: mark(None).to_owned(),
+                    target: PaletteTarget::Setting("font_family", serde_json::Value::Null),
+                })
+                .chain(self.font_families(cx).iter().map(|(family, mono)| PaletteItem {
+                    label: family.clone(),
+                    hint: match (mark(Some(family)), mono) {
+                        ("", true) => "monospace".to_owned(),
+                        ("", false) => String::new(),
+                        (mark, true) => format!("{mark}, monospace"),
+                        (mark, false) => mark.to_owned(),
+                    },
+                    target: PaletteTarget::Setting("font_family", serde_json::json!(family)),
+                }))
+                .collect()
+            }
             PaletteMode::Search | PaletteMode::Replace => Vec::new(),
         };
         let placeholder = match mode {
@@ -3845,6 +4090,8 @@ impl Nanosub {
             PaletteMode::Encodings => "Reopen the file with encoding",
             PaletteMode::Builds => "Run a build system",
             PaletteMode::Symbols => "Go to symbol",
+            PaletteMode::Themes => "Select a theme",
+            PaletteMode::Fonts => "Select the editor font (monospaced fonts first)",
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
         };
@@ -3995,6 +4242,10 @@ impl Nanosub {
             Some(PaletteTarget::Command(command)) => {
                 self.refocus(window, cx);
                 self.run_palette_command(*command, window, cx);
+            }
+            Some(PaletteTarget::Setting(key, value)) => {
+                self.refocus(window, cx);
+                self.write_setting(key, value.clone(), window, cx);
             }
             None => {
                 // Nothing matched; a bare ":12" still means go to line 12 here.
@@ -6419,6 +6670,158 @@ impl Nanosub {
     }
 }
 
+impl Nanosub {
+    /// `NANOSUB_SELFTEST_THEMES=1` with `NANOSUB_SETTINGS_FILE=<scratch file>` (required, as the
+    /// commands rewrite it): runs Preferences: Select Theme for every choice, Select Font and
+    /// the font-size commands through the same path as the palette, and checks the settings
+    /// file, the loaded settings and the active theme after each step.
+    fn start_themes_self_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(step_pause()).await;
+            if std::env::var_os("NANOSUB_SETTINGS_FILE").is_none() {
+                println!("selftest themes: set NANOSUB_SETTINGS_FILE to a scratch file first");
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
+            let failures = Rc::new(Cell::new(0usize));
+            let check = {
+                let failures = failures.clone();
+                move |label: &str, ok: bool, detail: String| {
+                    if !ok {
+                        failures.set(failures.get() + 1);
+                    }
+                    println!("selftest themes {} {label}: {detail}", if ok { "ok  " } else { "FAIL" });
+                }
+            };
+            let on_disk = |key: &str| -> serde_json::Value {
+                settings_path()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .map(|value| value[key].clone())
+                    .unwrap_or(serde_json::Value::Null)
+            };
+            let pick = |mode: PaletteMode, label: String| -> Box<dyn FnMut(&mut Nanosub, &mut Window, &mut Context<Nanosub>)> {
+                Box::new(move |this, window, cx| {
+                    this.open_palette(mode, window, cx);
+                    if let Some(palette) = this.palette.as_mut() {
+                        palette.selected = palette
+                            .matches
+                            .iter()
+                            .position(|index| palette.items[*index].label == label)
+                            .unwrap_or(usize::MAX);
+                    }
+                    this.accept_palette(window, cx);
+                })
+            };
+            type Step = Box<dyn FnMut(&mut Nanosub, &mut Window, &mut Context<Nanosub>)>;
+            let mut steps: Vec<Step> = Vec::new();
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    this.open_palette(PaletteMode::Themes, window, cx);
+                    let labels: Vec<String> = this.palette.as_ref().map(|palette| palette.items.iter().map(|item| item.label.clone()).collect()).unwrap_or_default();
+                    check("the theme list has every choice", labels.len() == THEME_CHOICES.len(), format!("{labels:?}"));
+                    this.close_palette(window, cx);
+                }));
+            }
+            let mut expect_theme = |label: &str, value: &'static str, name: &'static str, dark: Option<bool>| {
+                steps.push(pick(PaletteMode::Themes, label.to_owned()));
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    let theme = cx.theme();
+                    let dark_now = theme.is_dark();
+                    let wanted_dark = dark.unwrap_or(ThemeMode::from(window.appearance()).is_dark());
+                    check(
+                        &format!("theme {value}"),
+                        on_disk("theme") == value
+                            && this.settings.theme == value
+                            && (name.is_empty() || theme.theme_name().as_ref() == name)
+                            && dark_now == wanted_dark
+                            && this.applied_theme == (theme.theme_name().clone(), dark_now),
+                        format!("file {}, active {:?}, dark {dark_now}, background {:?}", on_disk("theme"), theme.theme_name(), theme.background),
+                    );
+                }));
+            };
+            expect_theme("Dark", "dark", "", Some(true));
+            expect_theme("Foxberry (light)", "foxberry", "Foxberry", Some(false));
+            expect_theme("Foxberry Contrast (light)", "foxberry-contrast", "Foxberry Contrast", Some(false));
+            expect_theme("Light", "light", "", Some(false));
+            expect_theme("System (follow the macOS appearance)", "system", "", None);
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    // Back to Foxberry, to see the colours it brings.
+                    this.write_setting("theme", serde_json::json!("foxberry"), window, cx);
+                    let background = cx.theme().background;
+                    let wanted: Hsla = Rgba::try_from("#EFF2F6").map(Into::into).unwrap_or_default();
+                    check(
+                        "Foxberry's editor background is applied",
+                        (background.l - wanted.l).abs() < 0.01 && (background.h - wanted.h).abs() < 0.01,
+                        format!("{background:?}"),
+                    );
+                    let families = this.font_families(cx).to_vec();
+                    let mono = families.iter().filter(|(_, mono)| *mono).count();
+                    check(
+                        "the font list puts monospaced families first and knows Menlo",
+                        mono > 0
+                            && families.iter().take(mono).all(|(_, mono)| *mono)
+                            && families.iter().any(|(name, mono)| name == "Menlo" && *mono)
+                            && families.iter().any(|(name, mono)| name == "Helvetica" && !*mono),
+                        format!("{} families, {mono} monospaced", families.len()),
+                    );
+                }));
+            }
+            steps.push(pick(PaletteMode::Fonts, "Menlo".to_owned()));
+            {
+                let check = check.clone();
+                steps.push(Box::new(move |this, window, cx| {
+                    check(
+                        "Select Font writes and applies the family",
+                        on_disk("font_family") == "Menlo"
+                            && this.settings.font_family.as_deref() == Some("Menlo")
+                            && this.buffers.iter().all(|buffer| buffer.settings.font_family.as_deref() == Some("Menlo")),
+                        format!("file {}", on_disk("font_family")),
+                    );
+                    let base = cx.theme().mono_font_size.as_f32();
+                    this.run_palette_command(PaletteCommand::IncreaseFontSize, window, cx);
+                    this.run_palette_command(PaletteCommand::IncreaseFontSize, window, cx);
+                    let up = this.settings.font_size;
+                    this.run_palette_command(PaletteCommand::DecreaseFontSize, window, cx);
+                    let down = this.settings.font_size;
+                    check(
+                        "Increase and Decrease Font Size step from the theme size",
+                        up == Some(base + 2.0) && down == Some(base + 1.0) && on_disk("font_size").as_f64() == Some(f64::from(base + 1.0)),
+                        format!("theme size {base}, up {up:?}, down {down:?}, file {}", on_disk("font_size")),
+                    );
+                    this.run_palette_command(PaletteCommand::ResetFontSize, window, cx);
+                    check(
+                        "Reset Font Size writes null",
+                        this.settings.font_size.is_none() && on_disk("font_size").is_null() && on_disk("theme") == "foxberry",
+                        format!("file {}", on_disk("font_size")),
+                    );
+                    let keys = settings_path()
+                        .and_then(|path| std::fs::read_to_string(path).ok())
+                        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                        .and_then(|value| value.as_object().map(|object| object.keys().cloned().collect::<Vec<_>>()))
+                        .unwrap_or_default();
+                    check("the file keeps its other keys in order", keys.first().map(String::as_str) == Some("font_size") && keys.len() >= 20, format!("{keys:?}"));
+                    this.run_palette_command(PaletteCommand::SelectFont, window, cx);
+                    let first = this.palette.as_ref().and_then(|palette| palette.items.first()).map(|item| (item.label.clone(), item.hint.clone()));
+                    check("the font list starts with the default", first.as_ref().is_some_and(|(label, _)| label.starts_with("Default (")), format!("{first:?}"));
+                    this.close_palette(window, cx);
+                }));
+            }
+            for mut step in steps {
+                this.update_in(cx, |this, window, cx| step(this, window, cx)).ok();
+                cx.background_executor().timer(step_pause()).await;
+            }
+            println!("selftest themes: {} failure(s)", failures.get());
+            cx.update(|_, cx| cx.quit()).ok();
+        })
+        .detach();
+    }
+}
+
 impl Render for Nanosub {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
@@ -6615,7 +7018,7 @@ impl Render for Nanosub {
                     .child(if line.is_empty() { " ".to_owned() } else { line.clone() });
                 match location.clone() {
                     Some(location) => row
-                        .text_color(hsla(0.58, 0.8, 0.4, 1.0))
+                        .text_color(for_mode(hsla(0.58, 0.8, 0.4, 1.0), cx.theme().is_dark()))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
                             let location = location.clone();
@@ -6727,9 +7130,10 @@ impl Render for Nanosub {
                 let relative = row.relative.clone();
                 let is_dir = row.is_dir;
                 let status = sidebar.git.get(&row.relative).copied();
-                let tint = status.map(GitStatus::color).or_else(|| {
+                let dark = cx.theme().is_dark();
+                let tint = status.map(|status| status.color(dark)).or_else(|| {
                     (row.is_dir && sidebar.changed_dirs.contains(&row.relative))
-                        .then(|| GitStatus::Modified.color())
+                        .then(|| GitStatus::Modified.color(dark))
                 });
                 div()
                     .id(("sidebar-row", index))
@@ -7546,5 +7950,60 @@ mod tests {
         std::fs::write(root.join("target/x"), "x").unwrap();
         assert_eq!(list_files(&root), vec![PathBuf::from("a.txt")]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn set_setting_changes_one_key_in_place() {
+        let text = "{\n  \"tab_size\": 2,\n  \"theme\": \"light\",\n  \"word_wrap\": true\n}\n";
+        let out = set_setting(Some(text), "theme", serde_json::json!("dark")).unwrap();
+        assert_eq!(out, "{\n  \"tab_size\": 2,\n  \"theme\": \"dark\",\n  \"word_wrap\": true\n}\n");
+        // A new key goes at the end; null is written as null.
+        let out = set_setting(Some(text), "font_size", serde_json::Value::Null).unwrap();
+        assert!(out.ends_with("\"word_wrap\": true,\n  \"font_size\": null\n}\n"), "{out}");
+    }
+
+    #[core::prelude::v1::test]
+    fn set_setting_starts_from_the_defaults_and_refuses_broken_files() {
+        let out = set_setting(None, "theme", serde_json::json!("foxberry")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let defaults: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS_JSON).unwrap();
+        assert_eq!(value["theme"], "foxberry");
+        assert_eq!(value.as_object().unwrap().len(), defaults.as_object().unwrap().len());
+        assert_eq!(value.as_object().unwrap().keys().next().map(String::as_str), Some("font_size"));
+        assert!(set_setting(Some("  \n"), "theme", serde_json::json!("dark")).is_ok());
+        assert!(set_setting(Some("{\"theme\": \"light\","), "theme", serde_json::json!("dark")).is_err());
+        assert!(set_setting(Some("[1, 2]"), "theme", serde_json::json!("dark")).is_err());
+    }
+
+    #[core::prelude::v1::test]
+    fn every_theme_choice_is_accepted_and_the_bundled_ones_load() {
+        for (name, _) in THEME_CHOICES {
+            let mut settings = Settings::default();
+            settings.overlay(&serde_json::json!({ "theme": name }), false);
+            assert_eq!(settings.theme, *name);
+        }
+        let parsed = serde_json::from_str::<ThemeSet>(FOXBERRY_THEMES);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+        let mut settings = Settings::default();
+        settings.overlay(&serde_json::json!({ "theme": "solarized" }), false);
+        assert_eq!(settings.theme, "light");
+        for name in ["foxberry", "foxberry-contrast"] {
+            let theme = bundled_theme(name).unwrap_or_else(|| panic!("{name} is missing"));
+            assert!(!theme.mode.is_dark());
+            let highlight = theme.highlight.expect("syntax colours");
+            // gpui-component 0.11 drops most `editor.*` keys of this section (its own default
+            // theme's too), so the check is on the syntax colours; the editor background
+            // falls back to the theme's `background`, which the conversion sets to the same colour.
+            assert!(highlight.syntax.style("keyword").is_some_and(|style| style.color.is_some()), "{highlight:?}");
+        }
+        assert!(bundled_theme("light").is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn font_size_steps_stay_in_range() {
+        assert_eq!(step_font_size(13.0, 1.0), 14.0);
+        assert_eq!(step_font_size(13.4, -1.0), 12.0);
+        assert_eq!(step_font_size(72.0, 1.0), 72.0);
+        assert_eq!(step_font_size(6.0, -1.0), 6.0);
     }
 }

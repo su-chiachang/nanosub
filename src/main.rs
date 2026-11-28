@@ -100,6 +100,7 @@ actions!(
         FindNext,
         FindPrevious,
         IncrementalFind,
+        SetSyntax,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -445,6 +446,9 @@ struct Buffer {
     /// Set for a file shown in the read-only large-file viewer. `editor` is then an empty
     /// placeholder that is never shown, and nothing may read text from it or write it out.
     huge: Option<Entity<huge::HugeView>>,
+    /// A syntax chosen with View: Set Syntax (a highlighter language key), kept over the one
+    /// the file's extension picks.
+    syntax: Option<String>,
     _subscription: Subscription,
     _observation: Subscription,
 }
@@ -742,6 +746,7 @@ enum PaletteMode {
     Symbols,
     Themes,
     Fonts,
+    Syntaxes,
 }
 
 #[derive(Clone, Copy)]
@@ -804,6 +809,7 @@ enum PaletteCommand {
     FindNext,
     FindPrevious,
     IncrementalFind,
+    SetSyntax,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -878,6 +884,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Find: Find Next", "cmd-g", PaletteCommand::FindNext),
     ("Find: Find Previous", "cmd-shift-g", PaletteCommand::FindPrevious),
     ("Find: Incremental Find", "cmd-i", PaletteCommand::IncrementalFind),
+    ("View: Set Syntax...", "", PaletteCommand::SetSyntax),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -977,6 +984,8 @@ enum PaletteTarget {
     Command(PaletteCommand),
     /// Writes this value of this key to the user's settings file.
     Setting(&'static str, serde_json::Value),
+    /// Highlights the active tab with this language key.
+    Syntax(String),
 }
 
 struct PaletteItem {
@@ -2111,9 +2120,27 @@ fn language_display_name(language: &str) -> String {
         "swift" => "Swift",
         "xml" => "XML",
         "sql" => "SQL",
-        other => return other.to_owned(),
+        other => {
+            return highlight::syntax_for(other).map_or_else(|| other.to_owned(), |syntax| syntax.name.clone());
+        }
     };
     name.to_owned()
+}
+
+/// The syntaxes View: Set Syntax offers: (name, language key), Plain Text first, then by
+/// name. The key is the grammar's first file extension (so comment markers follow it), or its
+/// name when it has none.
+fn syntax_choices() -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> = highlight::syntax_set()
+        .syntaxes()
+        .iter()
+        .filter(|syntax| !syntax.hidden && syntax.name != "Plain Text")
+        .map(|syntax| (syntax.name.clone(), syntax.file_extensions.first().cloned().unwrap_or_else(|| syntax.name.clone())))
+        .collect();
+    choices.sort_by_key(|(name, _)| name.to_lowercase());
+    choices.dedup_by(|a, b| a.0 == b.0);
+    choices.insert(0, ("Plain Text".to_owned(), "plaintext".to_owned()));
+    choices
 }
 
 fn language_for(path: &Path) -> String {
@@ -2405,6 +2432,7 @@ impl Nanosub {
             untitled_number,
             dirty: false,
             huge: None,
+            syntax: None,
             _subscription: subscription,
             _observation: observation,
         }
@@ -2456,6 +2484,7 @@ impl Nanosub {
             untitled_number: 0,
             dirty: false,
             huge: Some(view),
+            syntax: None,
             _subscription: subscription,
             _observation: observation,
         })
@@ -2860,7 +2889,7 @@ impl Nanosub {
             self.refresh_settings(window, cx);
         }
         if let Some(index) = self.buffers.iter().position(|buffer| buffer.editor == editor) {
-            let language = language_for(&path);
+            let language = self.buffers[index].syntax.clone().unwrap_or_else(|| language_for(&path));
             editor.update(cx, |editor, cx| {
                 if editor.language_name().as_ref() != language {
                     editor.set_highlighter(language, cx);
@@ -3069,6 +3098,9 @@ impl Nanosub {
             "dirty": buffer.dirty,
             "cursor": [cursor.line, cursor.character],
         });
+        if let Some(syntax) = &buffer.syntax {
+            entry["syntax"] = serde_json::Value::String(syntax.clone());
+        }
         if buffer.dirty || buffer.path.is_none() {
             entry["text"] = serde_json::Value::String(text.to_string());
         }
@@ -3146,6 +3178,9 @@ impl Nanosub {
                 self.buffers[before]
                     .editor
                     .update(cx, |editor, cx| editor.set_cursor_position(position, window, cx));
+            }
+            if let Some(syntax) = entry["syntax"].as_str() {
+                self.set_buffer_syntax(before, syntax.to_owned(), cx);
             }
             restored_indexes.push((position, before));
         }
@@ -3351,6 +3386,7 @@ impl Nanosub {
             PaletteCommand::FindNext => self.find_next(true, window, cx),
             PaletteCommand::FindPrevious => self.find_next(false, window, cx),
             PaletteCommand::IncrementalFind => self.run_palette_command(PaletteCommand::FindInFile, window, cx),
+            PaletteCommand::SetSyntax => self.open_palette(PaletteMode::Syntaxes, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -4222,6 +4258,19 @@ impl Nanosub {
         });
     }
 
+    /// Highlights a tab with a language key from View: Set Syntax and remembers it, unless it
+    /// is the one the file's extension already picks.
+    fn set_buffer_syntax(&mut self, index: usize, key: String, cx: &mut Context<Self>) {
+        let buffer = &mut self.buffers[index];
+        let by_extension = buffer.path.as_deref().map(language_for);
+        buffer.syntax = (by_extension.as_deref() != Some(key.as_str())).then(|| key.clone());
+        if let Some(view) = &buffer.huge {
+            view.update(cx, |view, cx| view.set_language(key, cx));
+        } else {
+            buffer.editor.update(cx, |editor, cx| editor.set_highlighter(key, cx));
+        }
+    }
+
     /// Runs a text command from `textops` on the active tab: one edit, one undo step, then the
     /// selection the command asked for. The large-file viewer is read-only.
     fn run_text_command(
@@ -4432,7 +4481,8 @@ impl Nanosub {
             | PaletteMode::Builds
             | PaletteMode::Symbols
             | PaletteMode::Themes
-            | PaletteMode::Fonts => Vec::new(),
+            | PaletteMode::Fonts
+            | PaletteMode::Syntaxes => Vec::new(),
             _ => {
                 let mut files = listed_files(&self.project_folders());
                 // Recently used files first (stable, so the rest keep their order).
@@ -4532,6 +4582,17 @@ impl Nanosub {
                 }))
                 .collect()
             }
+            PaletteMode::Syntaxes => {
+                let current = self.active_buffer().map(|buffer| buffer.editor.read(cx).language_name().to_string()).unwrap_or_default();
+                syntax_choices()
+                    .into_iter()
+                    .map(|(name, key)| PaletteItem {
+                        hint: if language_display_name(&current) == name { "current".to_owned() } else { String::new() },
+                        label: name,
+                        target: PaletteTarget::Syntax(key),
+                    })
+                    .collect()
+            }
             PaletteMode::Search | PaletteMode::Replace => Vec::new(),
         };
         let placeholder = match mode {
@@ -4542,6 +4603,7 @@ impl Nanosub {
             PaletteMode::Symbols => "Go to symbol",
             PaletteMode::Themes => "Select a theme",
             PaletteMode::Fonts => "Select the editor font (monospaced fonts first)",
+            PaletteMode::Syntaxes => "Set the syntax of this tab",
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
         };
@@ -4691,6 +4753,13 @@ impl Nanosub {
             Some(PaletteTarget::Setting(key, value)) => {
                 self.refocus(window, cx);
                 self.write_setting(key, value.clone(), window, cx);
+            }
+            Some(PaletteTarget::Syntax(key)) => {
+                self.refocus(window, cx);
+                if let Some(index) = self.active_index() {
+                    self.set_buffer_syntax(index, key.clone(), cx);
+                    cx.notify();
+                }
             }
             None => {
                 // Nothing matched; a bare ":12" still means go to line 12 here.
@@ -7763,6 +7832,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &FindNext, window, cx| this.run_palette_command(PaletteCommand::FindNext, window, cx)))
             .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.run_palette_command(PaletteCommand::FindPrevious, window, cx)))
             .on_action(cx.listener(|this, _: &IncrementalFind, window, cx| this.run_palette_command(PaletteCommand::IncrementalFind, window, cx)))
+            .on_action(cx.listener(|this, _: &SetSyntax, window, cx| this.run_palette_command(PaletteCommand::SetSyntax, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -8555,6 +8625,22 @@ mod tests {
         assert_eq!(keys("Find: Find..."), Some("cmd-f"));
         assert_eq!(keys("Find: Replace..."), Some("cmd-alt-f"));
         assert_eq!(keys("Find: In Project..."), Some("cmd-shift-f"));
+    }
+
+    #[core::prelude::v1::test]
+    fn set_syntax_lists_plain_text_first_and_keys_by_extension() {
+        let choices = syntax_choices();
+        assert_eq!(choices[0], ("Plain Text".to_owned(), "plaintext".to_owned()));
+        assert!(choices.iter().any(|(name, key)| name == "Rust" && key == "rs"));
+        assert!(choices.iter().any(|(name, _)| name == "Python"));
+        let names: Vec<&String> = choices.iter().map(|(name, _)| name).collect();
+        let mut sorted = names[1..].to_vec();
+        sorted.sort_by_key(|name| name.to_lowercase());
+        assert_eq!(names[1..], sorted[..]);
+        // Every key finds its grammar again, and an unmapped extension shows the grammar's name.
+        assert!(choices[1..].iter().all(|(_, key)| highlight::syntax_for(key).is_some()));
+        assert_eq!(language_display_name("pl"), "Perl");
+        assert_eq!(language_display_name("nosuchthing"), "nosuchthing");
     }
 
     #[core::prelude::v1::test]

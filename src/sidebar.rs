@@ -478,7 +478,7 @@ impl Nanosub {
                     self.buffers[index] = buffer;
                 }
             } else {
-                let language = language_for(&new_path);
+                let language = self.buffers[index].syntax.clone().unwrap_or_else(|| language_for(&new_path));
                 self.buffers[index].editor.update(cx, |editor, cx| {
                     if editor.language_name().as_ref() != language {
                         editor.set_highlighter(language, cx);

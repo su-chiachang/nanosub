@@ -14,6 +14,7 @@ mod plugin;
 mod minimap;
 mod settings_ui;
 mod sidebar;
+mod column_selftest;
 use sidebar::Sidebar;
 
 use std::cell::{Cell, RefCell};
@@ -130,6 +131,7 @@ fn automation_running() -> bool {
         "NANOSUB_SELFTEST_PLUGINS",
         "NANOSUB_SELFTEST_MINIMAP",
         "NANOSUB_SELFTEST_THEMES",
+        "NANOSUB_SELFTEST_COLUMN",
         "NANOSUB_BENCH_SCROLL",
         "NANOSUB_BENCH_TYPE",
         "NANOSUB_BENCH_HUGE",
@@ -2200,6 +2202,8 @@ impl Nanosub {
             this.start_minimap_self_test(window, cx);
         } else if std::env::var_os("NANOSUB_SELFTEST_THEMES").is_some() {
             this.start_themes_self_test(window, cx);
+        } else if std::env::var_os("NANOSUB_SELFTEST_COLUMN").is_some() {
+            this.start_column_self_test(window, cx);
         }
         if std::env::var_os("NANOSUB_PRINT_TABS").is_some() {
             println!("tabs at start: {}", this.summary());
@@ -7854,6 +7858,9 @@ fn main() {
             // cmd-alt-f replace.
             KeyBinding::new("cmd-shift-f", FindInProject, Some("Input")),
             KeyBinding::new("cmd-alt-f", gpui_kit::component::input::Replace, Some("Input")),
+            // Sublime's keyboard column selection; gpui-kit's own cmd-alt-up/down stay.
+            KeyBinding::new("ctrl-shift-up", gpui_kit::base::input::AddCursorAbove, Some("Input")),
+            KeyBinding::new("ctrl-shift-down", gpui_kit::base::input::AddCursorBelow, Some("Input")),
             KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("escape", CloseSettings, Some("SettingsScreen")),

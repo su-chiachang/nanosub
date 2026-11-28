@@ -23,6 +23,8 @@ What it is now: a multi-tab editor with a command palette, fuzzy file open, proj
 | cmd-shift-l | Split a multi-line selection into one cursor per line |
 | cmd-r | Goto Symbol: the functions, classes, structs and headings of the active file |
 | cmd-shift-h | Replace in project (`find => replacement`, preview first) |
+| cmd-f | Find in the file (gpui-kit's find panel: match count, previous and next, `Aa` for case-sensitive) |
+| cmd-alt-f | Replace in the file: the same panel with a replace field, Replace (one, then the next) and Replace All |
 | cmd-shift-f | Find in project (text, or `re:` regex; add `case:` and `word:`; up to 200 matches; Enter opens the match at its line) |
 | cmd-k cmd-b | Toggle the sidebar file tree |
 | cmd-b, cmd-shift-b | Run the first build system, choose one (see Build systems) |
@@ -168,7 +170,7 @@ When a file is opened its indentation is guessed from the first 1,000 lines (tab
 - Find and replace accept prefixes in any combination: `re:` regular expression, `case:` case-sensitive, `word:` whole word (for example `word:case:foo`, `re:word:fo+`). A prefix with nothing after it shows a message instead of matching every line. Checked with real input: `word:fo` found nothing, `word:case:foo` found the three `foo` lines, `case:FOO` found nothing.
 - `cargo test --release` now runs 10 unit tests (fuzzy scoring, indentation detection and conversion, trailing white space, line-ending classification, encodings including UTF-16 and BOM, find prefixes, replace planning with CRLF and non-UTF-8 files, git and plain file lists). `gpui_kit::*` shadows `#[test]`, so the tests use `#[core::prelude::v1::test]`.
 
-Not built from phase 2: Goto Anything's prefix modes (symbol, word, line), file preview, a replace field in the file-level find bar, context lines for find-in-files.
+Not built from phase 2: Goto Anything's prefix modes (symbol, word, line), file preview, context lines for find-in-files.
 
 ## Files changed outside nanosub
 
@@ -220,6 +222,12 @@ The typing numbers come from `NANOSUB_BENCH_TYPE=<line>` (optionally `NANOSUB_BE
 Found on the way, not fixed here: while any accessibility client is attached (a screen reader, or a UI automation tool such as the one I test with), gpui-base copies the whole document every frame and builds per-line text runs, and `Input` resets the option that controls this on every render. With `sqlite3.c` one automation click took the process from 224 MB to about 1 GB at 100% CPU. Without such a client nothing like it happens (every measurement above had none). It needs a change in gpui-base or gpui-component (expose only the visible lines, or let the application turn the value off for large documents); I did not vendor a patched copy.
 
 Not checked in the large-file work: files over about 10 MB, a file of one very long line (lines over 20,000 bytes are left uncoloured), and typing at the far end of a large file through real keyboard events (the in-process benchmark was used because automation queries distort it).
+
+## Find and replace in the file
+
+`cmd-f` (Find: Find...) opens gpui-kit's find panel above the editor; `cmd-alt-f` (Find: Replace..., Sublime's key) opens it with the replace field, Replace and Replace All. The panel's own button switches between the two, and `Aa` makes the match case-sensitive (off by default). The panel was always there; its replace button and toggles were blank because the app did not register gpui-kit's icons (fixed with the sidebar work), and gpui-kit also bound `cmd-shift-f` to this replace panel inside the editor, which beat nanosub's global Find in Project binding. `cmd-shift-f` is now bound to Find in Project in the editor too. In the large-file viewer, Find: Find... opens the viewer's own find bar and Find: Replace... is refused (the viewer is read-only).
+
+Checked: a unit test for the commands and their keys; on screen, with the commands bound to F-keys in a scratch keymap (the Zhuyin input source keeps cmd chords from reaching the app in testing): Replace on `foo` in a three-line file showed both fields and 1/5 matches; `Aa` gave 1/4 (`Foo` left out); Replace changed the first match and moved to 1/3; Replace All changed the rest and kept `Foo`; Find: Find... reopened the panel without the replace row and with case-sensitive still on. Not checked: the real `cmd-f`, `cmd-alt-f` and `cmd-shift-f` keys, and Undo after Replace All. Missing against Sublime: regular-expression, whole-word and in-selection toggles in this panel (gpui-kit's matcher is literal text; project-wide find and replace have `re:`, `case:` and `word:`), preserve case, and Find All / Replace in selection.
 
 ## Project folders
 

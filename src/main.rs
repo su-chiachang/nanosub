@@ -30,6 +30,7 @@ use gpui_kit::component::input::{
     Position as CursorPosition, TabSize,
 };
 use gpui_kit::component::RopeExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry, ThemeSet};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -101,6 +102,10 @@ actions!(
         FindPrevious,
         IncrementalFind,
         SetSyntax,
+        SaveAll,
+        CloseOtherTabs,
+        CloseTabsToRight,
+        CloseAll,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -749,6 +754,13 @@ enum PaletteMode {
     Syntaxes,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CloseWhich {
+    Others,
+    ToTheRight,
+    All,
+}
+
 #[derive(Clone, Copy)]
 enum PaletteCommand {
     Open,
@@ -810,6 +822,10 @@ enum PaletteCommand {
     FindPrevious,
     IncrementalFind,
     SetSyntax,
+    SaveAll,
+    CloseOtherTabs,
+    CloseTabsToRight,
+    CloseAll,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -885,6 +901,10 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Find: Find Previous", "cmd-shift-g", PaletteCommand::FindPrevious),
     ("Find: Incremental Find", "cmd-i", PaletteCommand::IncrementalFind),
     ("View: Set Syntax...", "", PaletteCommand::SetSyntax),
+    ("File: Save All", "cmd-alt-s", PaletteCommand::SaveAll),
+    ("File: Close Other Tabs", "", PaletteCommand::CloseOtherTabs),
+    ("File: Close Tabs to the Right", "", PaletteCommand::CloseTabsToRight),
+    ("File: Close All", "", PaletteCommand::CloseAll),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -2952,6 +2972,118 @@ impl Nanosub {
         .detach();
     }
 
+    /// Which tabs Close Other Tabs, Close Tabs to the Right and Close All mean, around the tab
+    /// `id` (the active one for the palette): the same group for the first two, every tab for
+    /// the last.
+    fn tabs_to_close(&self, id: Option<u64>, which: CloseWhich) -> Vec<u64> {
+        if which == CloseWhich::All {
+            return self.buffers.iter().map(|buffer| buffer.id).collect();
+        }
+        let Some(id) = id else {
+            return Vec::new();
+        };
+        let Some(group) = self.groups.groups().iter().find(|group| group.tabs.contains(&id)) else {
+            return Vec::new();
+        };
+        let position = group.tabs.iter().position(|tab| *tab == id).unwrap_or(0);
+        match which {
+            CloseWhich::Others => group.tabs.iter().copied().filter(|tab| *tab != id).collect(),
+            CloseWhich::ToTheRight => group.tabs[position + 1..].to_vec(),
+            CloseWhich::All => unreachable!(),
+        }
+    }
+
+    /// Closes these tabs. Saved ones close at once; if some have unsaved changes, one dialog
+    /// asks whether to discard them, keep those open, or cancel.
+    fn close_tabs(&mut self, ids: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty: Vec<u64> = ids.iter().copied().filter(|id| self.index_of(*id).is_some_and(|index| self.buffers[index].dirty)).collect();
+        let close = |this: &mut Self, ids: &[u64], window: &mut Window, cx: &mut Context<Self>| {
+            for id in ids {
+                if let Some(index) = this.index_of(*id) {
+                    this.remove_buffer(index, window, cx);
+                }
+            }
+        };
+        if dirty.is_empty() {
+            close(self, &ids, window, cx);
+            return;
+        }
+        let names: Vec<String> = dirty
+            .iter()
+            .filter_map(|id| self.index_of(*id))
+            .map(|index| self.buffers[index].title().trim_end_matches(" \u{25cf}").to_owned())
+            .collect();
+        let message = if names.len() == 1 {
+            format!("Discard changes to {}?", names[0])
+        } else {
+            format!("Discard changes to {} tabs?", names.len())
+        };
+        let detail = if names.len() == 1 { "The other tabs close either way.".to_owned() } else { names.join(", ") };
+        let receiver = window.prompt(PromptLevel::Warning, &message, Some(&detail), &["Discard", "Keep Unsaved Tabs", "Cancel"], cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = receiver.await;
+            this.update_in(cx, |this, window, cx| match answer {
+                Ok(0) => close(this, &ids, window, cx),
+                Ok(1) => {
+                    let saved: Vec<u64> = ids.iter().copied().filter(|id| !dirty.contains(id)).collect();
+                    close(this, &saved, window, cx);
+                }
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn close_some(&mut self, which: CloseWhich, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active_buffer().map(|buffer| buffer.id);
+        let ids = self.tabs_to_close(active, which);
+        self.close_tabs(ids, window, cx);
+    }
+
+    /// Sublime's cmd-alt-s: saves every tab with unsaved changes that has a file. Untitled tabs
+    /// are left alone (they would each need a Save As dialog).
+    fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<(Entity<EditorState>, PathBuf)> = self
+            .buffers
+            .iter()
+            .filter(|buffer| buffer.dirty && buffer.huge.is_none())
+            .filter_map(|buffer| buffer.path.clone().map(|path| (buffer.editor.clone(), path)))
+            .collect();
+        for (editor, path) in targets {
+            self.write_buffer(editor, path, window, cx);
+        }
+    }
+
+    /// The right-click menu on a tab's title.
+    fn tab_menu(&self, id: u64, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let this = cx.weak_entity();
+        move |menu, _, _| {
+            let item = |label: &'static str, which: Option<CloseWhich>| {
+                let this = this.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| match which {
+                        None => {
+                            if let Some(index) = this.index_of(id) {
+                                this.close_index(index, window, cx);
+                            }
+                        }
+                        Some(which) => {
+                            let ids = this.tabs_to_close(Some(id), which);
+                            this.close_tabs(ids, window, cx);
+                        }
+                    })
+                    .ok();
+                })
+            };
+            menu.item(item("Close", None))
+                .item(item("Close Other Tabs", Some(CloseWhich::Others)))
+                .item(item("Close Tabs to the Right", Some(CloseWhich::ToTheRight)))
+                .separator()
+                .item(item("Close All", Some(CloseWhich::All)))
+        }
+    }
+
     fn remove_buffer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let removed = self.buffers.remove(index);
         // The group picks its next active tab, and closes if this was its last one.
@@ -3387,6 +3519,10 @@ impl Nanosub {
             PaletteCommand::FindPrevious => self.find_next(false, window, cx),
             PaletteCommand::IncrementalFind => self.run_palette_command(PaletteCommand::FindInFile, window, cx),
             PaletteCommand::SetSyntax => self.open_palette(PaletteMode::Syntaxes, window, cx),
+            PaletteCommand::SaveAll => self.save_all(window, cx),
+            PaletteCommand::CloseOtherTabs => self.close_some(CloseWhich::Others, window, cx),
+            PaletteCommand::CloseTabsToRight => self.close_some(CloseWhich::ToTheRight, window, cx),
+            PaletteCommand::CloseAll => self.close_some(CloseWhich::All, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -6611,7 +6747,9 @@ impl Nanosub {
                             }
                         });
                     });
-                Tab::new().label(buffer.title()).suffix(close_button)
+                let menu = self.tab_menu(id, cx);
+                let label = div().id(("tab-label", id as usize)).child(buffer.title()).context_menu(menu);
+                Tab::new().child(label).suffix(close_button)
             })
             .collect();
         let bar = TabBar::new(("tabs", group)).children(tabs).on_click(move |position, window, cx| {
@@ -7833,6 +7971,10 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.run_palette_command(PaletteCommand::FindPrevious, window, cx)))
             .on_action(cx.listener(|this, _: &IncrementalFind, window, cx| this.run_palette_command(PaletteCommand::IncrementalFind, window, cx)))
             .on_action(cx.listener(|this, _: &SetSyntax, window, cx| this.run_palette_command(PaletteCommand::SetSyntax, window, cx)))
+            .on_action(cx.listener(|this, _: &SaveAll, window, cx| this.run_palette_command(PaletteCommand::SaveAll, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| this.run_palette_command(PaletteCommand::CloseOtherTabs, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTabsToRight, window, cx| this.run_palette_command(PaletteCommand::CloseTabsToRight, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseAll, window, cx| this.run_palette_command(PaletteCommand::CloseAll, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -8232,6 +8374,7 @@ fn main() {
             KeyBinding::new("cmd-g", FindNext, None),
             KeyBinding::new("cmd-shift-g", FindPrevious, None),
             KeyBinding::new("cmd-i", IncrementalFind, None),
+            KeyBinding::new("cmd-alt-s", SaveAll, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
             KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
             KeyBinding::new("cmd-u", UndoSelection, None),

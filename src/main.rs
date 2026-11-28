@@ -2947,6 +2947,13 @@ impl Nanosub {
                 self.open_huge(path.clone(), window, cx);
                 if self.buffers.len() > before {
                     restored_indexes.push((position, before));
+                    // A legacy encoding chosen for the viewer is kept across restarts.
+                    if let Encoding::Legacy(legacy) = Encoding::from_key(entry["encoding"].as_str().unwrap_or("utf8"))
+                        && let Some(view) = self.buffers[before].huge.clone()
+                        && view.update(cx, |view, cx| view.set_legacy_encoding(Some(legacy), cx)).is_ok()
+                    {
+                        self.buffers[before].encoding = Encoding::Legacy(legacy);
+                    }
                 }
                 continue;
             }
@@ -3424,8 +3431,23 @@ impl Nanosub {
         let Some(buffer) = self.active_buffer() else {
             return;
         };
-        if buffer.huge.is_some() {
-            self.refuse_read_only("Reopen with Encoding", window, cx);
+        if let Some(view) = buffer.huge.clone() {
+            // The viewer decodes the visible rows itself; nothing is read up front.
+            let legacy = match encoding {
+                Encoding::Utf8 => Ok(None),
+                Encoding::Legacy(legacy) => Ok(Some(legacy)),
+                Encoding::Utf16Le | Encoding::Utf16Be => Err("The large-file viewer shows UTF-8 and the single- and multi-byte legacy encodings, not UTF-16. Use File: Open in Editor Anyway for a UTF-16 file.".to_owned()),
+            };
+            let applied = legacy.and_then(|legacy| view.update(cx, |view, cx| view.set_legacy_encoding(legacy, cx)));
+            match applied {
+                Ok(()) => {
+                    if let Some(index) = self.active_index() {
+                        self.buffers[index].encoding = encoding;
+                    }
+                }
+                Err(detail) => show_error(window, &format!("Cannot show this file as {}", encoding.label()), &detail, cx),
+            }
+            self.refocus(window, cx);
             return;
         }
         let Some(path) = buffer.path.clone() else {

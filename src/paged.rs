@@ -329,7 +329,7 @@ impl PagedText {
     }
 
     /// The row starting at `start`, without its line ending, and where the next one starts.
-    fn row_at(&self, start: u64) -> (Range<u64>, Option<u64>) {
+    pub fn row_at(&self, start: u64) -> (Range<u64>, Option<u64>) {
         let next = self.next_line(start);
         let end = next.unwrap_or(self.len);
         let mut content_end = end;
@@ -574,12 +574,19 @@ pub enum Matcher {
 
 impl Matcher {
     /// None for an empty needle (or one the case-insensitive engine rejects).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(needle: &str, case_insensitive: bool) -> Option<Self> {
+        Self::from_bytes(needle.as_bytes(), case_insensitive)
+    }
+
+    /// Like `new`, for a needle already encoded in the file's encoding.
+    pub fn from_bytes(needle: &[u8], case_insensitive: bool) -> Option<Self> {
         if needle.is_empty() {
             return None;
         }
-        if case_insensitive && needle.bytes().any(|byte| byte.is_ascii_alphabetic()) {
-            let pattern = regex::escape(needle);
+        if case_insensitive && needle.iter().any(|byte| byte.is_ascii_alphabetic()) {
+            // Byte-level, so a needle that is not UTF-8 still works: escape every byte.
+            let pattern: String = needle.iter().map(|byte| format!("\\x{byte:02x}")).collect();
             regex::bytes::RegexBuilder::new(&pattern)
                 .case_insensitive(true)
                 .unicode(false)
@@ -587,7 +594,7 @@ impl Matcher {
                 .ok()
                 .map(|regex| Matcher::IgnoreAsciiCase(regex, needle.len()))
         } else {
-            let bytes = needle.as_bytes().to_vec();
+            let bytes = needle.to_vec();
             Some(Matcher::Exact(
                 memchr::memmem::Finder::new(&bytes).into_owned(),
                 memchr::memmem::FinderRev::new(&bytes).into_owned(),
@@ -761,7 +768,76 @@ fn is_hidden_control(character: char) -> bool {
         || matches!(character, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn display_line(bytes: &[u8], tab_size: usize) -> DisplayLine {
+    display_line_in(bytes, tab_size, None)
+}
+
+/// The characters of `bytes` decoded with `encoding`, each with the offset of its first
+/// source byte; a malformed sequence gives one U+FFFD. Fed a byte at a time so every
+/// character's source is known (a row is at most `MAX_DISPLAY_BYTES` long).
+pub fn decode_chars(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> Vec<(char, usize)> {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut buffer = String::with_capacity(16);
+    let mut char_start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        let last = index + 1 == bytes.len();
+        let mut input = std::slice::from_ref(byte);
+        loop {
+            buffer.clear();
+            buffer.reserve(16);
+            let (result, read) = decoder.decode_to_string_without_replacement(input, &mut buffer, last);
+            for character in buffer.chars() {
+                out.push((character, char_start));
+            }
+            if !buffer.is_empty() {
+                char_start = index + 1;
+            }
+            input = &input[read..];
+            match result {
+                encoding_rs::DecoderResult::InputEmpty => break,
+                encoding_rs::DecoderResult::OutputFull => continue,
+                encoding_rs::DecoderResult::Malformed(_, extra) => {
+                    out.push(('\u{fffd}', char_start));
+                    // `extra` bytes after the bad sequence were read already; they belong to
+                    // the next character, which the decoder emits later.
+                    char_start = (index + 1 - input.len()).saturating_sub(extra as usize);
+                    if input.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `display_line` for a file in a legacy encoding (`None` is lossy UTF-8).
+pub fn display_line_in(bytes: &[u8], tab_size: usize, encoding: Option<&'static encoding_rs::Encoding>) -> DisplayLine {
+    let Some(encoding) = encoding.filter(|encoding| *encoding != encoding_rs::UTF_8) else {
+        return display_line_utf8(bytes, tab_size);
+    };
+    let tab_size = tab_size.clamp(1, 16);
+    let cut = bytes.len().min(MAX_DISPLAY_BYTES);
+    let mut line = DisplayLine {
+        text: String::with_capacity(cut + 8),
+        chars: Vec::with_capacity(cut + 1),
+        shown: cut as u32,
+        truncated: cut < bytes.len(),
+    };
+    let mut column = 0usize;
+    for (character, at) in decode_chars(&bytes[..cut], encoding) {
+        line.push_display(character, at, tab_size, &mut column);
+    }
+    if line.truncated {
+        line.chars.push((line.text.len() as u32, cut as u32));
+        line.text.push('\u{2026}');
+    }
+    line
+}
+
+fn display_line_utf8(bytes: &[u8], tab_size: usize) -> DisplayLine {
     let tab_size = tab_size.clamp(1, 16);
     let mut cut = bytes.len().min(MAX_DISPLAY_BYTES);
     if cut < bytes.len() {
@@ -814,6 +890,38 @@ pub fn display_line(bytes: &[u8], tab_size: usize) -> DisplayLine {
 }
 
 impl DisplayLine {
+    /// Appends one decoded character: tabs expanded, hidden controls drawn as a dot.
+    fn push_display(&mut self, character: char, source: usize, tab_size: usize, column: &mut usize) {
+        let mut push = |character: char| {
+            self.chars.push((self.text.len() as u32, source as u32));
+            self.text.push(character);
+        };
+        if character == '\t' {
+            let width = tab_size - *column % tab_size;
+            for _ in 0..width {
+                push(' ');
+            }
+            *column += width;
+        } else if is_hidden_control(character) {
+            push('\u{b7}');
+            *column += 1;
+        } else {
+            push(character);
+            *column += 1;
+        }
+    }
+
+    /// Whether every character is drawn one column wide in a monospace font (ASCII only), so
+    /// columns can stand for positions.
+    pub fn is_ascii(&self) -> bool {
+        self.text.is_ascii()
+    }
+
+    /// Byte offset in `text` where character `index` starts (`text.len()` past the end).
+    pub fn char_text_offset(&self, index: usize) -> usize {
+        self.text_offset(index)
+    }
+
     /// Number of characters (columns, for a monospace font) drawn.
     pub fn columns(&self) -> usize {
         self.chars.len()
@@ -1263,5 +1371,42 @@ mod tests {
             at = text.next_line(at).unwrap_or(at);
         }
         println!("10,000 next_line from a third in: {:?}, rss {} KB", walk.elapsed(), rss_kb());
+    }
+
+    #[core::prelude::v1::test]
+    fn legacy_rows_decode_with_sources() {
+        // "a中b" in GBK: 'a', D6 D0, 'b'.
+        let gbk = [b'a', 0xd6, 0xd0, b'b'];
+        let chars = decode_chars(&gbk, encoding_rs::GBK);
+        assert_eq!(chars, vec![('a', 0), ('中', 1), ('b', 3)]);
+        // A lone lead byte before ASCII: one replacement, the ASCII kept with its own offset.
+        let broken = [0xd6, b' ', b'y'];
+        let chars = decode_chars(&broken, encoding_rs::GBK);
+        assert_eq!(chars.iter().map(|(c, _)| *c).collect::<String>(), "\u{fffd} y");
+        assert_eq!(chars[1].1, 1);
+        assert_eq!(chars.last().map(|(_, at)| *at), Some(2));
+        // Big5 with a tab: the tab expands, sources still point at the bytes.
+        let (encoded, _, _) = encoding_rs::BIG5.encode("\t繁體");
+        let line = display_line_in(&encoded, 4, Some(encoding_rs::BIG5));
+        assert_eq!(line.text, "    繁體");
+        assert_eq!(line.text_range(1..3), 4..7);
+        assert_eq!(line.source_at_column(5, encoded.len()), 3);
+        // Shift JIS and a single-byte encoding.
+        let (encoded, _, _) = encoding_rs::SHIFT_JIS.encode("日本");
+        assert_eq!(display_line_in(&encoded, 4, Some(encoding_rs::SHIFT_JIS)).text, "日本");
+        assert_eq!(display_line_in(&[0xe9, b't', 0xe9], 4, Some(encoding_rs::WINDOWS_1252)).text, "été");
+        // UTF-8 (or none) keeps the old path.
+        assert_eq!(display_line_in("é".as_bytes(), 4, Some(encoding_rs::UTF_8)).text, "é");
+    }
+
+    #[core::prelude::v1::test]
+    fn byte_needles_match_in_legacy_text() {
+        let (needle, _, _) = encoding_rs::GBK.encode("中文");
+        let (haystack, _, _) = encoding_rs::GBK.encode("abc中文def中文");
+        let matcher = Matcher::from_bytes(&needle, true).unwrap();
+        assert_eq!(matcher.find_all(&haystack), vec![3..7, 10..14]);
+        let (needle, _, _) = encoding_rs::GBK.encode("Def");
+        assert_eq!(Matcher::from_bytes(&needle, true).unwrap().find_all(&haystack), vec![7..10]);
+        assert!(Matcher::from_bytes(&needle, false).unwrap().find_all(&haystack).is_empty());
     }
 }

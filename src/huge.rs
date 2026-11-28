@@ -32,7 +32,18 @@ actions!(
         Find,
         FindNext,
         FindPrevious,
-        CopySelection
+        CopySelection,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectPageUp,
+        SelectPageDown,
+        SelectLineStart,
+        SelectLineEnd,
+        SelectFileStart,
+        SelectFileEnd,
+        SelectAll
     ]
 );
 
@@ -57,6 +68,19 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-f3", FindPrevious, context),
         KeyBinding::new("cmd-shift-g", FindPrevious, context),
         KeyBinding::new("cmd-c", CopySelection, context),
+        KeyBinding::new("shift-left", SelectLeft, context),
+        KeyBinding::new("shift-right", SelectRight, context),
+        KeyBinding::new("shift-up", SelectUp, context),
+        KeyBinding::new("shift-down", SelectDown, context),
+        KeyBinding::new("shift-pageup", SelectPageUp, context),
+        KeyBinding::new("shift-pagedown", SelectPageDown, context),
+        KeyBinding::new("cmd-shift-left", SelectLineStart, context),
+        KeyBinding::new("cmd-shift-right", SelectLineEnd, context),
+        KeyBinding::new("shift-home", SelectFileStart, context),
+        KeyBinding::new("shift-end", SelectFileEnd, context),
+        KeyBinding::new("cmd-shift-up", SelectFileStart, context),
+        KeyBinding::new("cmd-shift-down", SelectFileEnd, context),
+        KeyBinding::new("cmd-a", SelectAll, context),
     ]
 }
 
@@ -76,6 +100,41 @@ enum Drag {
 struct DrawnRow {
     range: Range<u64>,
     display: DisplayLine,
+    /// For a row with characters other than ASCII (CJK, emoji, accents from a fallback font):
+    /// the x position of every character boundary as the font lays them out, since such
+    /// characters are not one column wide. None for ASCII rows, which use columns.
+    xs: Option<Vec<f32>>,
+}
+
+impl DrawnRow {
+    /// x of character boundary `index` (0 is the row's start).
+    fn x_of(&self, index: usize, char_width: f32) -> f32 {
+        match &self.xs {
+            Some(xs) => xs.get(index).or(xs.last()).copied().unwrap_or(0.0),
+            None => index as f32 * char_width,
+        }
+    }
+
+    /// Width of the whole row.
+    fn width(&self, char_width: f32) -> f32 {
+        self.x_of(self.display.columns(), char_width)
+    }
+
+    /// The character boundary closest to `x`.
+    fn index_at(&self, x: f32, char_width: f32) -> usize {
+        match &self.xs {
+            Some(xs) => {
+                let after = xs.partition_point(|edge| *edge < x);
+                match after {
+                    0 => 0,
+                    _ if after >= xs.len() => xs.len() - 1,
+                    _ if x - xs[after - 1] <= xs[after] - x => after - 1,
+                    _ => after,
+                }
+            }
+            None => (x / char_width).round().max(0.0) as usize,
+        }
+    }
 }
 
 /// Layout numbers from the last frame.
@@ -140,6 +199,10 @@ pub struct HugeView {
     sweep: Option<Sweep>,
     /// The file's language, for colouring the visible rows.
     language: Option<String>,
+    /// The legacy encoding chosen with File: Reopen with Encoding (None: lossy UTF-8).
+    legacy: Option<&'static encoding_rs::Encoding>,
+    /// Keep this offset (the end of the selection moved by the keyboard) in view horizontally.
+    reveal_byte: Option<u64>,
     /// Colour spans of a window of the file (absolute offsets), parsed from a fresh state.
     colours: Option<(Range<u64>, Colours)>,
     /// The window being parsed in the background.
@@ -217,6 +280,99 @@ pub fn flatten_styles(len: usize, layers: &[(Range<usize>, HighlightStyle)]) -> 
     out
 }
 
+/// Character and row steps through the file for keyboard selection, in the encoding shown.
+struct Nav<'a> {
+    text: &'a PagedText,
+    legacy: Option<&'static encoding_rs::Encoding>,
+}
+
+impl Nav<'_> {
+    /// Offsets (relative to the row) where the characters of the row starting at `start` begin,
+    /// in the encoding shown, plus the row's content end.
+    fn char_starts(&self, start: u64) -> (Range<u64>, Vec<usize>) {
+        let (row, _) = self.text.row_at(start);
+        let bytes = self.text.bytes(row.clone());
+        let mut starts: Vec<usize> = match self.legacy {
+            Some(encoding) => {
+                let mut starts: Vec<usize> = paged::decode_chars(bytes, encoding).into_iter().map(|(_, at)| at).collect();
+                starts.dedup();
+                starts
+            }
+            None => bytes.iter().enumerate().filter(|(_, byte)| (**byte & 0xc0) != 0x80).map(|(at, _)| at).collect(),
+        };
+        starts.push(bytes.len());
+        (row, starts)
+    }
+
+    /// One character to the left or right of `at`; across a row end it goes to the
+    /// neighbouring row (a line ending counts as one step).
+    fn step_char(&self, at: u64, forward: bool) -> u64 {
+        let start = self.text.line_start(at);
+        let (row, starts) = self.char_starts(start);
+        let offset = (at.min(row.end) - row.start) as usize;
+        if forward {
+            match starts.iter().find(|edge| **edge > offset) {
+                Some(edge) => row.start + *edge as u64,
+                None => self.text.next_line(start).unwrap_or(self.text.len()),
+            }
+        } else if offset == 0 {
+            self.text.prev_line(start).map_or(0, |previous| self.text.row_at(previous).0.end)
+        } else {
+            row.start + starts.iter().rev().find(|edge| **edge < offset).copied().unwrap_or(0) as u64
+        }
+    }
+
+    /// The same character column `rows` rows up (negative) or down.
+    fn step_rows(&self, at: u64, rows: i64) -> u64 {
+        let start = self.text.line_start(at);
+        let (row, starts) = self.char_starts(start);
+        let offset = (at.min(row.end) - row.start) as usize;
+        let column = starts.partition_point(|edge| *edge < offset);
+        let mut target = start;
+        for _ in 0..rows.unsigned_abs() {
+            let next = if rows > 0 { self.text.next_line(target) } else { self.text.prev_line(target) };
+            match next {
+                Some(next) => target = next,
+                None => return if rows > 0 { self.text.len() } else { 0 },
+            }
+        }
+        let (row, starts) = self.char_starts(target);
+        row.start + starts.get(column).copied().unwrap_or(*starts.last().unwrap_or(&0)) as u64
+    }
+
+    /// The word around `at` (letters, digits and `_`, in the shown encoding), or the single
+    /// character there.
+    fn word_at(&self, at: u64) -> (u64, u64) {
+        let start = self.text.line_start(at);
+        let (row, _) = self.text.row_at(start);
+        let bytes = self.text.bytes(row.clone());
+        let chars: Vec<(char, usize)> = match self.legacy {
+            Some(encoding) => paged::decode_chars(bytes, encoding),
+            None => String::from_utf8_lossy(bytes).char_indices().map(|(index, character)| (character, index)).collect(),
+        };
+        // The lossy decoding can shift offsets after an invalid byte; clamp to the row.
+        let offset = (at.min(row.end) - row.start) as usize;
+        let Some(here) = chars.iter().rposition(|(_, from)| *from <= offset) else {
+            return (at, at);
+        };
+        let is_word = |character: char| character.is_alphanumeric() || character == '_';
+        let end_of = |index: usize| chars.get(index + 1).map_or(bytes.len(), |(_, from)| *from).min(bytes.len());
+        if !is_word(chars[here].0) {
+            return (row.start + chars[here].1.min(bytes.len()) as u64, row.start + end_of(here) as u64);
+        }
+        let mut first = here;
+        while first > 0 && is_word(chars[first - 1].0) {
+            first -= 1;
+        }
+        let mut last = here;
+        while last + 1 < chars.len() && is_word(chars[last + 1].0) {
+            last += 1;
+        }
+        (row.start + chars[first].1.min(bytes.len()) as u64, row.start + end_of(last) as u64)
+    }
+
+}
+
 impl HugeView {
     pub fn new(text: PagedText, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sweep = std::env::var_os("NANOSUB_BENCH_HUGE_SWEEP").map(|_| Sweep {
@@ -257,6 +413,8 @@ impl HugeView {
             first_frame_reported: false,
             sweep,
             language: None,
+            legacy: None,
+            reveal_byte: None,
             colours: None,
             colour_job: None,
         };
@@ -576,11 +734,38 @@ impl HugeView {
         )
     }
 
-    pub fn encoding_label(&self) -> &'static str {
-        match self.text.encoding() {
-            paged::Encoding::Utf8 => "UTF-8 (lossy)",
-            paged::Encoding::Utf16Le => "UTF-16 LE (not supported)",
-            paged::Encoding::Utf16Be => "UTF-16 BE (not supported)",
+    pub fn encoding_label(&self) -> String {
+        match (self.text.encoding(), self.legacy) {
+            (paged::Encoding::Utf8, Some(encoding)) => encoding.name().to_owned(),
+            (paged::Encoding::Utf8, None) => "UTF-8 (lossy)".to_owned(),
+            (paged::Encoding::Utf16Le, _) => "UTF-16 LE (not supported)".to_owned(),
+            (paged::Encoding::Utf16Be, _) => "UTF-16 BE (not supported)".to_owned(),
+        }
+    }
+
+    /// Shows the file in a legacy encoding (None or UTF-8: lossy UTF-8 again). Rows are split
+    /// at newline bytes, which is right for every encoding offered (all are ASCII-compatible,
+    /// and none uses 0x0A inside a character). UTF-16 files stay unsupported.
+    pub fn set_legacy_encoding(&mut self, encoding: Option<&'static encoding_rs::Encoding>, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.text.encoding().supported() {
+            return Err("This file is UTF-16, which the large-file viewer does not support.".to_owned());
+        }
+        self.legacy = encoding.filter(|encoding| *encoding != encoding_rs::UTF_8);
+        self.stop_search();
+        self.matcher = None;
+        self.current = None;
+        self.colours = None;
+        self.colour_job = None;
+        self.message = Some(format!("Showing the file as {}", self.encoding_label()));
+        cx.notify();
+        Ok(())
+    }
+
+    /// A find needle as the bytes it has in the file.
+    fn encode_needle(&self, needle: &str) -> Vec<u8> {
+        match self.legacy {
+            Some(encoding) => encoding.encode(needle).0.into_owned(),
+            None => needle.as_bytes().to_vec(),
         }
     }
 
@@ -631,9 +816,10 @@ impl HugeView {
     }
 
     fn max_scroll_x(&self) -> f32 {
-        let widest = self.rows.iter().map(|row| row.display.columns()).max().unwrap_or(0) as f32;
+        let char_width = self.metrics.char_width;
+        let widest = self.rows.iter().map(|row| row.width(char_width)).fold(0.0, f32::max);
         let text_width = self.bounds.get().size.width.as_f32() - self.metrics.gutter_width - SCROLLBAR_WIDTH;
-        (widest * self.metrics.char_width - text_width + 4.0 * self.metrics.char_width).max(0.0)
+        (widest - text_width + 4.0 * char_width).max(0.0)
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -694,7 +880,7 @@ impl HugeView {
         let row = (row_float.max(0.0) as usize).min(last);
         let drawn = &self.rows[row];
         let x = position.x.as_f32() - bounds.origin.x.as_f32() - metrics.gutter_width + self.scroll_x;
-        let column = (x / metrics.char_width).round().max(0.0) as usize;
+        let column = drawn.index_at(x, metrics.char_width);
         let row_len = (drawn.range.end - drawn.range.start) as usize;
         Some(drawn.range.start + drawn.display.source_at_column(column, row_len) as u64)
     }
@@ -704,8 +890,14 @@ impl HugeView {
         let Some(byte) = self.byte_at(event.position) else {
             return;
         };
-        self.selection = match (event.modifiers.shift, self.selection) {
-            (true, Some((anchor, _))) => Some((anchor, byte)),
+        self.selection = match (event.modifiers.shift, self.selection, event.click_count) {
+            (true, Some((anchor, _)), _) => Some((anchor, byte)),
+            (_, _, 2) => Some(self.nav().word_at(byte)),
+            (_, _, count) if count >= 3 => {
+                let start = self.text.line_start(byte);
+                let (row, next) = self.text.row_at(start);
+                Some((start, next.unwrap_or(row.end)))
+            }
             _ => Some((byte, byte)),
         };
         self.drag = Some(Drag::Select);
@@ -734,12 +926,108 @@ impl HugeView {
         }
         let start = anchor.min(head);
         let end = anchor.max(head).min(start + MAX_COPY_BYTES);
-        let text = String::from_utf8_lossy(self.text.bytes(start..end)).into_owned();
+        let bytes = self.text.bytes(start..end);
+        let text = match self.legacy {
+            Some(encoding) => encoding.decode_without_bom_handling(bytes).0.into_owned(),
+            None => String::from_utf8_lossy(bytes).into_owned(),
+        };
         if anchor.max(head) > end {
             self.message = Some("Copied the first 16 MB of the selection".to_owned());
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         cx.notify();
+    }
+
+    // ----- keyboard selection -----
+
+    fn nav(&self) -> Nav<'_> {
+        Nav { text: &self.text, legacy: self.legacy }
+    }
+
+    /// Moves the end of the selection (starting one at the top of the view if there is none)
+    /// and scrolls so it stays visible.
+    fn move_head(&mut self, cx: &mut Context<Self>, motion: impl FnOnce(&Self, u64) -> u64) {
+        if !self.ensure_safe(cx) {
+            return;
+        }
+        let (anchor, head) = self.selection.unwrap_or((self.top, self.top));
+        let head = motion(self, head).min(self.text.len());
+        self.selection = Some((anchor, head));
+        self.marked = None;
+        self.reveal_byte = Some(head);
+        let visible = self.visible_rows();
+        let shown = self.rows.get(..visible.min(self.rows.len())).unwrap_or(&[]);
+        let in_view = shown.first().zip(shown.last()).is_some_and(|(first, last)| first.range.start <= head && head <= last.range.end)
+            && self.fraction == 0.0;
+        if !in_view {
+            let row = self.text.line_start(head);
+            if row <= self.top {
+                self.top = row;
+            } else {
+                let mut top = row;
+                for _ in 1..visible {
+                    match self.text.prev_line(top) {
+                        Some(previous) => top = previous,
+                        None => break,
+                    }
+                }
+                self.top = top.min(self.max_top());
+            }
+            self.fraction = 0.0;
+        }
+        cx.notify();
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |this, at| this.nav().step_char(at, false));
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |this, at| this.nav().step_char(at, true));
+    }
+
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |this, at| this.nav().step_rows(at, -1));
+    }
+
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |this, at| this.nav().step_rows(at, 1));
+    }
+
+    fn select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.visible_rows().saturating_sub(1).max(1) as i64;
+        self.move_head(cx, |this, at| this.nav().step_rows(at, -rows));
+    }
+
+    fn select_page_down(&mut self, _: &SelectPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.visible_rows().saturating_sub(1).max(1) as i64;
+        self.move_head(cx, |this, at| this.nav().step_rows(at, rows));
+    }
+
+    fn select_line_start(&mut self, _: &SelectLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |this, at| this.text.line_start(at));
+    }
+
+    fn select_line_end(&mut self, _: &SelectLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |this, at| this.text.row_at(this.text.line_start(at)).0.end);
+    }
+
+    fn select_file_start(&mut self, _: &SelectFileStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |_, _| 0);
+    }
+
+    fn select_file_end(&mut self, _: &SelectFileEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_head(cx, |this, _| this.text.len());
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if self.ensure_safe(cx) {
+            self.selection = Some((0, self.text.len()));
+            if self.text.len() > MAX_COPY_BYTES {
+                self.message = Some("Selected the whole file; cmd-c copies its first 16 MB".to_owned());
+            }
+            cx.notify();
+        }
     }
 
     // ----- find -----
@@ -796,7 +1084,8 @@ impl HugeView {
         if !self.ensure_safe(cx) {
             return;
         }
-        let Some(matcher) = Matcher::new(needle, case_insensitive) else {
+        let needle_bytes = self.encode_needle(needle);
+        let Some(matcher) = Matcher::from_bytes(&needle_bytes, case_insensitive) else {
             self.matcher = None;
             self.current = None;
             self.message = Some("Type something to find".to_owned());
@@ -810,7 +1099,7 @@ impl HugeView {
         };
         self.stop_search();
         // A second matcher for the visible rows; the first one goes to the search thread.
-        self.matcher = Matcher::new(needle, case_insensitive).map(Arc::new);
+        self.matcher = Matcher::from_bytes(&needle_bytes, case_insensitive).map(Arc::new);
         let job = self.text.start_search(matcher, from, backward);
         self.job = Some(job);
         let started = Instant::now();
@@ -864,16 +1153,17 @@ impl HugeView {
         cx.notify();
     }
 
-    /// Keeps the current match horizontally in view after the rows are laid out.
+    /// Keeps the current match, or the end of a selection moved by the keyboard, horizontally
+    /// in view after the rows are laid out.
     fn reveal_current_column(&mut self) {
-        let Some(current) = &self.current else {
+        let Some(at) = self.reveal_byte.take().or(self.current.as_ref().map(|current| current.start)) else {
             return;
         };
-        let Some(row) = self.rows.iter().find(|row| row.range.start <= current.start && current.start <= row.range.end) else {
+        let Some(row) = self.rows.iter().find(|row| row.range.start <= at && at <= row.range.end) else {
             return;
         };
-        let column = row.display.column_of_source((current.start - row.range.start) as usize) as f32;
-        let x = column * self.metrics.char_width;
+        let column = row.display.column_of_source((at - row.range.start) as usize);
+        let x = row.x_of(column, self.metrics.char_width);
         let width = self.bounds.get().size.width.as_f32() - self.metrics.gutter_width - SCROLLBAR_WIDTH;
         if x < self.scroll_x || x > self.scroll_x + width - 8.0 * self.metrics.char_width {
             self.scroll_x = (x - width / 3.0).max(0.0);
@@ -968,13 +1258,25 @@ impl Render for HugeView {
                     line.line += 1;
                 }
                 let shown_end = range.end.min(range.start + paged::MAX_DISPLAY_BYTES as u64 + 4);
-                let display = paged::display_line(self.text.bytes(range.start..shown_end), self.tab_size);
+                let display = paged::display_line_in(self.text.bytes(range.start..shown_end), self.tab_size, self.legacy);
                 gutter.push(match (starts_line, line.exact) {
                     (false, _) => "\u{22ef}".to_owned(),
                     (true, true) => format!("{}", line.line + 1),
                     (true, false) => format!("~{}", line.line + 1),
                 });
-                self.rows.push(DrawnRow { range, display });
+                let xs = (!display.is_ascii()).then(|| {
+                    let run = TextRun {
+                        len: display.text.len(),
+                        font: font(family.clone()),
+                        color: foreground,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = text_system.shape_line(SharedString::from(display.text.clone()), px(font_size), &[run], None);
+                    (0..=display.columns()).map(|index| shaped.x_for_index(display.char_text_offset(index)).as_f32()).collect()
+                });
+                self.rows.push(DrawnRow { range, display, xs });
             }
         }
         let digits = match self.text.total_lines() {
@@ -1002,7 +1304,8 @@ impl Render for HugeView {
             }
         }
 
-        let colour_layers: Vec<Vec<(Range<usize>, HighlightStyle)>> = match (self.language.is_some() && safe, self.rows.first(), self.rows.last()) {
+        // Not for a legacy encoding: the grammar reads UTF-8.
+        let colour_layers: Vec<Vec<(Range<usize>, HighlightStyle)>> = match (self.language.is_some() && safe && self.legacy.is_none(), self.rows.first(), self.rows.last()) {
             (true, Some(first), Some(last)) => {
                 let visible = first.range.start..last.range.end;
                 let spans = self.colour_spans(visible, cx);
@@ -1061,7 +1364,11 @@ impl Render for HugeView {
             }
             // Only the columns that can be on screen are shaped, so a 4,000-character row costs
             // no more than a short one. (Columns are a monospace assumption.)
-            let window = row.display.columns_range(first_column..first_column + column_count);
+            // Rows laid out by the font (`xs`) are drawn whole: their columns are not positions.
+            let (window, pad_columns) = match row.xs {
+                Some(_) => (0..row.display.text.len(), 0),
+                None => (row.display.columns_range(first_column..first_column + column_count), first_column),
+            };
             let highlights: Vec<(Range<usize>, HighlightStyle)> = flatten_styles(row.display.text.len(), &layers)
                 .into_iter()
                 .filter_map(|(range, style)| {
@@ -1075,7 +1382,7 @@ impl Render for HugeView {
                 .w_full()
                 .flex_none()
                 .whitespace_nowrap()
-                .pl(px(first_column as f32 * char_width))
+                .pl(px(pad_columns as f32 * char_width))
                 .when(marked == Some(row.range.start), |row| row.bg(marked_background))
                 .child(StyledText::new(row.display.text[window].to_owned()).with_highlights(highlights))
         });
@@ -1194,7 +1501,26 @@ impl Render for HugeView {
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_page_up))
+            .on_action(cx.listener(Self::select_page_down))
+            .on_action(cx.listener(Self::select_line_start))
+            .on_action(cx.listener(Self::select_line_end))
+            .on_action(cx.listener(Self::select_file_start))
+            .on_action(cx.listener(Self::select_file_end))
+            .on_action(cx.listener(Self::select_all))
             .on_scroll(cx.listener(Self::on_scroll))
+            // The capture-phase handler below is only registered once a frame has been painted
+            // with the drag on; a click whose button comes up before that frame would otherwise
+            // leave the drag on, and the next mouse move would change the selection.
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -1268,5 +1594,69 @@ mod tests {
     fn the_needle_prefix_selects_case() {
         assert_eq!(parse_needle("abc"), ("abc".to_owned(), true));
         assert_eq!(parse_needle("case:Abc"), ("Abc".to_owned(), false));
+    }
+
+    fn scratch(name: &str, bytes: &[u8]) -> (std::path::PathBuf, PagedText) {
+        let directory = std::env::temp_dir().join(format!("nanosub-huge-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("file.txt");
+        std::fs::write(&path, bytes).unwrap();
+        let text = PagedText::open(&path).unwrap();
+        (directory, text)
+    }
+
+    #[core::prelude::v1::test]
+    fn keyboard_steps_follow_characters_rows_and_line_endings() {
+        // "aé中\r\nxy\nlast": é is 2 bytes, 中 3, CRLF counts as one step.
+        let bytes = "aé中\r\nxy\nlast".as_bytes();
+        let (directory, text) = scratch("steps", bytes);
+        let nav = Nav { text: &text, legacy: None };
+        let rights: Vec<u64> = std::iter::successors(Some(0u64), |at| (*at < text.len()).then(|| nav.step_char(*at, true))).collect();
+        assert_eq!(rights, vec![0, 1, 3, 6, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(nav.step_char(8, false), 6, "left from the next row lands before the CRLF");
+        assert_eq!(nav.step_char(3, false), 1);
+        assert_eq!(nav.step_char(0, false), 0);
+        // Up and down keep the character column: column 2 (after é) of row 0 is column 2 of row 1.
+        assert_eq!(nav.step_rows(3, 1), 10);
+        assert_eq!(nav.step_rows(10, -1), 3);
+        assert_eq!(nav.step_rows(6, 1), 10, "a column past the end of a short row stops at its end");
+        assert_eq!(nav.step_rows(11, 1), 15);
+        assert_eq!(nav.step_rows(15, 1), text.len());
+        assert_eq!(nav.step_rows(1, -1), 0);
+        // Words: letters (any script), digits and _.
+        assert_eq!(nav.word_at(12), (11, 15));
+        assert_eq!(nav.word_at(0), (0, 6));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn keyboard_steps_use_the_legacy_encoding() {
+        // "a中文 b" in GBK: a, D6D0, CEC4, space, b.
+        let (bytes, _, _) = encoding_rs::GBK.encode("a中文 b\n二");
+        let (directory, text) = scratch("gbk", &bytes);
+        let nav = Nav { text: &text, legacy: Some(encoding_rs::GBK) };
+        let rights: Vec<u64> = std::iter::successors(Some(0u64), |at| (*at < text.len()).then(|| nav.step_char(*at, true))).collect();
+        assert_eq!(rights, vec![0, 1, 3, 5, 6, 7, 8, 10]);
+        assert_eq!(nav.word_at(4), (0, 5));
+        assert_eq!(nav.step_rows(3, 1), 10, "column 2 of the next row is past its one character");
+        // Read as UTF-8 the same bytes step one byte at a time (all invalid).
+        let utf8 = Nav { text: &text, legacy: None };
+        assert_eq!(utf8.step_char(1, true), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn laid_out_rows_map_x_to_characters() {
+        let display = paged::display_line("a中b".as_bytes(), 4);
+        let row = DrawnRow { range: 0..5, display: display.clone(), xs: Some(vec![0.0, 8.0, 24.0, 32.0]) };
+        assert_eq!(row.index_at(15.0, 8.0), 1);
+        assert_eq!(row.index_at(17.0, 8.0), 2);
+        assert_eq!(row.index_at(100.0, 8.0), 3);
+        assert_eq!(row.x_of(2, 8.0), 24.0);
+        assert_eq!(row.width(8.0), 32.0);
+        let ascii = DrawnRow { range: 0..3, display: paged::display_line(b"abc", 4), xs: None };
+        assert_eq!(ascii.index_at(13.0, 8.0), 2);
+        assert_eq!(ascii.width(8.0), 24.0);
+        assert!(!display.is_ascii());
     }
 }

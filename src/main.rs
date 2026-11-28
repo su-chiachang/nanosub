@@ -108,6 +108,11 @@ actions!(
         CloseAll,
         OpenRecent,
         ClearRecent,
+        RenameFile,
+        RevealInSidebar,
+        RevealInFinder,
+        CopyFilePath,
+        CopyRelativePath,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -760,6 +765,15 @@ enum PaletteMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+enum FileCommand {
+    Rename,
+    RevealInSidebar,
+    RevealInFinder,
+    CopyPath,
+    CopyRelativePath,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum CloseWhich {
     Others,
     ToTheRight,
@@ -833,6 +847,11 @@ enum PaletteCommand {
     CloseAll,
     OpenRecent,
     ClearRecent,
+    RenameFile,
+    RevealInSidebar,
+    RevealInFinder,
+    CopyFilePath,
+    CopyRelativePath,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -914,6 +933,11 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("File: Close All", "", PaletteCommand::CloseAll),
     ("File: Open Recent...", "", PaletteCommand::OpenRecent),
     ("File: Clear Recent Items", "", PaletteCommand::ClearRecent),
+    ("File: Rename...", "", PaletteCommand::RenameFile),
+    ("File: Reveal in Side Bar", "", PaletteCommand::RevealInSidebar),
+    ("File: Reveal in Finder", "", PaletteCommand::RevealInFinder),
+    ("File: Copy Path", "", PaletteCommand::CopyFilePath),
+    ("File: Copy Relative Path", "", PaletteCommand::CopyRelativePath),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -3103,6 +3127,48 @@ impl Nanosub {
         }
     }
 
+    /// What File: Rename, Reveal and Copy Path act on: the tab `id`, or the active tab.
+    fn file_of(&self, id: Option<u64>) -> Option<PathBuf> {
+        let index = match id {
+            Some(id) => self.index_of(id)?,
+            None => self.active_index()?,
+        };
+        self.buffers[index].path.clone()
+    }
+
+    fn file_command(&mut self, command: FileCommand, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.file_of(id) else {
+            return;
+        };
+        match command {
+            FileCommand::Rename => self.start_file_op(sidebar::FileOp::Rename(path), window, cx),
+            FileCommand::RevealInFinder => {
+                std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn().map(drop).ok();
+            }
+            FileCommand::CopyPath => cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string())),
+            FileCommand::CopyRelativePath => {
+                let folders = self.project_folders();
+                let root = folders.iter().filter(|folder| path.starts_with(folder)).max_by_key(|folder| folder.components().count());
+                let shown = root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(&path);
+                cx.write_to_clipboard(ClipboardItem::new_string(shown.display().to_string()));
+            }
+            FileCommand::RevealInSidebar => {
+                match self.sidebar.as_mut().and_then(|sidebar| sidebar.tree_of(&path)) {
+                    Some(tree) => tree.reveal(&path),
+                    // Closed (or the file is outside its folders): open it, around the file if
+                    // one of the folders holds it.
+                    None => {
+                        self.open_sidebar(window, cx);
+                        if let Some(tree) = self.sidebar.as_mut().and_then(|sidebar| sidebar.tree_of(&path)) {
+                            tree.reveal(&path);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
     /// The right-click menu on a tab's title.
     fn tab_menu(&self, id: u64, cx: &Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.weak_entity();
@@ -3124,11 +3190,23 @@ impl Nanosub {
                     .ok();
                 })
             };
+            let file_item = |label: &'static str, command: FileCommand| {
+                let this = this.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    this.update(cx, |this, cx| this.file_command(command, Some(id), window, cx)).ok();
+                })
+            };
             menu.item(item("Close", None))
                 .item(item("Close Other Tabs", Some(CloseWhich::Others)))
                 .item(item("Close Tabs to the Right", Some(CloseWhich::ToTheRight)))
                 .separator()
                 .item(item("Close All", Some(CloseWhich::All)))
+                .separator()
+                .item(file_item("Rename\u{2026}", FileCommand::Rename))
+                .item(file_item("Reveal in Side Bar", FileCommand::RevealInSidebar))
+                .item(file_item("Reveal in Finder", FileCommand::RevealInFinder))
+                .item(file_item("Copy Path", FileCommand::CopyPath))
+                .item(file_item("Copy Relative Path", FileCommand::CopyRelativePath))
         }
     }
 
@@ -3588,6 +3666,11 @@ impl Nanosub {
             PaletteCommand::CloseAll => self.close_some(CloseWhich::All, window, cx),
             PaletteCommand::OpenRecent => self.open_palette(PaletteMode::Recent, window, cx),
             PaletteCommand::ClearRecent => { self.recent_paths.clear(); self.recent_folders.clear(); },
+            PaletteCommand::RenameFile => self.file_command(FileCommand::Rename, None, window, cx),
+            PaletteCommand::RevealInSidebar => self.file_command(FileCommand::RevealInSidebar, None, window, cx),
+            PaletteCommand::RevealInFinder => self.file_command(FileCommand::RevealInFinder, None, window, cx),
+            PaletteCommand::CopyFilePath => self.file_command(FileCommand::CopyPath, None, window, cx),
+            PaletteCommand::CopyRelativePath => self.file_command(FileCommand::CopyRelativePath, None, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -8056,6 +8139,11 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &CloseAll, window, cx| this.run_palette_command(PaletteCommand::CloseAll, window, cx)))
             .on_action(cx.listener(|this, _: &OpenRecent, window, cx| this.run_palette_command(PaletteCommand::OpenRecent, window, cx)))
             .on_action(cx.listener(|this, _: &ClearRecent, window, cx| this.run_palette_command(PaletteCommand::ClearRecent, window, cx)))
+            .on_action(cx.listener(|this, _: &RenameFile, window, cx| this.run_palette_command(PaletteCommand::RenameFile, window, cx)))
+            .on_action(cx.listener(|this, _: &RevealInSidebar, window, cx| this.run_palette_command(PaletteCommand::RevealInSidebar, window, cx)))
+            .on_action(cx.listener(|this, _: &RevealInFinder, window, cx| this.run_palette_command(PaletteCommand::RevealInFinder, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyFilePath, window, cx| this.run_palette_command(PaletteCommand::CopyFilePath, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyRelativePath, window, cx| this.run_palette_command(PaletteCommand::CopyRelativePath, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))

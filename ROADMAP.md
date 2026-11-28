@@ -19,6 +19,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Command palette | all commands | 71 commands, fuzzy filtered, each with its key binding | partial |
 | Multiple selection | add line above/below (ctrl-shift-up/down), Quick Add Next (cmd-d), Skip, Find All, Split into lines, Undo Selection, Esc to one | ctrl-shift-up/down and cmd-alt-up/down, Quick Add Next (cmd-d), Find All (ctrl-cmd-g), Split into lines (cmd-shift-l), Quick Skip Next (cmd-k cmd-d), Undo Selection (cmd-u) for Quick Add Next runs | partial (Undo Selection only drops the last added; real cmd chords not tried under the Zhuyin input source) |
 | Column selection | option-drag | option-drag (gpui-kit), option-click adds a cursor, `ctrl-shift-up`/`down` | partial (no add or subtract with `cmd-option`, no middle-button drag; the drag checked by a self-test through the window's event path, not with a real mouse) |
+| Editing commands | toggle comment, line operations, sort, case, brackets | toggle line and block comment | partial (active selection only) |
 | Find | find bar with regex/case/word/in-selection toggles | gpui-kit find panel with replace (`cmd-f`, `cmd-alt-f`): case toggle, Replace, Replace All | partial (no regex, whole-word or in-selection toggles) |
 | Find in files | context lines, side by side, max file size, binary patterns, history | `re:` regex, 200 hits, 2 MB cap, no toggles | partial |
 | Replace in files | with preview | `find => replacement`, preview, explicit apply | done |

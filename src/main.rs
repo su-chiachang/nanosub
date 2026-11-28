@@ -83,6 +83,11 @@ actions!(
         SwapLineUp,
         SwapLineDown,
         JoinLines,
+        SortLines,
+        SortLinesCaseSensitive,
+        ReverseLines,
+        UniqueLines,
+        RemoveEmptyLines,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -770,6 +775,11 @@ enum PaletteCommand {
     SwapLineUp,
     SwapLineDown,
     JoinLines,
+    SortLines,
+    SortLinesCaseSensitive,
+    ReverseLines,
+    UniqueLines,
+    RemoveEmptyLines,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -827,6 +837,11 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Edit: Swap Line Up", "ctrl-cmd-up", PaletteCommand::SwapLineUp),
     ("Edit: Swap Line Down", "ctrl-cmd-down", PaletteCommand::SwapLineDown),
     ("Edit: Join Lines", "cmd-j", PaletteCommand::JoinLines),
+    ("Edit: Sort Lines", "f5", PaletteCommand::SortLines),
+    ("Edit: Sort Lines (Case Sensitive)", "ctrl-f5", PaletteCommand::SortLinesCaseSensitive),
+    ("Edit: Reverse Lines", "", PaletteCommand::ReverseLines),
+    ("Edit: Remove Duplicate Lines", "", PaletteCommand::UniqueLines),
+    ("Edit: Remove Empty Lines", "", PaletteCommand::RemoveEmptyLines),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -3283,6 +3298,11 @@ impl Nanosub {
             PaletteCommand::SwapLineUp => self.run_text_command(textops::swap_line_up, window, cx),
             PaletteCommand::SwapLineDown => self.run_text_command(textops::swap_line_down, window, cx),
             PaletteCommand::JoinLines => self.run_text_command(textops::join_lines, window, cx),
+            PaletteCommand::SortLines => self.run_text_command(textops::sort_lines, window, cx),
+            PaletteCommand::SortLinesCaseSensitive => self.run_text_command(textops::sort_lines_case_sensitive, window, cx),
+            PaletteCommand::ReverseLines => self.run_text_command(textops::reverse_lines, window, cx),
+            PaletteCommand::UniqueLines => self.run_text_command(textops::unique_lines, window, cx),
+            PaletteCommand::RemoveEmptyLines => self.run_text_command(textops::remove_empty_lines, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -7612,6 +7632,11 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &SwapLineUp, window, cx| this.run_palette_command(PaletteCommand::SwapLineUp, window, cx)))
             .on_action(cx.listener(|this, _: &SwapLineDown, window, cx| this.run_palette_command(PaletteCommand::SwapLineDown, window, cx)))
             .on_action(cx.listener(|this, _: &JoinLines, window, cx| this.run_palette_command(PaletteCommand::JoinLines, window, cx)))
+            .on_action(cx.listener(|this, _: &SortLines, window, cx| this.run_palette_command(PaletteCommand::SortLines, window, cx)))
+            .on_action(cx.listener(|this, _: &SortLinesCaseSensitive, window, cx| this.run_palette_command(PaletteCommand::SortLinesCaseSensitive, window, cx)))
+            .on_action(cx.listener(|this, _: &ReverseLines, window, cx| this.run_palette_command(PaletteCommand::ReverseLines, window, cx)))
+            .on_action(cx.listener(|this, _: &UniqueLines, window, cx| this.run_palette_command(PaletteCommand::UniqueLines, window, cx)))
+            .on_action(cx.listener(|this, _: &RemoveEmptyLines, window, cx| this.run_palette_command(PaletteCommand::RemoveEmptyLines, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -7999,6 +8024,8 @@ fn main() {
             KeyBinding::new("ctrl-cmd-up", SwapLineUp, None),
             KeyBinding::new("ctrl-cmd-down", SwapLineDown, None),
             KeyBinding::new("cmd-j", JoinLines, None),
+            KeyBinding::new("f5", SortLines, None),
+            KeyBinding::new("ctrl-f5", SortLinesCaseSensitive, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
             KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
             KeyBinding::new("cmd-u", UndoSelection, None),

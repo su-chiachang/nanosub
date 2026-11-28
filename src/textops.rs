@@ -319,6 +319,80 @@ pub fn join_lines(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> 
     Some(Edit { range: raw, text: joined, selection })
 }
 
+/// The lines a whole-line command works on: those the selection touches, or the whole text
+/// (without its final line break) when nothing is selected.
+fn lines_or_all(text: &str, selection: &Range<usize>) -> Range<usize> {
+    if selection.is_empty() {
+        let end = text.strip_suffix('\n').map_or(text.len(), str::len);
+        return 0..end;
+    }
+    raw_span(text, selection)
+}
+
+/// Rebuilds the lines from `pick`, which reorders or filters the line texts; endings stay
+/// with their slots (the last slot keeps its own). The new lines end up selected when there
+/// was a selection.
+fn rework_lines(text: &str, selection: Range<usize>, pick: impl FnOnce(Vec<&str>) -> Vec<&str>) -> Option<Edit> {
+    let range = lines_or_all(text, &selection);
+    if range.is_empty() {
+        return None;
+    }
+    let lines = split_raw(&text[range.clone()]);
+    let endings: Vec<bool> = lines.iter().map(|(_, cr)| *cr).collect();
+    let bodies = pick(lines.iter().map(|(body, _)| *body).collect());
+    let mut slots: Vec<bool> = endings[..bodies.len().min(endings.len())].to_vec();
+    if let (Some(last), Some(&cr)) = (slots.last_mut(), endings.last()) {
+        *last = cr;
+    }
+    let new_text = join_raw(&bodies, &slots);
+    if new_text == text[range.clone()] {
+        return None;
+    }
+    let selection = if selection.is_empty() {
+        let cursor = selection.start.min(range.start + new_text.len());
+        cursor..cursor
+    } else {
+        range.start..range.start + new_text.len()
+    };
+    Some(Edit { range, text: new_text, selection })
+}
+
+/// Sublime's F5: sorts the lines, ignoring case (ties keep their order).
+pub fn sort_lines(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    rework_lines(text, selection, |mut lines| {
+        lines.sort_by_cached_key(|line| line.to_lowercase());
+        lines
+    })
+}
+
+/// Sublime's ctrl-F5: sorts the lines by their bytes.
+pub fn sort_lines_case_sensitive(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    rework_lines(text, selection, |mut lines| {
+        lines.sort();
+        lines
+    })
+}
+
+pub fn reverse_lines(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    rework_lines(text, selection, |mut lines| {
+        lines.reverse();
+        lines
+    })
+}
+
+/// Keeps the first of each repeated line.
+pub fn unique_lines(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    rework_lines(text, selection, |lines| {
+        let mut seen = std::collections::HashSet::new();
+        lines.into_iter().filter(|line| seen.insert(*line)).collect()
+    })
+}
+
+/// Drops lines that are empty or hold only spaces and tabs.
+pub fn remove_empty_lines(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    rework_lines(text, selection, |lines| lines.into_iter().filter(|line| !line.trim_matches([' ', '\t']).is_empty()).collect())
+}
+
 /// Applies an edit to a string (for tests and for callers that want the result).
 #[cfg(test)]
 pub fn apply(text: &str, edit: &Edit) -> String {
@@ -432,5 +506,28 @@ mod tests {
         assert!(join_lines("last", 0..0, "").is_none());
         let (crlf, _) = run("a\r\nb\r\n", 0..0, join_lines);
         assert_eq!(crlf, "a b\r\n");
+    }
+
+    #[core::prelude::v1::test]
+    fn sorting_and_filtering_lines() {
+        let text = "pear\nApple\nbanana\napple\n";
+        let (sorted, cursor) = run(text, 0..0, sort_lines);
+        assert_eq!((sorted.as_str(), cursor), ("Apple\napple\nbanana\npear\n", 0..0));
+        let (bytes, _) = run(text, 0..0, sort_lines_case_sensitive);
+        assert_eq!(bytes, "Apple\napple\nbanana\npear\n");
+        let (bytes, _) = run("b\nB\na\n", 0..0, sort_lines_case_sensitive);
+        assert_eq!(bytes, "B\na\nb\n");
+        // Only the selected lines, which stay selected.
+        let (part, selection) = run(text, 0..11, reverse_lines);
+        assert_eq!(part, "Apple\npear\nbanana\napple\n");
+        assert_eq!(&part[selection], "Apple\npear");
+        let (unique, _) = run("a\nb\na\nb\nc", 0..0, unique_lines);
+        assert_eq!(unique, "a\nb\nc");
+        let (filled, _) = run("a\n\n  \nb\n\n", 0..0, remove_empty_lines);
+        assert_eq!(filled, "a\nb\n");
+        let (crlf, _) = run("b\r\na\r\n", 0..0, sort_lines);
+        assert_eq!(crlf, "a\r\nb\r\n");
+        assert!(sort_lines("a\nb\n", 0..0, "").is_none());
+        assert!(sort_lines("", 0..0, "").is_none());
     }
 }

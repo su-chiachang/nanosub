@@ -30,7 +30,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Encodings | many, reopen with encoding, default encoding | UTF-8, UTF-16 with BOM, fallback for non-UTF-8 files, Reopen with Encoding for 15 encodings (also in the large-file viewer), strict decoding, refusal to save unencodable text | partial (no `fallback_encoding` setting) |
 | Line endings | indicator, convert, default line ending | indicator, convert to LF or CRLF, `default_line_ending` | done |
 | Status bar | line, column, selections, syntax, indentation, branch | line, column, selection length, git branch, ending, encoding, syntax | partial |
-| Sidebar | folders, git badges, `sidebar_on_right`, resize | tree with git badges, `sidebar_on_right`, drag to resize | partial (read-only: no rename, create, delete) |
+| Sidebar | folders, git badges, `sidebar_on_right`, resize | tree with a root row, icons and git badges, `sidebar_on_right`, drag to resize; right-click New File, New Folder, Rename, Delete (to the Trash), Reveal in Finder, Copy Path | partial (one folder, no drag and drop, list not refreshed on outside changes) |
 | Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git`; `.nanosub-project` with include/exclude patterns, editor-settings overrides and build systems | partial (one folder; project file unit-tested, not tried in the GUI) |
 | Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | `nsub file:line:col` (starts the app in the background when needed), `-w`, single instance over a Unix socket | partial (no `-n`, `-a`, folders) |
 | Git | status badges, branch name, diff against index or HEAD | branch name, sidebar badges | partial (no diff against git) |

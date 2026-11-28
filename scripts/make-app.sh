@@ -11,6 +11,9 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/nanosub "$app/Contents/MacOS/nanosub"
 cp assets/icon/nanosub.icns "$app/Contents/Resources/nanosub.icns"
+# The command-line client: the same binary under the name nsub (see scripts/install-nsub.sh).
+mkdir -p "$app/Contents/SharedSupport/bin"
+ln -s ../../MacOS/nanosub "$app/Contents/SharedSupport/bin/nsub"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

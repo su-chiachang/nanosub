@@ -32,7 +32,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Status bar | line, column, selections, syntax, indentation, branch | line, column, selection length, git branch, ending, encoding, syntax | partial |
 | Sidebar | folders, git badges, `sidebar_on_right`, resize | tree with git badges, `sidebar_on_right`, drag to resize | partial (read-only: no rename, create, delete) |
 | Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git` only | none |
-| Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | file arguments only | none |
+| Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | `nsub file:line:col` (starts the app in the background when needed), `-w`, single instance over a Unix socket | partial (no `-n`, `-a`, folders) |
 | Git | status badges, branch name, diff against index or HEAD | branch name, sidebar badges | partial (no diff against git) |
 | Incremental diff | gutter markers, next/previous change, hunk view and revert | none | none |
 | Completions and snippets | word and index completions, snippets with tab stops | word completion from the current file; snippets (`$1`, `${1:default}`, `$0`, built-in and `snippets.json`) expanded with Tab | partial (no mirrors, no project index, no `.sublime-snippet` files) |
@@ -55,7 +55,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 3: robustness. Mostly done:** external change detection (reload when clean, warn and confirm when dirty) and encodings (fallback for non-UTF-8 files, Reopen with Encoding for 15 choices, strict decoding, refusal to save unencodable text) are built and checked. Still open: deleted-file handling in restored sessions, the large-unsaved-file prompt on quit, `open_tabs_after_current`, a `fallback_encoding` setting.
 
-**Phase 4: command line and projects. Command line done, projects not.** `nanosub file:line:col`, single instance over a Unix socket and `-w` are built; the end-to-end check ran without a screenshot (see the README), so the visual result and release on tab close are unchecked. `.nanosub-project` (include/exclude patterns, editor-settings overrides) is built and unit-tested but not tried in the GUI. Still open: multi-folder projects, `-n` new window, `-a` add to the project.
+**Phase 4: command line and projects. Command line done, projects not.** `nanosub file:line:col`, single instance over a Unix socket and `-w` are built, and the `nsub` command (starts nanosub.app in the background when it is not running) was checked on screen, including `-w` released by closing the tab. `.nanosub-project` (include/exclude patterns, editor-settings overrides) is built and unit-tested but not tried in the GUI. Still open: multi-folder projects, `-n` new window, `-a` add to the project.
 
 **Phase 5 (partly done: change markers with next/previous change are built and checked; git branch in the status bar, git badges in the sidebar, distraction-free mode and a resizable sidebar are not): visual and git-aware UX.** Incremental diff against the saved text (gutter markers, next/previous change, revert hunk), branch name in the status bar from `.git/HEAD`, git status badges in the sidebar through the `git` binary, distraction-free mode, resizable sidebar. Exit: edits show markers; a scratch repo shows badges.
 

@@ -88,6 +88,10 @@ actions!(
         ReverseLines,
         UniqueLines,
         RemoveEmptyLines,
+        UpperCase,
+        LowerCase,
+        TitleCase,
+        SwapCase,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -780,6 +784,10 @@ enum PaletteCommand {
     ReverseLines,
     UniqueLines,
     RemoveEmptyLines,
+    UpperCase,
+    LowerCase,
+    TitleCase,
+    SwapCase,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -842,6 +850,10 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Edit: Reverse Lines", "", PaletteCommand::ReverseLines),
     ("Edit: Remove Duplicate Lines", "", PaletteCommand::UniqueLines),
     ("Edit: Remove Empty Lines", "", PaletteCommand::RemoveEmptyLines),
+    ("Edit: Convert Case: Upper Case", "cmd-k cmd-u", PaletteCommand::UpperCase),
+    ("Edit: Convert Case: Lower Case", "cmd-k cmd-l", PaletteCommand::LowerCase),
+    ("Edit: Convert Case: Title Case", "", PaletteCommand::TitleCase),
+    ("Edit: Convert Case: Swap Case", "", PaletteCommand::SwapCase),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -3303,6 +3315,10 @@ impl Nanosub {
             PaletteCommand::ReverseLines => self.run_text_command(textops::reverse_lines, window, cx),
             PaletteCommand::UniqueLines => self.run_text_command(textops::unique_lines, window, cx),
             PaletteCommand::RemoveEmptyLines => self.run_text_command(textops::remove_empty_lines, window, cx),
+            PaletteCommand::UpperCase => self.run_text_command(textops::upper_case, window, cx),
+            PaletteCommand::LowerCase => self.run_text_command(textops::lower_case, window, cx),
+            PaletteCommand::TitleCase => self.run_text_command(textops::title_case, window, cx),
+            PaletteCommand::SwapCase => self.run_text_command(textops::swap_case, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -7637,6 +7653,10 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &ReverseLines, window, cx| this.run_palette_command(PaletteCommand::ReverseLines, window, cx)))
             .on_action(cx.listener(|this, _: &UniqueLines, window, cx| this.run_palette_command(PaletteCommand::UniqueLines, window, cx)))
             .on_action(cx.listener(|this, _: &RemoveEmptyLines, window, cx| this.run_palette_command(PaletteCommand::RemoveEmptyLines, window, cx)))
+            .on_action(cx.listener(|this, _: &UpperCase, window, cx| this.run_palette_command(PaletteCommand::UpperCase, window, cx)))
+            .on_action(cx.listener(|this, _: &LowerCase, window, cx| this.run_palette_command(PaletteCommand::LowerCase, window, cx)))
+            .on_action(cx.listener(|this, _: &TitleCase, window, cx| this.run_palette_command(PaletteCommand::TitleCase, window, cx)))
+            .on_action(cx.listener(|this, _: &SwapCase, window, cx| this.run_palette_command(PaletteCommand::SwapCase, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -8026,6 +8046,8 @@ fn main() {
             KeyBinding::new("cmd-j", JoinLines, None),
             KeyBinding::new("f5", SortLines, None),
             KeyBinding::new("ctrl-f5", SortLinesCaseSensitive, None),
+            KeyBinding::new("cmd-k cmd-u", UpperCase, None),
+            KeyBinding::new("cmd-k cmd-l", LowerCase, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
             KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
             KeyBinding::new("cmd-u", UndoSelection, None),

@@ -393,6 +393,69 @@ pub fn remove_empty_lines(text: &str, selection: Range<usize>, _: &str) -> Optio
     rework_lines(text, selection, |lines| lines.into_iter().filter(|line| !line.trim_matches([' ', '\t']).is_empty()).collect())
 }
 
+/// Changes the case of the selection, or of the word under the cursor. A selection stays on
+/// the changed text; a cursor stays where it was.
+fn change_case(text: &str, selection: Range<usize>, convert: impl Fn(&str) -> String) -> Option<Edit> {
+    let target = if selection.is_empty() { crate::multi::word_range_at(text, selection.start)? } else { selection.clone() };
+    let new_text = convert(&text[target.clone()]);
+    if new_text == text[target.clone()] {
+        return None;
+    }
+    let selection = if selection.is_empty() {
+        let cursor = selection.start.min(target.start + new_text.len());
+        cursor..cursor
+    } else {
+        target.start..target.start + new_text.len()
+    };
+    Some(Edit { range: target, text: new_text, selection })
+}
+
+pub fn upper_case(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    change_case(text, selection, str::to_uppercase)
+}
+
+pub fn lower_case(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    change_case(text, selection, str::to_lowercase)
+}
+
+/// First letter of each word upper case, the rest lower case.
+pub fn title_case(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    change_case(text, selection, |source| {
+        let mut out = String::with_capacity(source.len());
+        let mut at_word_start = true;
+        for character in source.chars() {
+            if character.is_alphanumeric() {
+                if at_word_start {
+                    out.extend(character.to_uppercase());
+                } else {
+                    out.extend(character.to_lowercase());
+                }
+                at_word_start = false;
+            } else {
+                out.push(character);
+                at_word_start = character != '\'';
+            }
+        }
+        out
+    })
+}
+
+pub fn swap_case(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    change_case(text, selection, |source| {
+        source
+            .chars()
+            .flat_map(|character| {
+                let swapped: Vec<char> = if character.is_uppercase() {
+                    character.to_lowercase().collect()
+                } else {
+                    character.to_uppercase().collect()
+                };
+                swapped
+            })
+            .collect()
+    })
+}
+
 /// Applies an edit to a string (for tests and for callers that want the result).
 #[cfg(test)]
 pub fn apply(text: &str, edit: &Edit) -> String {
@@ -529,5 +592,22 @@ mod tests {
         assert_eq!(crlf, "a\r\nb\r\n");
         assert!(sort_lines("a\nb\n", 0..0, "").is_none());
         assert!(sort_lines("", 0..0, "").is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn case_changes_on_the_selection_or_the_word() {
+        let (upper, cursor) = run("let foo_bar = 1;", 6..6, upper_case);
+        assert_eq!((upper.as_str(), cursor), ("let FOO_BAR = 1;", 6..6));
+        let (lower, selection) = run("ABC DEF", 0..7, lower_case);
+        assert_eq!((lower.as_str(), selection), ("abc def", 0..7));
+        let (title, _) = run("the QUICK brown-fox don't", 0..25, title_case);
+        assert_eq!(title, "The Quick Brown-Fox Don't");
+        let (swapped, _) = run("Hello World", 0..11, swap_case);
+        assert_eq!(swapped, "hELLO wORLD");
+        // A longer result keeps the whole of it selected.
+        let (german, selection) = run("straße", 0..7, upper_case);
+        assert_eq!((german.as_str(), selection), ("STRASSE", 0..7));
+        assert!(upper_case("ABC", 0..3, "").is_none());
+        assert!(upper_case("  ", 1..1, "").is_none());
     }
 }

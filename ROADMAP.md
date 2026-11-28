@@ -19,7 +19,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Command palette | all commands | 65 commands, fuzzy filtered, each with its key binding | partial |
 | Multiple selection | add line above/below (ctrl-shift-up/down), Quick Add Next (cmd-d), Skip, Find All, Split into lines, Undo Selection, Esc to one | cmd-alt-up/down, Quick Add Next (cmd-d), Find All (ctrl-cmd-g), Split into lines (cmd-shift-l) | partial (no Skip, no Undo Selection) |
 | Column selection | option-drag | none | none |
-| Find | find bar with regex/case/word/in-selection toggles | gpui-kit find bar (find only, no replace field seen) | partial |
+| Find | find bar with regex/case/word/in-selection toggles | gpui-kit find panel with replace (`cmd-f`, `cmd-alt-f`): case toggle, Replace, Replace All | partial (no regex, whole-word or in-selection toggles) |
 | Find in files | context lines, side by side, max file size, binary patterns, history | `re:` regex, 200 hits, 2 MB cap, no toggles | partial |
 | Replace in files | with preview | `find => replacement`, preview, explicit apply | done |
 | Indentation | detect, tab/space conversion, auto indent, smart indent, `use_tab_stops`, `indent_to_bracket` | `tab_size`, `translate_tabs_to_spaces`, `detect_indentation`, tab/space conversion commands | partial (no smart indent, `use_tab_stops` or `indent_to_bracket`) |

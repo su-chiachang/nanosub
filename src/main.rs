@@ -772,6 +772,8 @@ enum PaletteCommand {
     ResetFontSize,
     AddFolder,
     RemoveAllFolders,
+    FindInFile,
+    ReplaceInFile,
     /// The plugin command at this index of `plugin_commands()`.
     Plugin(usize),
     Quit,
@@ -852,6 +854,8 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Preferences: Open Settings File (JSON)", "", PaletteCommand::OpenSettingsFile),
     ("Project: Add Folder to Project...", "", PaletteCommand::AddFolder),
     ("Project: Remove All Folders from Project", "", PaletteCommand::RemoveAllFolders),
+    ("Find: Find...", "cmd-f", PaletteCommand::FindInFile),
+    ("Find: Replace...", "cmd-alt-f", PaletteCommand::ReplaceInFile),
 ];
 
 /// Key bindings of the split-pane and font-size commands, taken from the shortcut column of
@@ -3133,6 +3137,19 @@ impl Nanosub {
             PaletteCommand::OpenSettingsFile => self.open_settings_file(&OpenSettingsFile, window, cx),
             PaletteCommand::AddFolder => self.add_folder_dialog(window, cx),
             PaletteCommand::RemoveAllFolders => self.remove_all_folders(window, cx),
+            PaletteCommand::FindInFile | PaletteCommand::ReplaceInFile => {
+                let replace = matches!(command, PaletteCommand::ReplaceInFile);
+                if self.active_is_huge() {
+                    if replace {
+                        self.refuse_read_only("Replace", window, cx);
+                    } else {
+                        window.dispatch_action(Box::new(huge::Find), cx);
+                    }
+                } else if let Some(editor) = self.active_buffer().map(|buffer| buffer.editor.clone()) {
+                    // gpui-kit's find panel; in replace mode it shows the replace field too.
+                    editor.update(cx, |editor, cx| editor.open_search(replace, cx));
+                }
+            }
             PaletteCommand::OpenKeyBindings => self.open_key_bindings(&OpenKeyBindings, window, cx),
             PaletteCommand::OpenSnippets => self.open_snippets(&OpenSnippets, window, cx),
             PaletteCommand::FindInLargeFile => {
@@ -7755,6 +7772,11 @@ fn main() {
             KeyBinding::new("cmd-p", GotoAnything, None),
             KeyBinding::new("cmd-shift-p", CommandPalette, None),
             KeyBinding::new("cmd-shift-f", FindInProject, None),
+            // gpui-kit binds cmd-shift-f to its Replace panel inside an editor, which would win
+            // over the global binding; Sublime's keys are cmd-shift-f find in files and
+            // cmd-alt-f replace.
+            KeyBinding::new("cmd-shift-f", FindInProject, Some("Input")),
+            KeyBinding::new("cmd-alt-f", gpui_kit::component::input::Replace, Some("Input")),
             KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("escape", CloseSettings, Some("SettingsScreen")),
@@ -8124,6 +8146,14 @@ mod tests {
         assert_eq!(session_folders(&session), vec![kept.clone()]);
         assert!(session_folders(&serde_json::json!({ "buffers": [] })).is_empty(), "older session files have no folders");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn find_and_replace_in_the_file_are_palette_commands_with_sublime_keys() {
+        let keys = |title: &str| COMMANDS.iter().find(|(name, _, _)| *name == title).map(|(_, keys, _)| *keys);
+        assert_eq!(keys("Find: Find..."), Some("cmd-f"));
+        assert_eq!(keys("Find: Replace..."), Some("cmd-alt-f"));
+        assert_eq!(keys("Find: In Project..."), Some("cmd-shift-f"));
     }
 
     #[core::prelude::v1::test]

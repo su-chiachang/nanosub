@@ -106,6 +106,8 @@ actions!(
         CloseOtherTabs,
         CloseTabsToRight,
         CloseAll,
+        OpenRecent,
+        ClearRecent,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -532,6 +534,8 @@ struct Nanosub {
     renders: u64,
     /// Most recently used files first, for ordering Goto Anything when nothing is typed yet.
     recent_paths: Vec<PathBuf>,
+    /// Folders added to the window, most recent first, for File: Open Recent.
+    recent_folders: Vec<PathBuf>,
     /// `--wait` clients: the files they wait for and the connection to close afterwards.
     waiters: Vec<(std::collections::HashSet<PathBuf>, std::os::unix::net::UnixStream)>,
     settings: Settings,
@@ -752,6 +756,7 @@ enum PaletteMode {
     Themes,
     Fonts,
     Syntaxes,
+    Recent,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -826,6 +831,8 @@ enum PaletteCommand {
     CloseOtherTabs,
     CloseTabsToRight,
     CloseAll,
+    OpenRecent,
+    ClearRecent,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -905,6 +912,8 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("File: Close Other Tabs", "", PaletteCommand::CloseOtherTabs),
     ("File: Close Tabs to the Right", "", PaletteCommand::CloseTabsToRight),
     ("File: Close All", "", PaletteCommand::CloseAll),
+    ("File: Open Recent...", "", PaletteCommand::OpenRecent),
+    ("File: Clear Recent Items", "", PaletteCommand::ClearRecent),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -1006,6 +1015,8 @@ enum PaletteTarget {
     Setting(&'static str, serde_json::Value),
     /// Highlights the active tab with this language key.
     Syntax(String),
+    /// Adds this folder to the window.
+    Folder(PathBuf),
 }
 
 struct PaletteItem {
@@ -1260,14 +1271,50 @@ fn parse_find(query: &str) -> Result<(regex::Regex, bool), String> {
 /// The project folders kept in a session file: the ones that still exist, once each. A file
 /// without the key (older nanosub) gives none.
 fn session_folders(session: &serde_json::Value) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = Vec::new();
-    for folder in session["folders"].as_array().into_iter().flatten().filter_map(|value| value.as_str()) {
-        let folder = PathBuf::from(folder);
-        if folder.is_dir() && !folders.contains(&folder) {
-            folders.push(folder);
+    session_paths(session, "folders", true)
+}
+
+/// The paths listed under `key` in the session that still exist (as folders, or as files),
+/// each once, in order.
+fn session_paths(session: &serde_json::Value, key: &str, folders: bool) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for path in session[key].as_array().into_iter().flatten().filter_map(|value| value.as_str()) {
+        let path = PathBuf::from(path);
+        let exists = if folders { path.is_dir() } else { path.is_file() };
+        if exists && !paths.contains(&path) {
+            paths.push(path);
         }
     }
-    folders
+    paths
+}
+
+/// Shows a path with the home folder as `~`.
+fn tilde_path(path: &Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) if path.starts_with(&home) => format!("~/{}", path.strip_prefix(&home).unwrap_or(path).display()),
+        _ => path.display().to_string(),
+    }
+}
+
+/// The rows of File: Open Recent: files first (most recent first), then folders, each
+/// labelled by name with where it is as the hint.
+fn recent_items(files: &[PathBuf], folders: &[PathBuf]) -> Vec<PaletteItem> {
+    let name = |path: &Path| path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+    // Long places keep their end, which tells more than their start.
+    let place = |path: &Path| {
+        let place = path.parent().map(tilde_path).unwrap_or_default();
+        let count = place.chars().count();
+        if count > 48 { format!("\u{2026}{}", place.chars().skip(count - 47).collect::<String>()) } else { place }
+    };
+    files
+        .iter()
+        .map(|path| PaletteItem { label: name(path), hint: place(path), target: PaletteTarget::File(path.clone(), None) })
+        .chain(folders.iter().map(|path| PaletteItem {
+            label: format!("{}/", name(path)),
+            hint: format!("folder in {}", place(path)),
+            target: PaletteTarget::Folder(path.clone()),
+        }))
+        .collect()
 }
 
 /// A project file as the palette lists it: the path, and the label shown (relative to its
@@ -2210,6 +2257,7 @@ impl Nanosub {
             pane_bounds: Rc::new(Cell::new(Bounds::default())),
             renders: 0,
             recent_paths: Vec::new(),
+            recent_folders: Vec::new(),
             waiters: Vec::new(),
             settings: Settings::load(),
             session_enabled: false,
@@ -3194,6 +3242,8 @@ impl Nanosub {
             "sidebar_width": self.sidebar_width,
             "folders": self.folders.iter().map(|folder| folder.to_string_lossy().into_owned()).collect::<Vec<_>>(),
             "sidebar_open": self.sidebar.is_some(),
+            "recent_files": self.recent_paths.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "recent_folders": self.recent_folders.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
         });
         if let (Some(session), serde_json::Value::Object(groups)) = (session.as_object_mut(), self.groups.to_session(position)) {
             session.extend(groups);
@@ -3320,6 +3370,14 @@ impl Nanosub {
             self.sidebar_width = width as f32;
         }
         self.folders = session_folders(&session);
+        // Tabs restored above were just put first; the saved order follows.
+        for path in session_paths(&session, "recent_files", false) {
+            if !self.recent_paths.contains(&path) {
+                self.recent_paths.push(path);
+            }
+        }
+        self.recent_paths.truncate(50);
+        self.recent_folders = session_paths(&session, "recent_folders", true);
         // Which tab goes in which group: positions in the file become the new tabs' ids.
         // A file without "layout" (written before split panes) gives one group, as before.
         let mut ids: Vec<Option<u64>> = vec![None; entries.len()];
@@ -3397,6 +3455,11 @@ impl Nanosub {
         let before = self.folders.len();
         for path in paths {
             let path = std::fs::canonicalize(&path).unwrap_or(path);
+            if path.is_dir() {
+                self.recent_folders.retain(|recent| *recent != path);
+                self.recent_folders.insert(0, path.clone());
+                self.recent_folders.truncate(20);
+            }
             if path.is_dir() && !self.folders.contains(&path) {
                 self.folders.push(path);
             }
@@ -3523,6 +3586,8 @@ impl Nanosub {
             PaletteCommand::CloseOtherTabs => self.close_some(CloseWhich::Others, window, cx),
             PaletteCommand::CloseTabsToRight => self.close_some(CloseWhich::ToTheRight, window, cx),
             PaletteCommand::CloseAll => self.close_some(CloseWhich::All, window, cx),
+            PaletteCommand::OpenRecent => self.open_palette(PaletteMode::Recent, window, cx),
+            PaletteCommand::ClearRecent => { self.recent_paths.clear(); self.recent_folders.clear(); },
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -4618,7 +4683,8 @@ impl Nanosub {
             | PaletteMode::Symbols
             | PaletteMode::Themes
             | PaletteMode::Fonts
-            | PaletteMode::Syntaxes => Vec::new(),
+            | PaletteMode::Syntaxes
+            | PaletteMode::Recent => Vec::new(),
             _ => {
                 let mut files = listed_files(&self.project_folders());
                 // Recently used files first (stable, so the rest keep their order).
@@ -4729,6 +4795,14 @@ impl Nanosub {
                     })
                     .collect()
             }
+            PaletteMode::Recent => {
+                let items = recent_items(&self.recent_paths, &self.recent_folders);
+                if items.is_empty() {
+                    vec![PaletteItem { label: "No recent files or folders".to_owned(), hint: String::new(), target: PaletteTarget::Message }]
+                } else {
+                    items
+                }
+            }
             PaletteMode::Search | PaletteMode::Replace => Vec::new(),
         };
         let placeholder = match mode {
@@ -4740,6 +4814,7 @@ impl Nanosub {
             PaletteMode::Themes => "Select a theme",
             PaletteMode::Fonts => "Select the editor font (monospaced fonts first)",
             PaletteMode::Syntaxes => "Set the syntax of this tab",
+            PaletteMode::Recent => "Open a recent file, or add a recent folder",
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
         };
@@ -4889,6 +4964,10 @@ impl Nanosub {
             Some(PaletteTarget::Setting(key, value)) => {
                 self.refocus(window, cx);
                 self.write_setting(key, value.clone(), window, cx);
+            }
+            Some(PaletteTarget::Folder(path)) => {
+                self.refocus(window, cx);
+                self.add_folders(vec![path.clone()], window, cx);
             }
             Some(PaletteTarget::Syntax(key)) => {
                 self.refocus(window, cx);
@@ -7975,6 +8054,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| this.run_palette_command(PaletteCommand::CloseOtherTabs, window, cx)))
             .on_action(cx.listener(|this, _: &CloseTabsToRight, window, cx| this.run_palette_command(PaletteCommand::CloseTabsToRight, window, cx)))
             .on_action(cx.listener(|this, _: &CloseAll, window, cx| this.run_palette_command(PaletteCommand::CloseAll, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenRecent, window, cx| this.run_palette_command(PaletteCommand::OpenRecent, window, cx)))
+            .on_action(cx.listener(|this, _: &ClearRecent, window, cx| this.run_palette_command(PaletteCommand::ClearRecent, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -8784,6 +8865,30 @@ mod tests {
         assert!(choices[1..].iter().all(|(_, key)| highlight::syntax_for(key).is_some()));
         assert_eq!(language_display_name("pl"), "Perl");
         assert_eq!(language_display_name("nosuchthing"), "nosuchthing");
+    }
+
+    #[core::prelude::v1::test]
+    fn open_recent_lists_files_then_folders_that_still_exist() {
+        let dir = std::env::temp_dir().join(format!("nanosub-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let file = dir.join("a.txt").to_string_lossy().into_owned();
+        let folder = dir.join("proj").to_string_lossy().into_owned();
+        let gone = dir.join("gone.txt").to_string_lossy().into_owned();
+        let session = serde_json::json!({
+            "recent_files": [file, gone, file, folder],
+            "recent_folders": [folder, file],
+        });
+        let files = session_paths(&session, "recent_files", false);
+        let folders = session_paths(&session, "recent_folders", true);
+        assert_eq!(files, vec![dir.join("a.txt")]);
+        assert_eq!(folders, vec![dir.join("proj")]);
+        let items = recent_items(&files, &folders);
+        assert_eq!(items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["a.txt", "proj/"]);
+        assert!(matches!(&items[1].target, PaletteTarget::Folder(path) if *path == dir.join("proj")));
+        assert!(items[1].hint.starts_with("folder in "));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[core::prelude::v1::test]

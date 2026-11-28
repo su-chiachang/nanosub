@@ -7582,14 +7582,125 @@ fn start_listener() -> Option<std::sync::mpsc::Receiver<Incoming>> {
     Some(receiver)
 }
 
+/// Whether the program was started under the name of the command-line client (`nsub`, a
+/// symlink to this binary), which hands files to nanosub and never becomes the editor itself.
+fn is_cli_name(arg0: &std::ffi::OsStr) -> bool {
+    Path::new(arg0).file_name().is_some_and(|name| name == "nsub")
+}
+
+/// The `.app` bundle an executable at `exe` (symlinks resolved) lives in, if it is the
+/// bundle's main executable (`X.app/Contents/MacOS/<exe>`).
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && bundle.extension()? == "app").then(|| bundle.to_path_buf())
+}
+
+const CLI_USAGE: &str = "usage: nsub [-w] [file[:line[:column]] ...]
+
+Opens the files in nanosub: in the one that is running, or in a new one started in the
+background. Returns at once unless -w is given.
+
+  -w, --wait      wait until every file named has been closed (for EDITOR=\"nsub -w\")
+  -h, --help      show this help
+  -v, --version   show the version
+";
+
+/// `nsub`: hands the files to the running nanosub, starting one first if there is none.
+/// Returns the process exit status.
+fn run_cli(requests: &[OpenRequest], wait: bool) -> i32 {
+    if forward_to_running_instance(requests, wait) {
+        return 0;
+    }
+    // The files go on the new instance's command line, so it opens them instead of an empty tab.
+    if let Err(error) = launch_gui(requests) {
+        eprintln!("nsub: could not start nanosub: {error}");
+        return 1;
+    }
+    if !wait {
+        return 0;
+    }
+    // To wait, ask the new instance for the same files again once its socket is up: they are
+    // already open, so this only registers the wait. It binds the socket before its window.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(100));
+        if forward_to_running_instance(requests, wait) {
+            return 0;
+        }
+    }
+    eprintln!("nsub: nanosub started but did not answer on its socket within 20 seconds");
+    1
+}
+
+/// Starts the editor detached from this terminal: through LaunchServices when this binary is
+/// inside `nanosub.app` (so it gets its Dock icon), otherwise the binary itself in a new
+/// process group. `NANOSUB_*` variables (test paths such as `NANOSUB_SOCKET`) go along.
+fn launch_gui(requests: &[OpenRequest]) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let exe = std::env::current_exe()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let quiet = |command: &mut std::process::Command| {
+        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    };
+    match bundle_of(&exe) {
+        Some(bundle) => {
+            let mut command = std::process::Command::new("/usr/bin/open");
+            for (key, value) in std::env::vars_os() {
+                if key.to_str().is_some_and(|key| key.starts_with("NANOSUB_")) {
+                    let mut pair = key.clone();
+                    pair.push("=");
+                    pair.push(&value);
+                    command.arg("--env").arg(pair);
+                }
+            }
+            command.arg("-a").arg(bundle);
+            if !requests.is_empty() {
+                command.arg("--args").args(requests.iter().map(request_arg));
+            }
+            quiet(&mut command);
+            let status = command.status()?;
+            if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("open exited with {status}"))) }
+        }
+        None => {
+            let mut command = std::process::Command::new(exe);
+            command.args(requests.iter().map(request_arg)).process_group(0);
+            quiet(&mut command);
+            command.spawn().map(|_| ())
+        }
+    }
+}
+
+/// A request as a command-line argument again (`path`, `path:line` or `path:line:column`).
+fn request_arg(request: &OpenRequest) -> std::ffi::OsString {
+    let mut argument = request.path.clone().into_os_string();
+    if let Some(line) = request.line {
+        argument.push(format!(":{line}"));
+        if let Some(column) = request.column {
+            argument.push(format!(":{column}"));
+        }
+    }
+    argument
+}
+
 fn main() {
     PROCESS_START.get_or_init(Instant::now);
+    let cli = std::env::args_os().next().is_some_and(|arg0| is_cli_name(&arg0));
     let mut wait = false;
     let mut requests = Vec::new();
     let current_dir = std::env::current_dir().unwrap_or_default();
     for argument in std::env::args_os().skip(1) {
         match argument.to_str() {
             Some("-w" | "--wait") => wait = true,
+            Some("-h" | "--help") => {
+                print!("{CLI_USAGE}");
+                return;
+            }
+            Some("-v" | "--version") => {
+                println!("nanosub {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             Some(text) => {
                 let mut request = parse_path_arg(text);
                 if request.path.is_relative() {
@@ -7599,6 +7710,9 @@ fn main() {
             }
             None => requests.push(OpenRequest { path: PathBuf::from(argument), line: None, column: None }),
         }
+    }
+    if cli {
+        std::process::exit(run_cli(&requests, wait));
     }
     let incoming = if single_instance_enabled() {
         if forward_to_running_instance(&requests, wait) {
@@ -8066,5 +8180,22 @@ mod tests {
         assert_eq!(step_font_size(13.4, -1.0), 12.0);
         assert_eq!(step_font_size(72.0, 1.0), 72.0);
         assert_eq!(step_font_size(6.0, -1.0), 6.0);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_cli_is_recognised_by_name_and_finds_its_bundle() {
+        assert!(is_cli_name(std::ffi::OsStr::new("nsub")));
+        assert!(is_cli_name(std::ffi::OsStr::new("/usr/local/bin/nsub")));
+        assert!(!is_cli_name(std::ffi::OsStr::new("/Applications/nanosub.app/Contents/MacOS/nanosub")));
+        assert!(!is_cli_name(std::ffi::OsStr::new("nsubx")));
+        assert_eq!(
+            bundle_of(Path::new("/Applications/nanosub.app/Contents/MacOS/nanosub")),
+            Some(PathBuf::from("/Applications/nanosub.app"))
+        );
+        assert_eq!(bundle_of(Path::new("/repo/target/release/nanosub")), None);
+        assert_eq!(bundle_of(Path::new("/x/Contents/MacOS/nanosub")), None);
+        for argument in ["/tmp/a.txt", "/tmp/a.txt:12", "/tmp/a.txt:12:5"] {
+            assert_eq!(request_arg(&parse_path_arg(argument)), std::ffi::OsString::from(argument));
+        }
     }
 }

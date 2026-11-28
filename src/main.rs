@@ -76,6 +76,8 @@ actions!(
         CloseBuildOutput,
         GotoSymbol,
         QuickAddNext,
+        QuickSkipNext,
+        UndoSelection,
         SelectAllOccurrences,
         SplitSelectionIntoLines,
         OpenInEditorAnyway,
@@ -481,7 +483,7 @@ struct Nanosub {
     pending_symbols: Option<(PathBuf, Vec<symbols::Symbol>)>,
     /// Quick Add Next: the editor, the selection the run started from (it stays the active
     /// one) and where the last added occurrence ended.
-    quick_add: Option<(Entity<EditorState>, std::ops::Range<usize>, usize)>,
+    quick_add: Option<(Entity<EditorState>, multi::Run)>,
     /// A snippet being filled in: Tab visits its stops one after another.
     snippet_session: Option<SnippetSession>,
     user_snippets: Vec<snippet::Snippet>,
@@ -754,6 +756,8 @@ enum PaletteCommand {
     CloseBuildOutput,
     GotoSymbol,
     QuickAddNext,
+    QuickSkipNext,
+    UndoSelection,
     SelectAllOccurrences,
     SplitSelectionIntoLines,
     OpenInEditorAnyway,
@@ -802,6 +806,8 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Goto: Symbol...", "cmd-r", PaletteCommand::GotoSymbol),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
+    ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
+    ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
     ("Selection: Select All Occurrences", "ctrl-cmd-g", PaletteCommand::SelectAllOccurrences),
     ("Selection: Split into Lines", "cmd-shift-l", PaletteCommand::SplitSelectionIntoLines),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
@@ -3249,6 +3255,8 @@ impl Nanosub {
             PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
             PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
+            PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
+            PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
             PaletteCommand::SelectAllOccurrences => self.select_all_occurrences(&SelectAllOccurrences, window, cx),
             PaletteCommand::SplitSelectionIntoLines => self.split_selection_into_lines(&SplitSelectionIntoLines, window, cx),
             PaletteCommand::RunBuild => self.run_build(&RunBuild, window, cx),
@@ -4026,25 +4034,71 @@ impl Nanosub {
         };
         let editor = buffer.editor.clone();
         let previous = self.quick_add.take();
-        let state = editor.update(cx, |state, cx| {
+        let run = editor.update(cx, |state, cx| {
             let text = state.value().to_string();
             let selected = state.selected_range();
             if selected.is_empty() {
                 let word = multi::word_range_at(&text, selected.start)?;
                 state.set_selected_range(word.clone(), cx);
-                return Some((word.clone(), word.end));
+                return multi::Run::new(&text, word);
             }
-            // Carry on from the last added occurrence while the run's first selection is still
-            // the active one; otherwise start from this selection.
-            let from = match previous {
-                Some((previous_editor, anchor, last_end)) if previous_editor == cx.entity() && anchor == selected => last_end,
-                _ => selected.end,
+            // Carry on with the run while it is still what the editor shows; otherwise start
+            // a new one from this selection.
+            let mut run = match previous {
+                Some((previous_editor, run)) if previous_editor == cx.entity() && run.is_current(&text, &selected) => run,
+                _ => multi::Run::new(&text, selected)?,
             };
-            let next = multi::next_occurrence(&text, &text[selected.clone()], from)?;
-            state.add_selection(next.clone(), cx);
-            Some((selected, next.end))
+            if let Some(next) = run.add_next(&text) {
+                state.add_selection(next, cx);
+            }
+            Some(run)
         });
-        self.quick_add = state.map(|(anchor, last_end)| (editor, anchor, last_end));
+        self.quick_add = run.map(|run| (editor, run));
+        if self.quick_add.is_some() {
+            self.vi_step_aside(cx);
+        }
+    }
+
+    /// Sublime's cmd-k cmd-d: drops the selection Quick Add Next added last and selects the
+    /// next occurrence instead (with one selection, moves it to the next occurrence).
+    fn quick_skip_next(&mut self, _: &QuickSkipNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_quick_add_run(cx, |run, text| run.skip_next(text));
+    }
+
+    /// Sublime's cmd-u: drops the selection Quick Add Next added last.
+    fn undo_selection(&mut self, _: &UndoSelection, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_quick_add_run(cx, |run, _| run.undo());
+    }
+
+    /// Changes the current Quick Add Next run and, when it changed, rebuilds the editor's
+    /// selections from it. A selection that did not come from Quick Add Next starts a run of
+    /// its own, so cmd-k cmd-d also works on a plain selection.
+    fn change_quick_add_run(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut multi::Run, &str) -> bool) {
+        let Some(buffer) = self.active_buffer() else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        let previous = self.quick_add.take();
+        let run = editor.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let selected = state.selected_range();
+            let mut run = match previous {
+                Some((previous_editor, run)) if previous_editor == cx.entity() && run.is_current(&text, &selected) => run,
+                _ if selected.is_empty() => return None,
+                _ => multi::Run::new(&text, selected)?,
+            };
+            if change(&mut run, &text) {
+                let mut ranges = run.ranges.iter().cloned();
+                if let Some(first) = ranges.next() {
+                    state.set_selected_range(first, cx);
+                }
+                for range in ranges {
+                    state.add_selection(range, cx);
+                }
+            }
+            Some(run)
+        });
+        self.quick_add = run.map(|run| (editor, run));
         if self.quick_add.is_some() {
             self.vi_step_aside(cx);
         }
@@ -7491,6 +7545,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::toggle_distraction_free))
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(Self::quick_add_next))
+            .on_action(cx.listener(Self::quick_skip_next))
+            .on_action(cx.listener(Self::undo_selection))
             .on_action(cx.listener(Self::select_all_occurrences))
             .on_action(cx.listener(Self::split_selection_into_lines))
             .on_action(cx.listener(Self::run_build))
@@ -7869,6 +7925,8 @@ fn main() {
             KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),
             KeyBinding::new("cmd-r", GotoSymbol, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
+            KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
+            KeyBinding::new("cmd-u", UndoSelection, None),
             KeyBinding::new("ctrl-cmd-g", SelectAllOccurrences, None),
             KeyBinding::new("cmd-shift-l", SplitSelectionIntoLines, None),
             KeyBinding::new("cmd-b", RunBuild, None),

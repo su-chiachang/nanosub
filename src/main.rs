@@ -997,6 +997,77 @@ fn list_git_files(root: &Path) -> Option<Vec<PathBuf>> {
     Some(files)
 }
 
+/// Folders the plain directory walk does not enter (build output and dependencies).
+const SKIPPED_DIRS: &[&str] = &["target", "node_modules", "build", "dist", ".git"];
+
+/// Folders under `root` that hold no listed file (empty, or holding only empty folders), for
+/// the sidebar. In a git work tree they come from `git ls-files --others --directory`, which
+/// names the top of a chain of empty folders and skips ignored ones; the folders inside such a
+/// chain are walked. Elsewhere every folder is walked. The project's exclude patterns apply.
+fn empty_dirs(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
+    const MAX_DIRS: usize = 2_000;
+    let with_files: std::collections::HashSet<&Path> = files.iter().flat_map(|file| file.ancestors().skip(1)).collect();
+    let skipped = |name: &str| is_hidden_name(name) || SKIPPED_DIRS.contains(&name);
+    // Every folder under `dir` (relative to the root), depth-limited, skipping as list_files does.
+    let walk = |start: PathBuf, out: &mut Vec<PathBuf>| {
+        let mut pending = vec![(start, 0usize)];
+        while let Some((dir, depth)) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(root.join(&dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if skipped(&name) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) || out.len() >= MAX_DIRS {
+                    continue;
+                }
+                let relative = dir.join(&name);
+                out.push(relative.clone());
+                if depth < MAX_WALK_DEPTH {
+                    pending.push((relative, depth + 1));
+                }
+            }
+        }
+    };
+    let mut found = Vec::new();
+    let git = root.join(".git").exists().then(|| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-z", "--others", "--directory", "--exclude-standard"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    });
+    match git {
+        Some(Some(output)) => {
+            for entry in output.stdout.split(|byte| *byte == 0).filter_map(|entry| std::str::from_utf8(entry).ok()) {
+                let Some(dir) = entry.strip_suffix('/') else {
+                    continue;
+                };
+                let dir = PathBuf::from(dir);
+                if with_files.contains(dir.as_path()) || dir.components().any(|part| skipped(&part.as_os_str().to_string_lossy())) {
+                    continue;
+                }
+                found.push(dir.clone());
+                walk(dir, &mut found);
+            }
+        }
+        Some(None) => {}
+        None => walk(PathBuf::new(), &mut found),
+    }
+    found.retain(|dir| !with_files.contains(dir.as_path()));
+    if let Some(config) = load_project_at(root) {
+        found.retain(|dir| {
+            let shown = format!("{}/", dir.to_string_lossy());
+            !config.exclude.iter().any(|pattern| file_pattern_matches(pattern, &shown))
+        });
+    }
+    found.sort();
+    found.dedup();
+    found.truncate(MAX_DIRS);
+    found
+}
+
 /// Names left out of the file list, as Sublime's default `folder_exclude_patterns` and
 /// `file_exclude_patterns` leave them out of its sidebar. Other dot files are listed.
 fn is_hidden_name(name: &str) -> bool {
@@ -1007,7 +1078,7 @@ fn list_files(root: &Path) -> Vec<PathBuf> {
     if let Some(files) = list_git_files(root) {
         return files;
     }
-    const SKIPPED: &[&str] = &["target", "node_modules", "build", "dist", ".git"];
+    const SKIPPED: &[&str] = SKIPPED_DIRS;
     let mut files = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     while let Some((directory, depth)) = pending.pop() {
@@ -3037,14 +3108,20 @@ impl Nanosub {
 
     /// Re-reads `git status` for each folder in the sidebar on a background thread (each
     /// folder may be its own repository).
+    /// Also re-reads each folder's file list, so files made, deleted or renamed outside
+    /// nanosub show up; the tree is only rebuilt when the list changed.
     fn refresh_git_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.sidebar.as_ref().map(Sidebar::roots).unwrap_or_default();
         for root in roots {
             cx.spawn_in(window, async move |this, cx| {
                 let lookup = root.clone();
-                let statuses = cx.background_executor().spawn(async move { git_statuses(&lookup) }).await;
+                let (statuses, listing) = cx
+                    .background_executor()
+                    .spawn(async move { (git_statuses(&lookup), sidebar::tree_listing(&lookup)) })
+                    .await;
                 this.update(cx, |this, cx| {
                     if let Some(tree) = this.sidebar.as_mut().and_then(|sidebar| sidebar.folders.iter_mut().find(|tree| tree.root == root)) {
+                        tree.set_listing(listing);
                         tree.set_git(statuses.unwrap_or_default());
                         cx.notify();
                     }
@@ -8146,6 +8223,27 @@ mod tests {
         assert_eq!(session_folders(&session), vec![kept.clone()]);
         assert!(session_folders(&serde_json::json!({ "buffers": [] })).is_empty(), "older session files have no folders");
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn empty_folders_are_found_with_and_without_git() {
+        for use_git in [false, true] {
+            let root = scratch(if use_git { "empty-git" } else { "empty-walk" });
+            if use_git && std::process::Command::new("git").arg("-C").arg(&root).args(["init", "-q"]).status().map_or(true, |status| !status.success()) {
+                continue; // no git here
+            }
+            for dir in ["empty", "chain/inner", "full", "node_modules/pkg", "skipme"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            std::fs::write(root.join("full/a.txt"), "a").unwrap();
+            std::fs::write(root.join(".gitignore"), "skipme/\n").unwrap();
+            std::fs::write(root.join(PROJECT_FILE), r#"{"exclude_patterns": ["skipme/"]}"#).unwrap();
+            let files = list_files(&root);
+            let dirs = empty_dirs(&root, &files);
+            let expected: Vec<PathBuf> = ["chain", "chain/inner", "empty"].iter().map(PathBuf::from).collect();
+            assert_eq!(dirs, expected, "git: {use_git}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[core::prelude::v1::test]

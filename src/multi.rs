@@ -41,6 +41,70 @@ pub fn next_occurrence(text: &str, needle: &str, from: usize) -> Option<Range<us
     Some(found..found + needle.len())
 }
 
+/// The selections one run of Quick Add Next made, in the order they were added: the first is
+/// the one the run started from. gpui-kit cannot list or remove selections, so Quick Skip Next
+/// and Undo Selection work from this list and rebuild the selections from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub needle: String,
+    pub ranges: Vec<Range<usize>>,
+}
+
+impl Run {
+    pub fn new(text: &str, first: Range<usize>) -> Option<Self> {
+        let needle = text.get(first.clone())?.to_string();
+        (!needle.is_empty()).then(|| Run { needle, ranges: vec![first] })
+    }
+
+    /// Whether the editor still shows this run: the active selection is the run's first one
+    /// and every range still holds the text (nothing was typed since).
+    pub fn is_current(&self, text: &str, active: &Range<usize>) -> bool {
+        self.ranges.first() == Some(active)
+            && self.ranges.iter().all(|range| text.get(range.clone()) == Some(self.needle.as_str()))
+    }
+
+    fn next_after_last(&self, text: &str) -> Option<Range<usize>> {
+        let last = self.ranges.last()?;
+        next_occurrence(text, &self.needle, last.end)
+    }
+
+    /// Quick Add Next: the next occurrence after the last one added. None when every
+    /// occurrence is already selected.
+    pub fn add_next(&mut self, text: &str) -> Option<Range<usize>> {
+        let next = self.next_after_last(text)?;
+        if self.ranges.contains(&next) {
+            return None;
+        }
+        self.ranges.push(next.clone());
+        Some(next)
+    }
+
+    /// Quick Skip Next: drops the last one added and selects the occurrence after it instead.
+    /// False when there is no other occurrence to move to.
+    pub fn skip_next(&mut self, text: &str) -> bool {
+        let Some(next) = self.next_after_last(text) else {
+            return false;
+        };
+        if self.ranges.last() == Some(&next) {
+            return false;
+        }
+        self.ranges.pop();
+        if !self.ranges.contains(&next) {
+            self.ranges.push(next);
+        }
+        true
+    }
+
+    /// Undo Selection: drops the last one added, keeping at least the first.
+    pub fn undo(&mut self) -> bool {
+        if self.ranges.len() < 2 {
+            return false;
+        }
+        self.ranges.pop();
+        true
+    }
+}
+
 /// Every non-overlapping place `needle` occurs, at most `limit` of them.
 pub fn all_occurrences(text: &str, needle: &str, limit: usize) -> Vec<Range<usize>> {
     if needle.is_empty() {
@@ -91,6 +155,30 @@ mod tests {
         assert_eq!(word_range_at("a  b", 2), None, "between spaces");
         assert_eq!(word_range_at("中文 字", 3), Some(0..6));
         assert_eq!(word_range_at("", 0), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_run_adds_skips_and_undoes() {
+        let text = "foo bar foo baz foo";
+        let mut run = Run::new(text, 0..3).unwrap();
+        assert_eq!(run.add_next(text), Some(8..11));
+        assert!(run.skip_next(text));
+        assert_eq!(run.ranges, vec![0..3, 16..19]);
+        // Wrapping round to the first one adds nothing.
+        assert_eq!(run.add_next(text), None);
+        assert!(run.undo());
+        assert_eq!(run.ranges, vec![0..3]);
+        assert!(!run.undo());
+        // Skipping the only selection moves it to the next occurrence.
+        assert!(run.skip_next(text));
+        assert_eq!(run.ranges, vec![8..11]);
+        assert!(run.is_current(text, &(8..11)));
+        assert!(!run.is_current("fox bar fox", &(8..11)));
+        assert!(!run.is_current(text, &(0..3)));
+        // A text with one occurrence has nothing to skip to.
+        let mut lone = Run::new("foo bar", 0..3).unwrap();
+        assert!(!lone.skip_next("foo bar"));
+        assert_eq!(lone.ranges, vec![0..3]);
     }
 
     #[core::prelude::v1::test]

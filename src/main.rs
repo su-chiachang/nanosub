@@ -92,6 +92,10 @@ actions!(
         LowerCase,
         TitleCase,
         SwapCase,
+        JumpToMatchingBracket,
+        ExpandSelectionToBrackets,
+        ExpandSelectionToLine,
+        ExpandSelectionToIndentation,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -788,6 +792,10 @@ enum PaletteCommand {
     LowerCase,
     TitleCase,
     SwapCase,
+    JumpToMatchingBracket,
+    ExpandSelectionToBrackets,
+    ExpandSelectionToLine,
+    ExpandSelectionToIndentation,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -854,6 +862,10 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Edit: Convert Case: Lower Case", "cmd-k cmd-l", PaletteCommand::LowerCase),
     ("Edit: Convert Case: Title Case", "", PaletteCommand::TitleCase),
     ("Edit: Convert Case: Swap Case", "", PaletteCommand::SwapCase),
+    ("Goto: Jump to Matching Bracket", "ctrl-m", PaletteCommand::JumpToMatchingBracket),
+    ("Selection: Expand Selection to Brackets", "ctrl-shift-m", PaletteCommand::ExpandSelectionToBrackets),
+    ("Selection: Expand Selection to Line", "cmd-l", PaletteCommand::ExpandSelectionToLine),
+    ("Selection: Expand Selection to Indentation", "cmd-shift-j", PaletteCommand::ExpandSelectionToIndentation),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -3319,6 +3331,10 @@ impl Nanosub {
             PaletteCommand::LowerCase => self.run_text_command(textops::lower_case, window, cx),
             PaletteCommand::TitleCase => self.run_text_command(textops::title_case, window, cx),
             PaletteCommand::SwapCase => self.run_text_command(textops::swap_case, window, cx),
+            PaletteCommand::JumpToMatchingBracket => self.run_text_command(textops::jump_to_matching_bracket, window, cx),
+            PaletteCommand::ExpandSelectionToBrackets => self.run_text_command(textops::expand_to_brackets, window, cx),
+            PaletteCommand::ExpandSelectionToLine => self.run_text_command(textops::expand_to_line, window, cx),
+            PaletteCommand::ExpandSelectionToIndentation => self.run_text_command(textops::expand_to_indentation, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -7657,6 +7673,10 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &LowerCase, window, cx| this.run_palette_command(PaletteCommand::LowerCase, window, cx)))
             .on_action(cx.listener(|this, _: &TitleCase, window, cx| this.run_palette_command(PaletteCommand::TitleCase, window, cx)))
             .on_action(cx.listener(|this, _: &SwapCase, window, cx| this.run_palette_command(PaletteCommand::SwapCase, window, cx)))
+            .on_action(cx.listener(|this, _: &JumpToMatchingBracket, window, cx| this.run_palette_command(PaletteCommand::JumpToMatchingBracket, window, cx)))
+            .on_action(cx.listener(|this, _: &ExpandSelectionToBrackets, window, cx| this.run_palette_command(PaletteCommand::ExpandSelectionToBrackets, window, cx)))
+            .on_action(cx.listener(|this, _: &ExpandSelectionToLine, window, cx| this.run_palette_command(PaletteCommand::ExpandSelectionToLine, window, cx)))
+            .on_action(cx.listener(|this, _: &ExpandSelectionToIndentation, window, cx| this.run_palette_command(PaletteCommand::ExpandSelectionToIndentation, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -8048,6 +8068,10 @@ fn main() {
             KeyBinding::new("ctrl-f5", SortLinesCaseSensitive, None),
             KeyBinding::new("cmd-k cmd-u", UpperCase, None),
             KeyBinding::new("cmd-k cmd-l", LowerCase, None),
+            KeyBinding::new("ctrl-m", JumpToMatchingBracket, None),
+            KeyBinding::new("ctrl-shift-m", ExpandSelectionToBrackets, None),
+            KeyBinding::new("cmd-l", ExpandSelectionToLine, None),
+            KeyBinding::new("cmd-shift-j", ExpandSelectionToIndentation, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
             KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
             KeyBinding::new("cmd-u", UndoSelection, None),

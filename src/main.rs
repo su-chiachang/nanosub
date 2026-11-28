@@ -466,6 +466,9 @@ struct Nanosub {
     goto: Option<GotoPrompt>,
     palette: Option<Palette>,
     sidebar: Option<Sidebar>,
+    /// Folders added to the project (canonical, in the order added). Empty: the project is
+    /// the folder found from the active file, as before.
+    folders: Vec<PathBuf>,
     closed_paths: Vec<PathBuf>,
     /// The git branch of the active file, shown in the status bar.
     branch: Option<String>,
@@ -767,6 +770,8 @@ enum PaletteCommand {
     IncreaseFontSize,
     DecreaseFontSize,
     ResetFontSize,
+    AddFolder,
+    RemoveAllFolders,
     /// The plugin command at this index of `plugin_commands()`.
     Plugin(usize),
     Quit,
@@ -845,6 +850,8 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Preferences: Decrease Font Size", "cmd--", PaletteCommand::DecreaseFontSize),
     ("Preferences: Reset Font Size", "cmd-0", PaletteCommand::ResetFontSize),
     ("Preferences: Open Settings File (JSON)", "", PaletteCommand::OpenSettingsFile),
+    ("Project: Add Folder to Project...", "", PaletteCommand::AddFolder),
+    ("Project: Remove All Folders from Project", "", PaletteCommand::RemoveAllFolders),
 ];
 
 /// Key bindings of the split-pane and font-size commands, taken from the shortcut column of
@@ -899,8 +906,8 @@ struct Palette {
     items: Vec<PaletteItem>,
     matches: Vec<usize>,
     selected: usize,
-    root: Option<PathBuf>,
-    files: Vec<PathBuf>,
+    /// The project's files for Goto Anything, find and replace.
+    files: Vec<ListedFile>,
     /// For Replace mode: every file whose text would change, with the new text.
     plan: Vec<(PathBuf, String)>,
     input: Entity<InputState>,
@@ -1065,7 +1072,60 @@ fn parse_find(query: &str) -> Result<(regex::Regex, bool), String> {
     Ok((regex, is_regex))
 }
 
-fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteItem> {
+/// The project folders kept in a session file: the ones that still exist, once each. A file
+/// without the key (older nanosub) gives none.
+fn session_folders(session: &serde_json::Value) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for folder in session["folders"].as_array().into_iter().flatten().filter_map(|value| value.as_str()) {
+        let folder = PathBuf::from(folder);
+        if folder.is_dir() && !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// A project file as the palette lists it: the path, and the label shown (relative to its
+/// folder, prefixed with the folder's name when the project has more than one folder).
+#[derive(Clone, Debug, PartialEq)]
+struct ListedFile {
+    label: String,
+    path: PathBuf,
+}
+
+/// The files of every project folder, each listed once (folders may nest or overlap), at
+/// most `MAX_LISTED_FILES` in all. Two folders with the same name get their parent's name
+/// too, so `a/src/x.rs` and `b/src/x.rs` can be told apart.
+fn listed_files(folders: &[PathBuf]) -> Vec<ListedFile> {
+    let prefix = |folder: &Path| -> String {
+        if folders.len() < 2 {
+            return String::new();
+        }
+        let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let shared = folders.iter().filter(|other| name(other) == name(folder)).count() > 1;
+        match (shared, folder.parent()) {
+            (true, Some(parent)) => format!("{}/{}/", name(parent), name(folder)),
+            _ => format!("{}/", name(folder)),
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut listed = Vec::new();
+    for folder in folders {
+        let prefix = prefix(folder);
+        for relative in project_files(folder) {
+            let path = folder.join(&relative);
+            if listed.len() >= MAX_LISTED_FILES {
+                return listed;
+            }
+            if seen.insert(path.clone()) {
+                listed.push(ListedFile { label: format!("{prefix}{}", relative.to_string_lossy()), path });
+            }
+        }
+    }
+    listed
+}
+
+fn search_project(files: &[ListedFile], query: &str) -> Vec<PaletteItem> {
     let matcher = match parse_find(query) {
         Ok((regex, _)) => regex,
         Err(message) => {
@@ -1078,8 +1138,8 @@ fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteIte
     };
     let mut results = Vec::new();
     let mut scanned = 0u64;
-    'files: for relative in files {
-        let path = root.join(relative);
+    'files: for file in files {
+        let path = file.path.clone();
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
@@ -1097,7 +1157,7 @@ fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteIte
             if matcher.is_match(line) {
                 let snippet: String = line.trim().chars().take(70).collect();
                 results.push(PaletteItem {
-                    label: format!("{}:{}", relative.display(), index + 1),
+                    label: format!("{}:{}", file.label, index + 1),
                     hint: snippet,
                     target: PaletteTarget::File(path.clone(), Some(index as u32 + 1)),
                 });
@@ -1114,8 +1174,7 @@ fn search_project(root: &Path, files: &[PathBuf], query: &str) -> Vec<PaletteIte
 /// for a case-insensitive regular expression whose replacement can use `$1`. Plain text is
 /// matched case-insensitively and replaced literally. Line endings are kept as they are.
 fn plan_replace(
-    root: &Path,
-    files: &[PathBuf],
+    files: &[ListedFile],
     query: &str,
 ) -> (Vec<PaletteItem>, Vec<(PathBuf, String)>) {
     let message = |text: String| {
@@ -1153,8 +1212,8 @@ fn plan_replace(
     let mut plan = Vec::new();
     let mut total_matches = 0usize;
     let mut scanned = 0u64;
-    for relative in files {
-        let path = root.join(relative);
+    for file in files {
+        let path = file.path.clone();
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
@@ -1189,7 +1248,7 @@ fn plan_replace(
             if rows.len() < MAX_SEARCH_RESULTS {
                 let snippet: String = replaced.trim().chars().take(70).collect();
                 rows.push(PaletteItem {
-                    label: format!("{}:{}", relative.display(), index + 1),
+                    label: format!("{}:{}", file.label, index + 1),
                     hint: snippet,
                     target: PaletteTarget::File(path.clone(), Some(index as u32 + 1)),
                 });
@@ -1932,6 +1991,7 @@ impl Nanosub {
             goto: None,
             palette: None,
             sidebar: None,
+            folders: Vec::new(),
             closed_paths: Vec::new(),
             branch: None,
             distraction_free: false,
@@ -2368,6 +2428,11 @@ impl Nanosub {
 
     /// Opens files and moves to the requested line and column in each.
     fn open_requests(&mut self, requests: Vec<OpenRequest>, window: &mut Window, cx: &mut Context<Self>) {
+        // A folder joins the project instead of being opened as a file.
+        let (folders, requests): (Vec<OpenRequest>, Vec<OpenRequest>) = requests.into_iter().partition(|request| request.path.is_dir());
+        if !folders.is_empty() {
+            self.add_folders(folders.into_iter().map(|request| request.path).collect(), window, cx);
+        }
         for request in requests {
             self.open_paths(vec![request.path.clone()], window, cx);
             if let Some(line) = request.line {
@@ -2381,9 +2446,11 @@ impl Nanosub {
     }
 
     fn handle_incoming(&mut self, request: Incoming, window: &mut Window, cx: &mut Context<Self>) {
+        // A folder has no tab to close, so `-w` never waits for one.
         let wanted: std::collections::HashSet<PathBuf> = request
             .files
             .iter()
+            .filter(|file| !file.path.is_dir())
             .map(|file| std::fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone()))
             .collect();
         self.open_requests(request.files, window, cx);
@@ -2802,7 +2869,13 @@ impl Nanosub {
         // "active" is the focused tab, as before split panes, so an older nanosub can still
         // read the file; "layout", "groups" and "active_group" are new.
         let active = self.groups.active().and_then(position);
-        let mut session = serde_json::json!({ "active": active, "buffers": buffers, "sidebar_width": self.sidebar_width });
+        let mut session = serde_json::json!({
+            "active": active,
+            "buffers": buffers,
+            "sidebar_width": self.sidebar_width,
+            "folders": self.folders.iter().map(|folder| folder.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "sidebar_open": self.sidebar.is_some(),
+        });
         if let (Some(session), serde_json::Value::Object(groups)) = (session.as_object_mut(), self.groups.to_session(position)) {
             session.extend(groups);
         }
@@ -2921,6 +2994,7 @@ impl Nanosub {
         if let Some(width) = session["sidebar_width"].as_f64().filter(|width| (120.0..=640.0).contains(width)) {
             self.sidebar_width = width as f32;
         }
+        self.folders = session_folders(&session);
         // Which tab goes in which group: positions in the file become the new tabs' ids.
         // A file without "layout" (written before split panes) gives one group, as before.
         let mut ids: Vec<Option<u64>> = vec![None; entries.len()];
@@ -2932,6 +3006,9 @@ impl Nanosub {
         ids.extend(unlisted);
         self.groups = layout::Groups::from_session(&session, &ids);
         self.refocus(window, cx);
+        if session["sidebar_open"].as_bool() == Some(true) && !self.project_folders().is_empty() {
+            self.open_sidebar(window, cx);
+        }
     }
 
     /// Whether the app may exit now. The session is saved first; only if that fails do we fall
@@ -2948,36 +3025,92 @@ impl Nanosub {
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar.take().is_none() {
-            let active_file = self.active_buffer()
-                .and_then(|buffer| buffer.path.clone());
-            if let Some(root) = project_root(active_file.as_deref()) {
-                self.open_sidebar_at(root, active_file.as_deref());
-                self.refresh_git_status(window, cx);
-            }
+        if self.sidebar.take().is_none() && !self.project_folders().is_empty() {
+            self.open_sidebar(window, cx);
         }
         cx.notify();
     }
 
-    /// Re-reads `git status` for the sidebar's project on a background thread.
+    /// Re-reads `git status` for each folder in the sidebar on a background thread (each
+    /// folder may be its own repository).
     fn refresh_git_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.sidebar.as_ref().map(|sidebar| sidebar.root.clone()) else {
-            return;
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let lookup = root.clone();
-            let statuses = cx.background_executor().spawn(async move { git_statuses(&lookup) }).await;
-            this.update(cx, |this, cx| {
-                if let Some(sidebar) = this.sidebar.as_mut()
-                    && sidebar.root == root
-                {
-                    sidebar.set_git(statuses.unwrap_or_default());
-                    cx.notify();
-                }
+        let roots = self.sidebar.as_ref().map(Sidebar::roots).unwrap_or_default();
+        for root in roots {
+            cx.spawn_in(window, async move |this, cx| {
+                let lookup = root.clone();
+                let statuses = cx.background_executor().spawn(async move { git_statuses(&lookup) }).await;
+                this.update(cx, |this, cx| {
+                    if let Some(tree) = this.sidebar.as_mut().and_then(|sidebar| sidebar.folders.iter_mut().find(|tree| tree.root == root)) {
+                        tree.set_git(statuses.unwrap_or_default());
+                        cx.notify();
+                    }
+                })
+                .ok();
             })
-            .ok();
+            .detach();
+        }
+    }
+
+    /// The project's folders: the ones added, or else the folder found from the active file.
+    fn project_folders(&self) -> Vec<PathBuf> {
+        if !self.folders.is_empty() {
+            return self.folders.clone();
+        }
+        let active = self.active_buffer().and_then(|buffer| buffer.path.as_deref());
+        project_root(active).into_iter().collect()
+    }
+
+    /// Adds folders to the project and shows them in the sidebar. Paths that are not folders,
+    /// or already in the project, are skipped.
+    fn add_folders(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.folders.len();
+        for path in paths {
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            if path.is_dir() && !self.folders.contains(&path) {
+                self.folders.push(path);
+            }
+        }
+        if self.folders.len() != before || self.sidebar.is_none() {
+            self.open_sidebar(window, cx);
+        }
+    }
+
+    fn add_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add to Project".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.add_folders(paths, window, cx)).ok();
         })
         .detach();
+    }
+
+    fn remove_folder(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.folders.retain(|kept| kept != folder);
+        self.after_folders_removed(window, cx);
+    }
+
+    fn remove_all_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folders.clear();
+        self.after_folders_removed(window, cx);
+    }
+
+    /// With no folders left the sidebar goes back to the folder of the active file.
+    fn after_folders_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar.is_some() {
+            if self.project_folders().is_empty() {
+                self.sidebar = None;
+            } else {
+                self.open_sidebar(window, cx);
+            }
+        }
+        cx.notify();
     }
 
     /// Runs a command from the table; the palette and custom key bindings both come here.
@@ -2998,6 +3131,8 @@ impl Nanosub {
             PaletteCommand::ToggleSidebar => self.toggle_sidebar(&ToggleSidebar, window, cx),
             PaletteCommand::OpenSettings => self.open_settings(&OpenSettings, window, cx),
             PaletteCommand::OpenSettingsFile => self.open_settings_file(&OpenSettingsFile, window, cx),
+            PaletteCommand::AddFolder => self.add_folder_dialog(window, cx),
+            PaletteCommand::RemoveAllFolders => self.remove_all_folders(window, cx),
             PaletteCommand::OpenKeyBindings => self.open_key_bindings(&OpenKeyBindings, window, cx),
             PaletteCommand::OpenSnippets => self.open_snippets(&OpenSnippets, window, cx),
             PaletteCommand::FindInLargeFile => {
@@ -3636,7 +3771,12 @@ impl Nanosub {
     /// `.nanosub-project` first, then those the files in the folder suggest.
     fn build_systems(&self) -> (PathBuf, Vec<build::BuildSystem>) {
         let active = self.active_buffer().and_then(|buffer| buffer.path.as_deref());
-        let root = project_root(active)
+        // The project folder holding the active file, else the folder found from the file,
+        // else the first project folder.
+        let root = active
+            .and_then(|active| self.folders.iter().filter(|folder| active.starts_with(folder)).max_by_key(|folder| folder.components().count()).cloned())
+            .or_else(|| project_root(active))
+            .or_else(|| self.folders.first().cloned())
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
         let mut systems = load_project_at(&root).map(|config| config.build_systems).unwrap_or_default();
@@ -3939,32 +4079,22 @@ impl Nanosub {
             return;
         }
         self.goto = None;
-        let active_file = self.active_buffer()
-            .and_then(|buffer| buffer.path.as_deref());
-        let (root, files) = match mode {
+        let files = match mode {
             PaletteMode::Commands
             | PaletteMode::Encodings
             | PaletteMode::Builds
             | PaletteMode::Symbols
             | PaletteMode::Themes
-            | PaletteMode::Fonts => {
-                (None, Vec::new())
+            | PaletteMode::Fonts => Vec::new(),
+            _ => {
+                let mut files = listed_files(&self.project_folders());
+                // Recently used files first (stable, so the rest keep their order).
+                let rank = |file: &ListedFile| {
+                    self.recent_paths.iter().position(|recent| *recent == file.path).unwrap_or(usize::MAX)
+                };
+                files.sort_by_key(rank);
+                files
             }
-            _ => match project_root(active_file) {
-                Some(root) => {
-                    let mut files = project_files(&root);
-                    // Recently used files first (stable, so the rest keep their order).
-                    let rank = |relative: &PathBuf| {
-                        self.recent_paths
-                            .iter()
-                            .position(|recent| *recent == root.join(relative))
-                            .unwrap_or(usize::MAX)
-                    };
-                    files.sort_by_key(rank);
-                    (Some(root), files)
-                }
-                None => (None, Vec::new()),
-            },
         };
         let items = match mode {
             PaletteMode::Commands => COMMANDS
@@ -3980,14 +4110,12 @@ impl Nanosub {
                     target: PaletteTarget::Command(PaletteCommand::Plugin(index)),
                 }))
                 .collect(),
-            PaletteMode::Files => root
+            PaletteMode::Files => files
                 .iter()
-                .flat_map(|root| {
-                    files.iter().map(|relative| PaletteItem {
-                        label: relative.to_string_lossy().into_owned(),
-                        hint: String::new(),
-                        target: PaletteTarget::File(root.join(relative), None),
-                    })
+                .map(|file| PaletteItem {
+                    label: file.label.clone(),
+                    hint: String::new(),
+                    target: PaletteTarget::File(file.path.clone(), None),
                 })
                 .collect(),
             PaletteMode::Encodings => ENCODING_CHOICES
@@ -4093,7 +4221,6 @@ impl Nanosub {
             items,
             matches: Vec::new(),
             selected: 0,
-            root,
             files,
             plan: Vec::new(),
             input,
@@ -4111,10 +4238,8 @@ impl Nanosub {
 
     fn refilter(palette: &mut Palette) {
         if palette.mode == PaletteMode::Replace {
-            let (items, plan) = match (&palette.root, palette.query.as_str()) {
-                (Some(root), query) if query.chars().count() >= 2 => {
-                    plan_replace(root, &palette.files, query)
-                }
+            let (items, plan) = match palette.query.as_str() {
+                query if query.chars().count() >= 2 && !palette.files.is_empty() => plan_replace(&palette.files, query),
                 _ => (Vec::new(), Vec::new()),
             };
             palette.items = items;
@@ -4130,10 +4255,8 @@ impl Nanosub {
             return;
         }
         if palette.mode == PaletteMode::Search {
-            palette.items = match (&palette.root, palette.query.trim()) {
-                (Some(root), query) if query.chars().count() >= 2 => {
-                    search_project(root, &palette.files, query)
-                }
+            palette.items = match palette.query.trim() {
+                query if query.chars().count() >= 2 && !palette.files.is_empty() => search_project(&palette.files, query),
                 _ => Vec::new(),
             };
             palette.matches = (0..palette.items.len()).collect();
@@ -7457,12 +7580,15 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
     (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && bundle.extension()? == "app").then(|| bundle.to_path_buf())
 }
 
-const CLI_USAGE: &str = "usage: nsub [-w] [file[:line[:column]] ...]
+const CLI_USAGE: &str = "usage: nsub [-w] [-a] [file[:line[:column]] | folder ...]
 
 Opens the files in nanosub: in the one that is running, or in a new one started in the
-background. Returns at once unless -w is given.
+background. A folder is added to the project and shown in the sidebar. Returns at once
+unless -w is given.
 
-  -w, --wait      wait until every file named has been closed (for EDITOR=\"nsub -w\")
+  -w, --wait      wait until every file named has been closed (for EDITOR=\"nsub -w\");
+                  folders are not waited for
+  -a, --add       accepted for subl compatibility; folders are always added
   -h, --help      show this help
   -v, --version   show the version
 ";
@@ -7553,6 +7679,8 @@ fn main() {
     for argument in std::env::args_os().skip(1) {
         match argument.to_str() {
             Some("-w" | "--wait") => wait = true,
+            // One window: adding to "the current window" is what every folder argument does.
+            Some("-a" | "--add") => {}
             Some("-h" | "--help") => {
                 print!("{CLI_USAGE}");
                 return;
@@ -7942,18 +8070,65 @@ mod tests {
         std::fs::write(root.join("a.txt"), "foo bar\r\nFoo\r\nnone").unwrap();
         std::fs::write(root.join("b.txt"), "nothing here\n").unwrap();
         std::fs::write(root.join("bin.txt"), b"ab\xff foo\n").unwrap();
-        let files = vec![PathBuf::from("a.txt"), PathBuf::from("b.txt"), PathBuf::from("bin.txt")];
-        let (items, plan) = plan_replace(&root, &files, "foo => qux");
+        let files: Vec<ListedFile> = ["a.txt", "b.txt", "bin.txt"]
+            .iter()
+            .map(|name| ListedFile { label: (*name).to_owned(), path: root.join(name) })
+            .collect();
+        let (items, plan) = plan_replace(&files, "foo => qux");
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].1, "qux bar\r\nqux\r\nnone");
         assert!(items[0].label.contains("2 match"));
-        let (_, plan) = plan_replace(&root, &files, "word:case:foo => x");
+        let (_, plan) = plan_replace(&files, "word:case:foo => x");
         assert_eq!(plan[0].1, "x bar\r\nFoo\r\nnone");
-        let (_, plan) = plan_replace(&root, &files, "re:(f)(o+) => $2$1");
+        let (_, plan) = plan_replace(&files, "re:(f)(o+) => $2$1");
         assert_eq!(plan[0].1, "oof bar\r\nooF\r\nnone");
-        let (items, plan) = plan_replace(&root, &files, "re:x* => y");
+        let (items, plan) = plan_replace(&files, "re:x* => y");
         assert!(plan.is_empty() && items[0].label.contains("empty"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn several_folders_list_each_file_once_with_telling_labels() {
+        let base = scratch("folders");
+        for (dir, file) in [("one/src", "a.rs"), ("two/src", "a.rs"), ("lib", "b.rs"), ("lib/inner", "c.rs")] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::write(base.join(dir).join(file), "needle\n").unwrap();
+        }
+        let one = vec![base.join("lib")];
+        let labels = |files: &[ListedFile]| files.iter().map(|file| file.label.clone()).collect::<Vec<_>>();
+        let mut single = labels(&listed_files(&one));
+        single.sort();
+        assert_eq!(single, vec!["b.rs", "inner/c.rs"], "one folder: no prefix");
+        // Same folder name twice gets the parent's name; a nested folder adds nothing twice.
+        let folders = vec![base.join("one/src"), base.join("two/src"), base.join("lib"), base.join("lib/inner")];
+        let listed = listed_files(&folders);
+        let mut all = labels(&listed);
+        all.sort();
+        assert_eq!(all, vec!["lib/b.rs", "lib/inner/c.rs", "one/src/a.rs", "two/src/a.rs"]);
+        let hits = search_project(&listed, "needle");
+        assert_eq!(hits.len(), 4, "search covers every folder, each file once");
+        let (items, plan) = plan_replace(&listed, "needle => pin");
+        assert_eq!(plan.len(), 4);
+        assert!(items[0].label.contains("4 match"), "{}", items[0].label);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn session_folders_drop_missing_and_repeated_ones() {
+        let base = scratch("session-folders");
+        let kept = base.join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let kept_text = kept.to_string_lossy().into_owned();
+        let gone = base.join("gone").to_string_lossy().into_owned();
+        let session = serde_json::json!({ "folders": [kept_text, gone, kept_text, 7] });
+        assert_eq!(session_folders(&session), vec![kept.clone()]);
+        assert!(session_folders(&serde_json::json!({ "buffers": [] })).is_empty(), "older session files have no folders");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn the_usage_mentions_folders_and_the_add_flag() {
+        assert!(CLI_USAGE.contains("folder") && CLI_USAGE.contains("-a, --add"));
     }
 
     #[core::prelude::v1::test]

@@ -175,6 +175,150 @@ fn toggle_block(text: &str, selection: Range<usize>, target: Range<usize>, (open
     Some(Edit { range: target, text: wrapped, selection: new_selection })
 }
 
+/// The lines a selection touches as a byte range that keeps the last line's `\r` (but not
+/// its `\n`), so lines can be moved without touching the endings.
+fn raw_span(text: &str, selection: &Range<usize>) -> Range<usize> {
+    let span = line_span(text, selection);
+    let end = text[span.end..].find('\n').map_or(text.len(), |at| span.end + at);
+    span.start..end
+}
+
+/// Splits raw lines into their text and whether each ended in `\r`.
+fn split_raw(raw: &str) -> Vec<(&str, bool)> {
+    raw.split('\n').map(|line| match line.strip_suffix('\r') {
+        Some(body) => (body, true),
+        None => (line, false),
+    }).collect()
+}
+
+/// Puts line texts back into the given slots' endings.
+fn join_raw(bodies: &[&str], endings: &[bool]) -> String {
+    bodies.iter().zip(endings).map(|(body, cr)| if *cr { format!("{body}\r") } else { body.to_string() }).collect::<Vec<_>>().join("\n")
+}
+
+/// Sublime's cmd-shift-d: duplicates the selected text after itself, or the cursor's line
+/// below it (the cursor moves to the copy).
+pub fn duplicate_line(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    if !selection.is_empty() {
+        let copy = text[selection.clone()].to_string();
+        let end = selection.end;
+        return Some(Edit { range: end..end, selection: end..end + copy.len(), text: copy });
+    }
+    let raw = raw_span(text, &selection);
+    let line = &text[raw.clone()];
+    let ending = if line.ends_with('\r') { "\r\n" } else { "\n" };
+    let body = line.strip_suffix('\r').unwrap_or(line);
+    let at = raw.start + body.len();
+    let inserted = format!("{ending}{body}");
+    let cursor = selection.start + inserted.len();
+    Some(Edit { range: at..at, text: inserted, selection: cursor..cursor })
+}
+
+/// Sublime's ctrl-shift-k: deletes the lines the selection touches, with their line break.
+pub fn delete_line(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    if text.is_empty() {
+        return None;
+    }
+    let raw = raw_span(text, &selection);
+    let range = if raw.end < text.len() {
+        raw.start..raw.end + 1
+    } else if raw.start > 0 {
+        let before = if text[..raw.start - 1].ends_with('\r') { 2 } else { 1 };
+        raw.start - before..raw.end
+    } else {
+        raw
+    };
+    let cursor = range.start.min(text.len() - range.len());
+    let cursor = line_start(&format!("{}{}", &text[..range.start], &text[range.end..]), cursor);
+    Some(Edit { range, text: String::new(), selection: cursor..cursor })
+}
+
+/// Sublime's ctrl-cmd-up and ctrl-cmd-down: moves the selected lines above the line before
+/// them or below the line after them; the selection moves with them.
+pub fn swap_lines(text: &str, selection: Range<usize>, up: bool) -> Option<Edit> {
+    let raw = raw_span(text, &selection);
+    let range = if up {
+        if raw.start == 0 {
+            return None;
+        }
+        line_start(text, raw.start - 1)..raw.end
+    } else {
+        if raw.end >= text.len() {
+            return None;
+        }
+        let next_end = text[raw.end + 1..].find('\n').map_or(text.len(), |at| raw.end + 1 + at);
+        raw.start..next_end
+    };
+    let lines = split_raw(&text[range.clone()]);
+    let endings: Vec<bool> = lines.iter().map(|(_, cr)| *cr).collect();
+    let mut bodies: Vec<&str> = lines.iter().map(|(body, _)| *body).collect();
+    let moved_by;
+    if up {
+        let first = bodies.remove(0);
+        moved_by = -((first.len() + 1 + usize::from(endings[0])) as isize);
+        bodies.push(first);
+    } else {
+        let last = bodies.pop()?;
+        moved_by = (last.len() + 1 + usize::from(*endings.last()?)) as isize;
+        bodies.insert(0, last);
+    }
+    let new_text = join_raw(&bodies, &endings);
+    // Endings stay with their slots, so the shift is the moved-over line's length plus its own
+    // break; when the endings differ the shift is only approximate, so clamp it.
+    let shift = |offset: usize| ((offset as isize + moved_by).max(range.start as isize) as usize).min(range.start + new_text.len());
+    let selection = shift(selection.start)..shift(selection.end);
+    Some(Edit { range, text: new_text, selection })
+}
+
+pub fn swap_line_up(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    swap_lines(text, selection, true)
+}
+
+pub fn swap_line_down(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    swap_lines(text, selection, false)
+}
+
+/// Sublime's cmd-j: joins the selected lines (or the cursor's line and the next) into one,
+/// replacing each break and the next line's indent with a single space.
+pub fn join_lines(text: &str, selection: Range<usize>, _: &str) -> Option<Edit> {
+    let mut raw = raw_span(text, &selection);
+    if !text[raw.clone()].contains('\n') {
+        if raw.end >= text.len() {
+            return None;
+        }
+        raw.end = text[raw.end + 1..].find('\n').map_or(text.len(), |at| raw.end + 1 + at);
+    }
+    let lines = split_raw(&text[raw.clone()]);
+    let last_cr = lines.last().is_some_and(|(_, cr)| *cr);
+    let mut joined = String::new();
+    let mut join_point = 0;
+    for (index, (body, _)) in lines.iter().enumerate() {
+        if index == 0 {
+            joined.push_str(body.trim_end_matches([' ', '\t']));
+            join_point = joined.len();
+            continue;
+        }
+        let body = body.trim_matches([' ', '\t']);
+        if body.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(body);
+    }
+    if last_cr {
+        joined.push('\r');
+    }
+    let selection = if selection.is_empty() || !text[selection.clone()].contains('\n') {
+        let cursor = raw.start + join_point;
+        cursor..cursor
+    } else {
+        raw.start..raw.start + joined.len() - usize::from(last_cr)
+    };
+    Some(Edit { range: raw, text: joined, selection })
+}
+
 /// Applies an edit to a string (for tests and for callers that want the result).
 #[cfg(test)]
 pub fn apply(text: &str, edit: &Edit) -> String {
@@ -187,8 +331,8 @@ pub fn apply(text: &str, edit: &Edit) -> String {
 mod tests {
     use super::*;
 
-    fn run(text: &str, selection: Range<usize>, f: impl Fn(&str, Range<usize>) -> Option<Edit>) -> (String, Range<usize>) {
-        let edit = f(text, selection).expect("an edit");
+    fn run(text: &str, selection: Range<usize>, f: impl Fn(&str, Range<usize>, &str) -> Option<Edit>) -> (String, Range<usize>) {
+        let edit = f(text, selection, "").expect("an edit");
         (apply(text, &edit), edit.selection)
     }
 
@@ -197,52 +341,96 @@ mod tests {
         let text = "fn a() {\n    let x = 1;\n\n        y();\n}\n";
         let start = text.find("    let").unwrap();
         let end = text.find("}").unwrap(); // ends at the start of the last line: left out
-        let (commented, selection) = run(text, start..end, |t, s| toggle_line_comment(t, s, "rs"));
+        let (commented, selection) = run(text, start..end, |t, s, _| toggle_line_comment(t, s, "rs"));
         assert_eq!(commented, "fn a() {\n    // let x = 1;\n\n    //     y();\n}\n");
         assert_eq!(&commented[selection.clone()], "    // let x = 1;\n\n    //     y();");
-        let (back, _) = run(&commented, selection, |t, s| toggle_line_comment(t, s, "rs"));
+        let (back, _) = run(&commented, selection, |t, s, _| toggle_line_comment(t, s, "rs"));
         assert_eq!(back, text);
     }
 
     #[core::prelude::v1::test]
     fn a_cursor_stays_on_its_character_and_mixed_lines_get_commented() {
         let text = "x = 1\n# y = 2\n";
-        let (once, cursor) = run(text, 2..2, |t, s| toggle_line_comment(t, s, "py"));
+        let (once, cursor) = run(text, 2..2, |t, s, _| toggle_line_comment(t, s, "py"));
         assert_eq!(once, "# x = 1\n# y = 2\n");
         assert_eq!(cursor, 4..4);
-        let (twice, cursor) = run(&once, cursor, |t, s| toggle_line_comment(t, s, "py"));
+        let (twice, cursor) = run(&once, cursor, |t, s, _| toggle_line_comment(t, s, "py"));
         assert_eq!(twice, text);
         assert_eq!(cursor, 2..2);
         // One commented and one plain line: both get a comment.
-        let (both, _) = run(&twice, 0..text.len(), |t, s| toggle_line_comment(t, s, "py"));
+        let (both, _) = run(&twice, 0..text.len(), |t, s, _| toggle_line_comment(t, s, "py"));
         assert_eq!(both, "# x = 1\n# # y = 2\n");
     }
 
     #[core::prelude::v1::test]
     fn crlf_lines_keep_their_endings() {
         let text = "a\r\nb\r\n";
-        let (once, _) = run(text, 0..text.len(), |t, s| toggle_line_comment(t, s, "sh"));
+        let (once, _) = run(text, 0..text.len(), |t, s, _| toggle_line_comment(t, s, "sh"));
         assert_eq!(once, "# a\r\n# b\r\n");
     }
 
     #[core::prelude::v1::test]
     fn block_comments_wrap_and_unwrap() {
         let text = "a { color: red; }\n";
-        let (once, cursor) = run(text, 3..3, |t, s| toggle_line_comment(t, s, "css"));
+        let (once, cursor) = run(text, 3..3, |t, s, _| toggle_line_comment(t, s, "css"));
         assert_eq!(once, "/* a { color: red; } */\n");
         assert_eq!(cursor, 6..6);
-        let (back, cursor) = run(&once, cursor, |t, s| toggle_line_comment(t, s, "css"));
+        let (back, cursor) = run(&once, cursor, |t, s, _| toggle_line_comment(t, s, "css"));
         assert_eq!(back, text);
         assert_eq!(cursor, 3..3);
         let html = "  <p>hi</p>\n";
-        let (wrapped, _) = run(html, 4..4, |t, s| toggle_line_comment(t, s, "html"));
+        let (wrapped, _) = run(html, 4..4, |t, s, _| toggle_line_comment(t, s, "html"));
         assert_eq!(wrapped, "  <!-- <p>hi</p> -->\n");
         let text = "let a = b + c;";
-        let (selected, selection) = run(text, 8..13, |t, s| toggle_block_comment(t, s, "rs"));
+        let (selected, selection) = run(text, 8..13, |t, s, _| toggle_block_comment(t, s, "rs"));
         assert_eq!(selected, "let a = /* b + c */;");
-        let (back, _) = run(&selected, selection, |t, s| toggle_block_comment(t, s, "rs"));
+        let (back, _) = run(&selected, selection, |t, s, _| toggle_block_comment(t, s, "rs"));
         assert_eq!(back, text);
         assert!(toggle_line_comment("plain", 0..0, "txt").is_none());
         assert!(toggle_block_comment("x", 0..0, "py").is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn duplicate_and_delete_lines() {
+        let (dup, cursor) = run("ab\ncd\n", 4..4, duplicate_line);
+        assert_eq!(dup, "ab\ncd\ncd\n");
+        assert_eq!(cursor, 7..7);
+        let (dup, selection) = run("abc", 0..2, duplicate_line);
+        assert_eq!((dup.as_str(), selection), ("ababc", 2..4));
+        let (crlf, _) = run("a\r\nb", 0..0, duplicate_line);
+        assert_eq!(crlf, "a\r\na\r\nb");
+        let (gone, cursor) = run("one\ntwo\nthree\n", 5..5, delete_line);
+        assert_eq!((gone.as_str(), cursor), ("one\nthree\n", 4..4));
+        let (gone, cursor) = run("one\r\ntwo", 6..6, delete_line);
+        assert_eq!((gone.as_str(), cursor), ("one", 0..0));
+        let (gone, _) = run("one\ntwo\nthree", 1..6, delete_line);
+        assert_eq!(gone, "three");
+    }
+
+    #[core::prelude::v1::test]
+    fn lines_swap_and_keep_their_slots_endings() {
+        let text = "a\nbb\nccc\n";
+        let (up, selection) = run(text, 4..4, swap_line_up);
+        assert_eq!((up.as_str(), selection.clone()), ("bb\na\nccc\n", 2..2));
+        let (down, selection) = run(&up, selection, swap_line_down);
+        assert_eq!((down.as_str(), selection), (text, 4..4));
+        // Two lines at once, down past the last line.
+        let (both, selection) = run(text, 0..4, swap_line_down);
+        assert_eq!((both.as_str(), selection), ("ccc\na\nbb\n", 4..8));
+        assert!(swap_line_up(text, 0..0, "").is_none());
+        assert!(swap_line_down("a\nb", 3..3, "").is_none());
+        let (crlf, _) = run("a\r\nb", 0..0, swap_line_down);
+        assert_eq!(crlf, "b\r\na");
+    }
+
+    #[core::prelude::v1::test]
+    fn joining_lines_collapses_breaks_and_indent() {
+        let (joined, cursor) = run("fn a() {\n    x();\n}\n", 2..2, join_lines);
+        assert_eq!((joined.as_str(), cursor), ("fn a() { x();\n}\n", 8..8));
+        let (joined, _) = run("a\n\n  b  \nc\n", 0..10, join_lines);
+        assert_eq!(joined, "a b c\n");
+        assert!(join_lines("last", 0..0, "").is_none());
+        let (crlf, _) = run("a\r\nb\r\n", 0..0, join_lines);
+        assert_eq!(crlf, "a b\r\n");
     }
 }

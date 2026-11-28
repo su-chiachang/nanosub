@@ -78,6 +78,11 @@ actions!(
         GotoSymbol,
         ToggleComment,
         ToggleBlockComment,
+        DuplicateLine,
+        DeleteLine,
+        SwapLineUp,
+        SwapLineDown,
+        JoinLines,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -760,6 +765,11 @@ enum PaletteCommand {
     GotoSymbol,
     ToggleComment,
     ToggleBlockComment,
+    DuplicateLine,
+    DeleteLine,
+    SwapLineUp,
+    SwapLineDown,
+    JoinLines,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -812,6 +822,11 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Symbol...", "cmd-r", PaletteCommand::GotoSymbol),
     ("Edit: Toggle Comment", "cmd-/", PaletteCommand::ToggleComment),
     ("Edit: Toggle Block Comment", "cmd-alt-/", PaletteCommand::ToggleBlockComment),
+    ("Edit: Duplicate Line", "cmd-shift-d", PaletteCommand::DuplicateLine),
+    ("Edit: Delete Line", "ctrl-shift-k", PaletteCommand::DeleteLine),
+    ("Edit: Swap Line Up", "ctrl-cmd-up", PaletteCommand::SwapLineUp),
+    ("Edit: Swap Line Down", "ctrl-cmd-down", PaletteCommand::SwapLineDown),
+    ("Edit: Join Lines", "cmd-j", PaletteCommand::JoinLines),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -3263,6 +3278,11 @@ impl Nanosub {
             PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
             PaletteCommand::ToggleComment => self.run_text_command(textops::toggle_line_comment, window, cx),
             PaletteCommand::ToggleBlockComment => self.run_text_command(textops::toggle_block_comment, window, cx),
+            PaletteCommand::DuplicateLine => self.run_text_command(textops::duplicate_line, window, cx),
+            PaletteCommand::DeleteLine => self.run_text_command(textops::delete_line, window, cx),
+            PaletteCommand::SwapLineUp => self.run_text_command(textops::swap_line_up, window, cx),
+            PaletteCommand::SwapLineDown => self.run_text_command(textops::swap_line_down, window, cx),
+            PaletteCommand::JoinLines => self.run_text_command(textops::join_lines, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -7587,6 +7607,11 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.run_palette_command(PaletteCommand::ToggleComment, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| this.run_palette_command(PaletteCommand::ToggleBlockComment, window, cx)))
+            .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| this.run_palette_command(PaletteCommand::DuplicateLine, window, cx)))
+            .on_action(cx.listener(|this, _: &DeleteLine, window, cx| this.run_palette_command(PaletteCommand::DeleteLine, window, cx)))
+            .on_action(cx.listener(|this, _: &SwapLineUp, window, cx| this.run_palette_command(PaletteCommand::SwapLineUp, window, cx)))
+            .on_action(cx.listener(|this, _: &SwapLineDown, window, cx| this.run_palette_command(PaletteCommand::SwapLineDown, window, cx)))
+            .on_action(cx.listener(|this, _: &JoinLines, window, cx| this.run_palette_command(PaletteCommand::JoinLines, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -7969,6 +7994,11 @@ fn main() {
             KeyBinding::new("cmd-r", GotoSymbol, None),
             KeyBinding::new("cmd-/", ToggleComment, None),
             KeyBinding::new("cmd-alt-/", ToggleBlockComment, None),
+            KeyBinding::new("cmd-shift-d", DuplicateLine, None),
+            KeyBinding::new("ctrl-shift-k", DeleteLine, None),
+            KeyBinding::new("ctrl-cmd-up", SwapLineUp, None),
+            KeyBinding::new("ctrl-cmd-down", SwapLineDown, None),
+            KeyBinding::new("cmd-j", JoinLines, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
             KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
             KeyBinding::new("cmd-u", UndoSelection, None),

@@ -15,6 +15,7 @@ mod minimap;
 mod settings_ui;
 mod sidebar;
 mod column_selftest;
+mod textops;
 use sidebar::Sidebar;
 
 use std::cell::{Cell, RefCell};
@@ -75,6 +76,8 @@ actions!(
         PreviousBuildError,
         CloseBuildOutput,
         GotoSymbol,
+        ToggleComment,
+        ToggleBlockComment,
         QuickAddNext,
         QuickSkipNext,
         UndoSelection,
@@ -755,6 +758,8 @@ enum PaletteCommand {
     PreviousBuildError,
     CloseBuildOutput,
     GotoSymbol,
+    ToggleComment,
+    ToggleBlockComment,
     QuickAddNext,
     QuickSkipNext,
     UndoSelection,
@@ -805,6 +810,8 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Line...", "ctrl-g", PaletteCommand::GotoLine),
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Goto: Symbol...", "cmd-r", PaletteCommand::GotoSymbol),
+    ("Edit: Toggle Comment", "cmd-/", PaletteCommand::ToggleComment),
+    ("Edit: Toggle Block Comment", "cmd-alt-/", PaletteCommand::ToggleBlockComment),
     ("Selection: Quick Add Next", "cmd-d", PaletteCommand::QuickAddNext),
     ("Selection: Quick Skip Next", "cmd-k cmd-d", PaletteCommand::QuickSkipNext),
     ("Selection: Undo Selection", "cmd-u", PaletteCommand::UndoSelection),
@@ -3254,6 +3261,8 @@ impl Nanosub {
             PaletteCommand::ReopenWithEncoding => self.open_palette(PaletteMode::Encodings, window, cx),
             PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
             PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
+            PaletteCommand::ToggleComment => self.run_text_command(textops::toggle_line_comment, window, cx),
+            PaletteCommand::ToggleBlockComment => self.run_text_command(textops::toggle_block_comment, window, cx),
             PaletteCommand::QuickAddNext => self.quick_add_next(&QuickAddNext, window, cx),
             PaletteCommand::QuickSkipNext => self.quick_skip_next(&QuickSkipNext, window, cx),
             PaletteCommand::UndoSelection => self.undo_selection(&UndoSelection, window, cx),
@@ -4057,6 +4066,38 @@ impl Nanosub {
         if self.quick_add.is_some() {
             self.vi_step_aside(cx);
         }
+    }
+
+    /// Runs a text command from `textops` on the active tab: one edit, one undo step, then the
+    /// selection the command asked for. The large-file viewer is read-only.
+    fn run_text_command(
+        &mut self,
+        command: impl FnOnce(&str, std::ops::Range<usize>, &str) -> Option<textops::Edit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_is_huge() {
+            self.refuse_read_only("This command", window, cx);
+            return;
+        }
+        let Some(buffer) = self.active_buffer() else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        let (text, selection, language) = {
+            let state = editor.read(cx);
+            (state.value().to_string(), state.selected_range(), state.language_name().to_string())
+        };
+        let Some(edit) = command(&text, selection, &language) else {
+            return;
+        };
+        editor.update(cx, |state, cx| {
+            if text[edit.range.clone()] != edit.text {
+                state.set_selected_range(edit.range.clone(), cx);
+                state.replace(edit.text.clone(), window, cx);
+            }
+            state.set_selected_range(edit.selection.clone(), cx);
+        });
     }
 
     /// Sublime's cmd-k cmd-d: drops the selection Quick Add Next added last and selects the
@@ -7544,6 +7585,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::toggle_distraction_free))
             .on_action(cx.listener(Self::goto_symbol))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.run_palette_command(PaletteCommand::ToggleComment, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| this.run_palette_command(PaletteCommand::ToggleBlockComment, window, cx)))
             .on_action(cx.listener(Self::quick_add_next))
             .on_action(cx.listener(Self::quick_skip_next))
             .on_action(cx.listener(Self::undo_selection))
@@ -7924,6 +7967,8 @@ fn main() {
             KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
             KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),
             KeyBinding::new("cmd-r", GotoSymbol, None),
+            KeyBinding::new("cmd-/", ToggleComment, None),
+            KeyBinding::new("cmd-alt-/", ToggleBlockComment, None),
             KeyBinding::new("cmd-d", QuickAddNext, None),
             KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
             KeyBinding::new("cmd-u", UndoSelection, None),

@@ -229,6 +229,12 @@ Every six seconds, with the git badges, each sidebar folder's file list is read 
 
 Checked: 2 unit tests (empty folders with and without git, including a chain, an ignored folder, an excluded folder and `node_modules`; a tree that gains a file and an empty folder, then loses a file and the folder, with its open folder kept open). On screen in a test build: with the sidebar open, a new `src/b.rs`, a renamed `README.md` → `NOTES.md` and an empty `assets/icons` made in a shell all appeared within one refresh (about six seconds), `assets` expanded to show `icons`, and deleting `src/a.rs` and the empty folders in the shell removed them from the tree. Limits: up to six seconds of delay (polling, no file-system events), and a very large work tree costs one `git ls-files` and one `git status` per folder every six seconds.
 
+## Editing commands
+
+These act on the active selection (gpui-kit cannot list extra cursors), each as one undo step.
+
+- **Edit: Toggle Comment** (`cmd-/`) puts the language's line comment (`//`, `#`, `--`, `;`, `%` and so on, chosen by file extension) in front of every non-blank line the selection touches, at the shallowest indent, or takes it off when all of them already have it. A selection that ends at the start of a line leaves that line out. CSS and HTML, which have only block comments, get the lines wrapped in one. **Edit: Toggle Block Comment** (`cmd-alt-/`) wraps the selection, or the current line's text, in `/* */` or `<!-- -->`, or unwraps it. Plain text and unknown extensions are left alone. Checked: 4 unit tests (indent, blank lines, a cursor that stays on its character, CRLF, CSS, HTML, block wrap and unwrap); on screen with the commands on F5 and F6: a cursor line, three selected lines (one being `}` at column 0, so the comment went at column 0) and back, and a block comment on and off.
+
 ## Column selection
 
 Option-drag selects a block: one selection per line, from the column where the press started to the column under the mouse, so typing replaces the same columns on every line. Option-click adds a cursor. `ctrl-shift-up` and `ctrl-shift-down` (Sublime's keys) add a cursor on the line above or below, as do gpui-kit's `cmd-alt-up` and `cmd-alt-down`. The mouse part is gpui-kit's editor, which already did this; nanosub adds the Sublime keys and a check.

@@ -13,6 +13,8 @@ mod vi;
 mod plugin;
 mod minimap;
 mod settings_ui;
+mod sidebar;
+use sidebar::Sidebar;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -975,17 +977,19 @@ fn list_git_files(root: &Path) -> Option<Vec<PathBuf>> {
         .filter(|entry| !entry.is_empty())
         .filter_map(|entry| std::str::from_utf8(entry).ok())
         .map(PathBuf::from)
-        .filter(|path| {
-            !path
-                .components()
-                .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
-        })
+        .filter(|path| !path.components().any(|part| is_hidden_name(&part.as_os_str().to_string_lossy())))
         .filter(|path| root.join(path).is_file())
         .take(MAX_LISTED_FILES)
         .collect();
     files.sort();
     files.dedup();
     Some(files)
+}
+
+/// Names left out of the file list, as Sublime's default `folder_exclude_patterns` and
+/// `file_exclude_patterns` leave them out of its sidebar. Other dot files are listed.
+fn is_hidden_name(name: &str) -> bool {
+    matches!(name, ".git" | ".svn" | ".hg" | "CVS" | ".Trash" | ".DS_Store")
 }
 
 fn list_files(root: &Path) -> Vec<PathBuf> {
@@ -1003,7 +1007,7 @@ fn list_files(root: &Path) -> Vec<PathBuf> {
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if is_hidden_name(&name) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
@@ -1400,93 +1404,6 @@ fn git_statuses(root: &Path) -> Option<std::collections::HashMap<PathBuf, GitSta
     Some(parse_porcelain(&output.stdout, prefix.trim()))
 }
 
-struct Sidebar {
-    root: PathBuf,
-    git: std::collections::HashMap<PathBuf, GitStatus>,
-    /// Every folder that contains a changed path, so a folder can show it too.
-    changed_dirs: std::collections::HashSet<PathBuf>,
-    /// Relative file paths, ordered so that at every level folders come before files.
-    files: Vec<PathBuf>,
-    expanded: std::collections::HashSet<PathBuf>,
-}
-
-struct SidebarRow {
-    depth: usize,
-    relative: PathBuf,
-    name: String,
-    is_dir: bool,
-}
-
-impl Sidebar {
-    fn new(root: PathBuf, mut files: Vec<PathBuf>, active: Option<&Path>) -> Self {
-        files.sort_by_cached_key(|path| {
-            let count = path.components().count();
-            path.components()
-                .enumerate()
-                .map(|(index, part)| (index + 1 == count, part.as_os_str().to_string_lossy().to_lowercase()))
-                .collect::<Vec<_>>()
-        });
-        let mut expanded = std::collections::HashSet::new();
-        if let Some(relative) = active.and_then(|path| path.strip_prefix(&root).ok()) {
-            expanded.extend(relative.ancestors().skip(1).map(Path::to_path_buf));
-        }
-        Self {
-            root,
-            git: Default::default(),
-            changed_dirs: Default::default(),
-            files,
-            expanded,
-        }
-    }
-
-    fn set_git(&mut self, statuses: std::collections::HashMap<PathBuf, GitStatus>) {
-        self.changed_dirs = statuses
-            .keys()
-            .flat_map(|path| path.ancestors().skip(1).map(Path::to_path_buf).collect::<Vec<_>>())
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect();
-        self.git = statuses;
-    }
-
-    fn rows(&self) -> Vec<SidebarRow> {
-        let mut rows = Vec::new();
-        let mut seen_dirs = std::collections::HashSet::new();
-        for file in &self.files {
-            let mut visible = true;
-            let ancestors: Vec<&Path> = file.ancestors().skip(1).collect();
-            for directory in ancestors.iter().rev().filter(|directory| !directory.as_os_str().is_empty()) {
-                if !visible {
-                    break;
-                }
-                if seen_dirs.insert(directory.to_path_buf()) {
-                    rows.push(SidebarRow {
-                        depth: directory.components().count() - 1,
-                        relative: directory.to_path_buf(),
-                        name: directory
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        is_dir: true,
-                    });
-                }
-                visible = self.expanded.contains(*directory);
-            }
-            if visible {
-                rows.push(SidebarRow {
-                    depth: file.components().count() - 1,
-                    relative: file.clone(),
-                    name: file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    is_dir: false,
-                });
-            }
-        }
-        rows
-    }
-}
-
 /// User settings from `settings.json` next to the session file. Unknown keys and values of the
 /// wrong type are ignored, so a half-edited file never stops the editor from starting.
 #[derive(Clone)]
@@ -1833,6 +1750,8 @@ impl Settings {
 
 struct GotoPrompt {
     input: Entity<InputState>,
+    /// A line above the input saying what the name is for (none for Go to Line).
+    title: Option<String>,
     _subscription: Subscription,
 }
 
@@ -3033,8 +2952,7 @@ impl Nanosub {
             let active_file = self.active_buffer()
                 .and_then(|buffer| buffer.path.clone());
             if let Some(root) = project_root(active_file.as_deref()) {
-                let files = project_files(&root);
-                self.sidebar = Some(Sidebar::new(root, files, active_file.as_deref()));
+                self.open_sidebar_at(root, active_file.as_deref());
                 self.refresh_git_status(window, cx);
             }
         }
@@ -4335,6 +4253,7 @@ impl Nanosub {
         input.update(cx, |input, cx| input.focus(window, cx));
         self.goto = Some(GotoPrompt {
             input,
+            title: None,
             _subscription: subscription,
         });
         cx.notify();
@@ -7169,74 +7088,15 @@ impl Render for Nanosub {
                 .shadow_md()
                 .key_context("Prompt")
                 .on_action(cx.listener(Self::prompt_cancel))
+                .when_some(goto.title.clone(), |prompt, title| {
+                    prompt
+                        .w(px(420.0))
+                        .child(div().px(px(2.0)).pb(px(4.0)).text_size(px(11.5)).text_color(cx.theme().muted_foreground).overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
+                })
                 .child(Input::new(&goto.input))
         });
 
-        let active_path = self.active_buffer()
-            .and_then(|buffer| buffer.path.clone());
-        let sidebar_panel = self.sidebar.as_ref().map(|sidebar| {
-            let rows = sidebar.rows().into_iter().enumerate().map(|(index, row)| {
-                let this = this.clone();
-                let full_path = sidebar.root.join(&row.relative);
-                let is_active = !row.is_dir && active_path.as_deref() == std::fs::canonicalize(&full_path).ok().as_deref();
-                let marker = if row.is_dir {
-                    if sidebar.expanded.contains(&row.relative) { "\u{25be} " } else { "\u{25b8} " }
-                } else {
-                    "  "
-                };
-                let relative = row.relative.clone();
-                let is_dir = row.is_dir;
-                let status = sidebar.git.get(&row.relative).copied();
-                let dark = cx.theme().is_dark();
-                let tint = status.map(|status| status.color(dark)).or_else(|| {
-                    (row.is_dir && sidebar.changed_dirs.contains(&row.relative))
-                        .then(|| GitStatus::Modified.color(dark))
-                });
-                div()
-                    .id(("sidebar-row", index))
-                    .h(px(22.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pr(px(8.0))
-                    .pl(px(8.0 + 12.0 * row.depth as f32))
-                    .when_some(tint, |row, color| row.text_color(color))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .when(is_active, |row| row.bg(cx.theme().border))
-                    .hover(|style| style.bg(cx.theme().border))
-                    .child(format!("{marker}{}", row.name))
-                    .children(status.map(|status| div().text_size(px(11.0)).child(status.badge())))
-                    .on_click(move |_, window, cx| {
-                        let relative = relative.clone();
-                        let full_path = full_path.clone();
-                        this.update(cx, |this, cx| {
-                            if is_dir {
-                                if let Some(sidebar) = this.sidebar.as_mut()
-                                    && !sidebar.expanded.remove(&relative)
-                                {
-                                    sidebar.expanded.insert(relative);
-                                }
-                                cx.notify();
-                            } else {
-                                this.open_paths(vec![full_path], window, cx);
-                            }
-                        });
-                    })
-            });
-            div()
-                .id("sidebar")
-                .w(px(self.sidebar_width))
-                .h_full()
-                .flex_none()
-                .overflow_y_scroll()
-                .py(px(4.0))
-                .bg(cx.theme().tab_bar)
-                .border_r_1()
-                .border_color(cx.theme().border)
-                .children(rows)
-        });
+        let sidebar_panel = self.render_sidebar_panel(cx);
 
         let on_right = self.settings.sidebar_on_right;
         let sidebar_panel = sidebar_panel.map(|panel| {
@@ -7735,7 +7595,8 @@ fn main() {
     };
     load_plugins(plugin_dir);
     let incoming = std::sync::Arc::new(std::sync::Mutex::new(incoming));
-    gpui_kit::application().run(move |cx| {
+    // The component icons (the sidebar's folder and file icons) come from this asset source.
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -7855,7 +7716,7 @@ mod tests {
         // A broken project file is ignored instead of hiding every file.
         std::fs::write(root.join(PROJECT_FILE), "{ not json").unwrap();
         assert!(load_project_at(&root).is_none());
-        assert_eq!(project_files(&root).len(), 3);
+        assert_eq!(project_files(&root).len(), 4, "three files and the project file");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8112,18 +7973,23 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "l").unwrap();
         let files = list_files(&root);
-        assert_eq!(files, vec![PathBuf::from("kept.txt"), PathBuf::from("src/lib.rs")]);
+        assert_eq!(files, vec![PathBuf::from(".gitignore"), PathBuf::from("kept.txt"), PathBuf::from("src/lib.rs")]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[core::prelude::v1::test]
-    fn plain_folders_skip_dot_files_and_build_dirs() {
+    fn plain_folders_list_dot_files_but_skip_vcs_and_build_dirs() {
         let root = scratch("walk");
         std::fs::write(root.join("a.txt"), "a").unwrap();
         std::fs::write(root.join(".hidden"), "h").unwrap();
+        std::fs::write(root.join(".DS_Store"), "d").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "x").unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap();
         std::fs::write(root.join("target/x"), "x").unwrap();
-        assert_eq!(list_files(&root), vec![PathBuf::from("a.txt")]);
+        let mut files = list_files(&root);
+        files.sort();
+        assert_eq!(files, vec![PathBuf::from(".hidden"), PathBuf::from("a.txt")]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

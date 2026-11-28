@@ -42,10 +42,36 @@ impl Nanosub {
             cx.quit();
             return;
         }
-        self.open_paths(vec![file], window, cx);
+        let file = std::fs::canonicalize(&file).unwrap_or(file);
+        self.open_paths(vec![file.clone()], window, cx);
+        if let Some(index) = self.buffers.iter().position(|buffer| buffer.path.is_none()) {
+            self.remove_buffer(index, window, cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
             let pause = || step_pause();
-            cx.background_executor().timer(pause()).await;
+            // Wait until the file's tab is active, holds the seven lines and has been laid out.
+            let written = LINES.join("\n") + "\n";
+            let mut ready = None;
+            for _ in 0..20 {
+                cx.background_executor().timer(pause()).await;
+                ready = this
+                    .update(cx, |this, cx| {
+                        let buffer = this.active_buffer()?;
+                        let editor = buffer.editor.read(cx);
+                        (buffer.path.as_deref() == Some(file.as_path())).then(|| (editor.text().to_string(), editor.text_bounds().is_some()))
+                    })
+                    .ok()
+                    .flatten();
+                if matches!(&ready, Some((text, true)) if *text == written) {
+                    break;
+                }
+            }
+            if !matches!(&ready, Some((text, true)) if *text == written) {
+                println!("selftest column FAIL the file's tab never became ready: {ready:?}");
+                println!("selftest column: 1 failure(s)");
+                cx.update(|_, cx| cx.quit()).ok();
+                return;
+            }
             // Where the caret is drawn at (line, column), in window coordinates.
             let mut points = Vec::new();
             for (line, column) in [(1u32, 8u32), (3, 12)] {

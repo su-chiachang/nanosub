@@ -13,7 +13,7 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Area | Sublime Text | nanosub now | Status |
 |---|---|---|---|
 | Tabs | tabs, close button, reorder by drag, reopen closed file, open tabs after current | tabs, close button, keyboard reorder | partial; drag is **skip** (gpui-kit `Tab`) |
-| Split panes (layouts, groups) | layouts (`alt-cmd-1` and so on), focus group N (`ctrl-N`), move tab to group N (`ctrl-shift-N`); other details (divider dragging, cloned views) not checked against the docs | single, 2 or 3 columns, 2 or 3 rows, 2x2 grid; a tab bar per group; focus and move tab to group N, next, previous; draggable dividers between panes (double click evens them); layout, groups and pane sizes kept in the session | partial (no custom layouts, no cloned views: one file is in one group; divider drag unit- and self-tested, not yet tried with a real mouse) |
+| Split panes (layouts, groups) | layouts (`alt-cmd-1` and so on), focus group N (`ctrl-N`), move tab to group N (`ctrl-shift-N`); other details (divider dragging, cloned views) not checked against the docs | single, 2 or 3 columns, 2 or 3 rows, 2x2 grid; a tab bar per group; focus and move tab to group N, next, previous; draggable dividers between panes (double click evens them); layout, groups and pane sizes kept in the session | partial (no custom layouts, no cloned views: one file is in one group; dividers dragged and double-clicked on screen with a real mouse) |
 | Tab multi-select | several tabs shown split | none | none (split panes now exist) |
 | Goto Anything | fuzzy file open, `:line`, symbol and word prefixes, preview, `goto_anything_exclude_gitignore` | fuzzy open, `name:line`, project root by `.git` | partial |
 | Command palette | all commands | 14 commands | partial |
@@ -39,11 +39,11 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Indexing, Goto Definition and Symbol | background symbol index | Goto Symbol in the active file (`cmd-r`) | partial (no project index, no Goto Definition) |
 | Build systems | `.sublime-build`, `file_regex`, output panel | `build_systems` in the project file, defaults, output panel, F4 | partial (no variants, no save-before-build) |
 | Distraction free | centered, no chrome | centred column, no chrome (`ctrl-cmd-shift-f`) | partial |
-| Vintage mode | vi subset | normal, insert, visual and visual-line modes; motions, operators and text objects with counts, `.`, one register, `* # n N`; `vi_mode` setting and Preferences: Toggle Vi Mode | partial (no `/` search, marks, macros, ex commands or block cursor; unit- and self-tested, not seen on screen) |
+| Vintage mode | vi subset | normal, insert, visual and visual-line modes; motions, operators and text objects with counts, `.`, one register, `* # n N`; `vi_mode` setting and Preferences: Toggle Vi Mode | partial (no `/` search, marks, macros, ex commands or block cursor; core motions and operators checked on screen with real keys under an English input source, `.`, counts, `p`/`P` and Escape only by tests) |
 | Spell checking | Hunspell | none | none |
 | Themes and colour schemes | `.sublime-theme`, `.sublime-color-scheme` | light, dark, and a theme-set JSON file (`theme_file`) | partial (Sublime's own formats are not read) |
-| Plugin API | Python plugins in a bundled host, many events and APIs | out-of-process plugins in any language over JSON-RPC on stdin/stdout: palette commands (bindable in `keymap.json`), `on_save` and `on_load`, get and replace text, selection, messages; lazy start, timeouts, restart limit | partial (two events, edits only inside a command, no panels; unit- and self-tested, not seen on screen) |
-| Minimap | yes | strip at the right of each editor pane, visible-range box, click and drag to scroll, buckets above 20,000 lines; `minimap` setting (default off), View: Toggle Minimap | partial (no syntax colours, no hover box; unit- and self-tested, not seen on screen) |
+| Plugin API | Python plugins in a bundled host, many events and APIs | out-of-process plugins in any language over JSON-RPC on stdin/stdout: palette commands (bindable in `keymap.json`), `on_save` and `on_load`, get and replace text, selection, messages; lazy start, timeouts, restart limit | partial (two events, edits only inside a command, no panels; a keymap-bound example plugin seen working on screen, palette rows and error dialogs not looked at) |
+| Minimap | yes | strip at the right of each editor pane, visible-range box, click and drag to scroll, buckets above 20,000 lines; `minimap` setting (default off), View: Toggle Minimap | partial (no syntax colours, no hover box; click, drag, split panes and toggle checked on screen) |
 
 ## Implementation phases
 

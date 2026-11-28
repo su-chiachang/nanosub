@@ -16,25 +16,25 @@ Read: docs index, Settings, Indentation, Key Bindings, Multiple Selection, Colum
 | Split panes (layouts, groups) | layouts (`alt-cmd-1` and so on), focus group N (`ctrl-N`), move tab to group N (`ctrl-shift-N`); other details (divider dragging, cloned views) not checked against the docs | single, 2 or 3 columns, 2 or 3 rows, 2x2 grid; a tab bar per group; focus and move tab to group N, next, previous; draggable dividers between panes (double click evens them); layout, groups and pane sizes kept in the session | partial (no custom layouts, no cloned views: one file is in one group; dividers dragged and double-clicked on screen with a real mouse) |
 | Tab multi-select | several tabs shown split | none | none (split panes now exist) |
 | Goto Anything | fuzzy file open, `:line`, symbol and word prefixes, preview, `goto_anything_exclude_gitignore` | fuzzy open, `name:line`, project root by `.git` | partial |
-| Command palette | all commands | 14 commands | partial |
+| Command palette | all commands | 65 commands, fuzzy filtered, each with its key binding | partial |
 | Multiple selection | add line above/below (ctrl-shift-up/down), Quick Add Next (cmd-d), Skip, Find All, Split into lines, Undo Selection, Esc to one | cmd-alt-up/down, Quick Add Next (cmd-d), Find All (ctrl-cmd-g), Split into lines (cmd-shift-l) | partial (no Skip, no Undo Selection) |
 | Column selection | option-drag | none | none |
 | Find | find bar with regex/case/word/in-selection toggles | gpui-kit find bar (find only, no replace field seen) | partial |
 | Find in files | context lines, side by side, max file size, binary patterns, history | `re:` regex, 200 hits, 2 MB cap, no toggles | partial |
 | Replace in files | with preview | `find => replacement`, preview, explicit apply | done |
-| Indentation | detect, tab/space conversion, auto indent, smart indent, `use_tab_stops`, `indent_to_bracket` | `tab_size`, `translate_tabs_to_spaces` | partial |
-| Settings | layered user, syntax-specific and project settings | one JSON file, live reload, and a settings screen (`cmd-,`) with search that writes the file key by key | partial (no syntax-specific settings; the screen does not show project overrides) |
+| Indentation | detect, tab/space conversion, auto indent, smart indent, `use_tab_stops`, `indent_to_bracket` | `tab_size`, `translate_tabs_to_spaces`, `detect_indentation`, tab/space conversion commands | partial (no smart indent, `use_tab_stops` or `indent_to_bracket`) |
+| Settings | layered user, syntax-specific and project settings | one JSON file, live reload, editor-settings overrides in `.nanosub-project`, and a settings screen (`cmd-,`) with search that writes the file key by key | partial (no syntax-specific settings; the screen does not show project overrides) |
 | Key bindings | `.sublime-keymap` | `keymap.json`: any palette command to any keys, `null` unbinds, optional context | partial (no command arguments, restart to apply) |
-| Hot exit and session | `hot_exit`, remember open files, per-project | session restore, autosave 30 s | done (no toggle, not per project) |
-| External changes | `reload_file_in_background`, no undo restore if file changed | none | none |
-| Encodings | many, reopen with encoding, default encoding | UTF-8, UTF-16 with BOM | partial |
-| Line endings | indicator, convert, default line ending | indicator only | partial |
+| Hot exit and session | `hot_exit`, remember open files, per-project | session restore, autosave 30 s, `hot_exit` setting (off: quitting asks about unsaved tabs) | done (not per project) |
+| External changes | `reload_file_in_background`, no undo restore if file changed | reload when the tab is clean, warn and confirm when it has unsaved edits | done (no setting to turn it off) |
+| Encodings | many, reopen with encoding, default encoding | UTF-8, UTF-16 with BOM, fallback for non-UTF-8 files, Reopen with Encoding for 15 encodings (also in the large-file viewer), strict decoding, refusal to save unencodable text | partial (no `fallback_encoding` setting) |
+| Line endings | indicator, convert, default line ending | indicator, convert to LF or CRLF, `default_line_ending` | done |
 | Status bar | line, column, selections, syntax, indentation, branch | line, column, selection length, git branch, ending, encoding, syntax | partial |
 | Sidebar | folders, git badges, `sidebar_on_right`, resize | tree with git badges, `sidebar_on_right`, drag to resize | partial (read-only: no rename, create, delete) |
-| Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git` only | none |
+| Projects | `.sublime-project` folders, include/exclude, settings overrides | root from `.git`; `.nanosub-project` with include/exclude patterns, editor-settings overrides and build systems | partial (one folder; project file unit-tested, not tried in the GUI) |
 | Command line | `subl file:line`, `-w`, `-n`, `-a`, EDITOR, single instance | `nsub file:line:col` (starts the app in the background when needed), `-w`, single instance over a Unix socket | partial (no `-n`, `-a`, folders) |
 | Git | status badges, branch name, diff against index or HEAD | branch name, sidebar badges | partial (no diff against git) |
-| Incremental diff | gutter markers, next/previous change, hunk view and revert | none | none |
+| Incremental diff | gutter markers, next/previous change, hunk view and revert | gutter markers against the saved text (`mini_diff`), next/previous change (`ctrl-.`, `ctrl-,`) | partial (no hunk view or revert, not against git) |
 | Completions and snippets | word and index completions, snippets with tab stops | word completion from the current file; snippets (`$1`, `${1:default}`, `$0`, built-in and `snippets.json`) expanded with Tab | partial (no mirrors, no project index, no `.sublime-snippet` files) |
 | Indexing, Goto Definition and Symbol | background symbol index | Goto Symbol in the active file (`cmd-r`) | partial (no project index, no Goto Definition) |
 | Build systems | `.sublime-build`, `file_regex`, output panel | `build_systems` in the project file, defaults, output panel, F4 | partial (no variants, no save-before-build) |
@@ -57,7 +57,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Phase 4: command line and projects. Command line done, projects not.** `nanosub file:line:col`, single instance over a Unix socket and `-w` are built, and the `nsub` command (starts nanosub.app in the background when it is not running) was checked on screen, including `-w` released by closing the tab. `.nanosub-project` (include/exclude patterns, editor-settings overrides) is built and unit-tested but not tried in the GUI. Still open: multi-folder projects, `-n` new window, `-a` add to the project.
 
-**Phase 5 (partly done: change markers with next/previous change are built and checked; git branch in the status bar, git badges in the sidebar, distraction-free mode and a resizable sidebar are not): visual and git-aware UX.** Incremental diff against the saved text (gutter markers, next/previous change, revert hunk), branch name in the status bar from `.git/HEAD`, git status badges in the sidebar through the `git` binary, distraction-free mode, resizable sidebar. Exit: edits show markers; a scratch repo shows badges.
+**Phase 5: visual and git-aware UX. Mostly done:** change markers against the saved text with next/previous change, branch name in the status bar, git status badges in the sidebar, distraction-free mode and a resizable sidebar are built. Still open: revert hunk and a diff against git.
 
 **Phase 6: completions and snippets.** Word completion from the open file through gpui-kit's completion provider, then a snippet subset (tab stops, default text, mirrored fields, a few variables). Exit: typing and Tab in a scratch file.
 

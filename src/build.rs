@@ -184,10 +184,7 @@ impl Running {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(child) = self.child.lock().ok().as_mut().and_then(|guard| guard.as_mut()) {
-            // SAFETY: killpg only sends a signal; the group id is the child's pid (see spawn).
-            if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
-                let _ = child.kill();
-            }
+            crate::platform::kill_group(child);
         }
     }
 }
@@ -205,16 +202,14 @@ fn pump(stream: impl Read + Send + 'static, events: Sender<Event>) -> std::threa
 }
 
 /// Runs `command` in `dir` on background threads. With `shell` the single string is run by
-/// `/bin/sh -c`; otherwise it is a program and its arguments.
+/// `/bin/sh -c` (`cmd /C` on Windows); otherwise it is a program and its arguments.
 pub fn spawn(command: &[String], shell: bool, dir: &Path) -> Running {
     let (sender, events) = channel();
     let child = Arc::new(Mutex::new(None));
     let cancelled = Arc::new(AtomicBool::new(false));
     let running = Running { events, child: child.clone(), cancelled: cancelled.clone() };
     let mut process = if shell {
-        let mut process = Command::new("/bin/sh");
-        process.arg("-c").arg(command.first().map_or("", String::as_str));
-        process
+        crate::platform::shell_command(command.first().map_or("", String::as_str))
     } else {
         let mut process = Command::new(command.first().map_or("", String::as_str));
         process.args(command.iter().skip(1));
@@ -222,7 +217,7 @@ pub fn spawn(command: &[String], shell: bool, dir: &Path) -> Running {
     };
     process.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Its own process group, so that cancel reaches the programs it starts.
-    std::os::unix::process::CommandExt::process_group(&mut process, 0);
+    crate::platform::new_process_group(&mut process);
     let started = Instant::now();
     match process.spawn() {
         Err(error) => {
@@ -351,6 +346,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[core::prelude::v1::test]
     fn output_and_exit_code_are_reported() {
         let running = spawn(&["echo out; echo err 1>&2; echo 'two words'; exit 3".to_owned()], true, Path::new("/tmp"));
@@ -360,6 +356,17 @@ mod tests {
         assert!(done.contains("exit code 3"), "{done}");
     }
 
+    #[cfg(windows)]
+    #[core::prelude::v1::test]
+    fn output_and_exit_code_are_reported() {
+        let running = spawn(&["echo out& echo err 1>&2& echo two words& exit 3".to_owned()], true, &std::env::temp_dir());
+        let (mut lines, done) = collect(&running);
+        lines.sort();
+        assert_eq!(lines, vec!["err", "out", "two words"]);
+        assert!(done.contains("exit code 3"), "{done}");
+    }
+
+    #[cfg(unix)]
     #[core::prelude::v1::test]
     fn the_working_directory_and_arguments_are_used() {
         let dir = std::env::temp_dir().join(format!("nanosub-build-cwd-{}", std::process::id()));
@@ -376,14 +383,16 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn a_missing_program_and_a_cancelled_build_end_cleanly() {
-        let running = spawn(&["definitely-not-a-program-xyz".to_owned()], false, Path::new("/tmp"));
+        let running = spawn(&["definitely-not-a-program-xyz".to_owned()], false, &std::env::temp_dir());
         let (lines, done) = collect(&running);
         assert!(lines[0].starts_with("Could not run"), "{lines:?}");
         assert_eq!(done, "[Could not start]");
 
         // The trailing echo keeps the shell from replacing itself with sleep, so sleep is a
-        // program the shell started, which cancel must stop too.
-        let running = spawn(&["echo started; sleep 30; echo after".to_owned()], true, Path::new("/tmp"));
+        // program the shell started, which cancel must stop too. On Windows, ping stands in for
+        // sleep (cmd has no sleep, and timeout refuses to run without a console).
+        let line = if cfg!(windows) { "echo started& ping -n 30 127.0.0.1 >nul& echo after" } else { "echo started; sleep 30; echo after" };
+        let running = spawn(&[line.to_owned()], true, &std::env::temp_dir());
         assert_eq!(running.events.recv_timeout(Duration::from_secs(10)).unwrap(), Event::Line("started".to_owned()));
         // Gives the shell time to start sleep: cancelling before that would not show the bug.
         std::thread::sleep(Duration::from_millis(300));
@@ -394,6 +403,7 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(5), "cancel took {:?}", asked.elapsed());
     }
 
+    #[cfg(unix)]
     #[core::prelude::v1::test]
     fn invalid_utf8_and_crlf_lines_do_not_break_the_stream() {
         let running = spawn(&["printf 'a\\r\\nb\\377c\\nlast'".to_owned()], true, Path::new("/tmp"));

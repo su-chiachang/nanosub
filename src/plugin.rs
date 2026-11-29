@@ -178,13 +178,12 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<(Manifest, Vec<String>),
 }
 
 /// The plugins folder: `NANOSUB_PLUGINS_DIR`, else `plugins` in the app folder (see
-/// `platform::app_dir_for`).
-/// Never anything inside an opened project.
-pub fn plugins_dir(override_dir: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// `platform::app_dir`). Never anything inside an opened project.
+pub fn plugins_dir(override_dir: Option<std::ffi::OsString>, app_dir: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(dir) = override_dir {
         return Some(PathBuf::from(dir));
     }
-    Some(crate::platform::app_dir_for(Path::new(&home?), std::env::var_os("XDG_CONFIG_HOME")).join("plugins"))
+    Some(app_dir?.join("plugins"))
 }
 
 /// Every `<root>/<folder>/plugin.json`, in folder-name order. A missing root means no plugins.
@@ -870,8 +869,11 @@ impl Host {
 }
 
 fn describe_exit(status: std::process::ExitStatus) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    match (status.code(), status.signal()) {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+    match (status.code(), signal) {
         (Some(code), _) => format!("exit code {code}"),
         (None, Some(signal)) => format!("killed by signal {signal}"),
         _ => "no exit code".to_owned(),
@@ -883,14 +885,13 @@ fn describe_exit(status: std::process::ExitStatus) -> String {
 /// stops what it started.
 pub struct Process {
     child: Arc<Mutex<Option<Child>>>,
-    group: i32,
+    group: u32,
     to_plugin: Option<Sender<String>>,
     from_plugin: Receiver<FromPlugin>,
 }
 
 impl Process {
     pub fn spawn(manifest: &Manifest) -> Result<Self, String> {
-        use std::os::unix::process::CommandExt;
         let mut command = Command::new(&manifest.argv[0]);
         command
             .args(&manifest.argv[1..])
@@ -898,10 +899,10 @@ impl Process {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .env("NANOSUB_PLUGIN_NAME", &manifest.name)
-            .process_group(0);
+            .env("NANOSUB_PLUGIN_NAME", &manifest.name);
+        crate::platform::new_process_group(&mut command);
         let mut child = command.spawn().map_err(|error| error.to_string())?;
-        let group = child.id() as i32;
+        let group = child.id();
         let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             return Err("its standard input or output could not be connected".to_owned());
@@ -969,11 +970,7 @@ impl Process {
             if let Ok(mut guard) = waited.lock()
                 && let Some(mut child) = guard.take()
             {
-                // SAFETY: killpg only sends a signal to the process group this plugin leads.
-                unsafe {
-                    libc::killpg(group, libc::SIGKILL);
-                }
-                let _ = child.kill();
+                crate::platform::kill_group(&mut child);
                 let _ = child.wait();
             }
             let _ = incoming.send(FromPlugin::Exited(how));
@@ -999,11 +996,8 @@ impl Link for Process {
     fn stop(&mut self) {
         self.to_plugin = None; // closes its standard input once the writer is done
         let child = self.child.lock().ok().and_then(|mut guard| guard.take());
-        // SAFETY: killpg only sends a signal to the process group this plugin leads (it was
-        // started with process_group(0), so the group id is its process id).
-        unsafe {
-            libc::killpg(self.group, libc::SIGKILL);
-        }
+        // The whole group or tree, even when the plugin itself has already exited.
+        crate::platform::kill_tree(self.group);
         if let Some(mut child) = child {
             let _ = child.kill();
             std::thread::spawn(move || {
@@ -1087,10 +1081,9 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn the_plugins_folder_is_the_override_or_application_support() {
-        assert_eq!(plugins_dir(Some("/x/p".into()), Some("/Users/u".into())), Some(PathBuf::from("/x/p")));
-        if cfg!(target_os = "macos") {
-            assert_eq!(plugins_dir(None, Some("/Users/u".into())), Some(PathBuf::from("/Users/u/Library/Application Support/nanosub/plugins")));
-        }
+        let app = PathBuf::from("/Users/u/Library/Application Support/nanosub");
+        assert_eq!(plugins_dir(Some("/x/p".into()), Some(app.clone())), Some(PathBuf::from("/x/p")));
+        assert_eq!(plugins_dir(None, Some(app.clone())), Some(app.join("plugins")));
         assert_eq!(plugins_dir(None, None), None);
     }
 
@@ -1542,6 +1535,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn wait_for(process: &mut Process, count: usize) -> Vec<FromPlugin> {
         let mut got = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1554,6 +1548,7 @@ mod tests {
         got
     }
 
+    #[cfg(unix)]
     #[core::prelude::v1::test]
     fn a_real_process_echoes_and_its_exit_is_reported() {
         let manifest = script_plugin("echo", "read -r line\nprintf '%s\\n' \"$line\"\nprintf 'not json\\n'\nexit 3\n");
@@ -1566,19 +1561,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&manifest.dir);
     }
 
+    #[cfg(unix)]
     #[core::prelude::v1::test]
     fn stopping_a_process_also_stops_what_it_started() {
         let manifest = script_plugin("group", "sleep 30 &\necho $! > child.pid\nprintf '{\"method\":\"ready\"}\\n'\nwait\n");
         let mut process = Process::spawn(&manifest).unwrap();
         assert_eq!(wait_for(&mut process, 1).len(), 1);
-        let pid: i32 = std::fs::read_to_string(manifest.dir.join("child.pid")).unwrap().trim().parse().unwrap();
+        let pid: u32 = std::fs::read_to_string(manifest.dir.join("child.pid")).unwrap().trim().parse().unwrap();
         process.stop();
         let deadline = Instant::now() + Duration::from_secs(3);
-        // SAFETY: signal 0 only checks whether the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+        while crate::platform::process_alive(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the grandchild sleep is gone");
+        assert!(!crate::platform::process_alive(pid), "the grandchild sleep is gone");
         let _ = std::fs::remove_dir_all(&manifest.dir);
     }
 

@@ -17,6 +17,7 @@ mod sidebar;
 mod column_selftest;
 mod textops;
 mod bookmarks;
+mod occurrences;
 use sidebar::Sidebar;
 
 use std::cell::{Cell, RefCell};
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{
     Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent, InputState,
     OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
-    Position as CursorPosition, TabSize,
+    Position as CursorPosition, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TabSize,
 };
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -448,6 +449,16 @@ struct BookmarkMarks {
     task: Option<Task<()>>,
 }
 
+/// The highlighted occurrences of the word at the cursor or the selected text in one tab
+/// (see `occurrences.rs`). `key` is the selection, text length and setting they were last
+/// looked for at, so that the editor's other notifications do not search again.
+#[derive(Default)]
+struct OccurrenceMarks {
+    ranges: Option<RangeDecorationCollection>,
+    key: Option<(std::ops::Range<usize>, usize, bool)>,
+    task: Option<Task<()>>,
+}
+
 struct BuildRun {
     title: String,
     /// Where relative file names in the output are taken from.
@@ -493,6 +504,7 @@ struct Buffer {
     following: bool,
     /// Made when the tab gets its first bookmark.
     bookmarks: Option<BookmarkMarks>,
+    occurrences: OccurrenceMarks,
     _subscription: Subscription,
     _observation: Subscription,
 }
@@ -1932,6 +1944,9 @@ struct Settings {
     highlight_line: bool,
     /// Sublime's `rulers`: vertical lines at these columns.
     rulers: Vec<usize>,
+    /// Sublime's `match_selection`: highlight the other places where the word at the cursor
+    /// or the selected text appears.
+    match_selection: bool,
 }
 
 impl Default for Settings {
@@ -1961,6 +1976,7 @@ impl Default for Settings {
             minimap: false,
             highlight_line: true,
             rulers: Vec::new(),
+            match_selection: true,
         }
     }
 }
@@ -2012,7 +2028,7 @@ fn step_font_size(current: f32, step: f32) -> f32 {
     (current.round() + step).clamp(6.0, 72.0)
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"open_tabs_after_current\": true,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false,\n  \"highlight_line\": true,\n  \"rulers\": []\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"open_tabs_after_current\": true,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false,\n  \"highlight_line\": true,\n  \"rulers\": [],\n  \"match_selection\": true\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -2158,6 +2174,7 @@ impl Settings {
             ("mini_diff", &mut settings.mini_diff),
             ("auto_complete", &mut settings.auto_complete),
             ("parallel_parse", &mut settings.parallel_parse),
+            ("match_selection", &mut settings.match_selection),
         ] {
             if let Some(flag) = value[key].as_bool() {
                 *field = flag;
@@ -2706,7 +2723,12 @@ impl Nanosub {
             })
         });
         settings.apply(&editor, detected_indent, window, cx);
-        let observation = cx.observe(&editor, |_, _, cx| cx.notify());
+        let observation = cx.observe(&editor, |this, editor, cx| {
+            if let Some(index) = this.buffers.iter().position(|buffer| buffer.editor == editor) {
+                this.schedule_occurrences(index, cx);
+            }
+            cx.notify()
+        });
         let untitled_number = if path.is_none() {
             let number = self.next_untitled_number;
             self.next_untitled_number += 1;
@@ -2732,6 +2754,7 @@ impl Nanosub {
             syntax: None,
             following: false,
             bookmarks: None,
+            occurrences: OccurrenceMarks::default(),
             _subscription: subscription,
             _observation: observation,
         }
@@ -2786,6 +2809,7 @@ impl Nanosub {
             syntax: None,
             following: false,
             bookmarks: None,
+            occurrences: OccurrenceMarks::default(),
             _subscription: subscription,
             _observation: observation,
         })
@@ -2864,6 +2888,57 @@ impl Nanosub {
             cx,
         );
         cx.notify();
+    }
+
+    /// Looks again for the occurrences of tab `index` when its selection, text or setting
+    /// changed since the last look; the search runs off the main thread once the cursor rests.
+    fn schedule_occurrences(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get_mut(index).filter(|buffer| buffer.huge.is_none()) else {
+            return;
+        };
+        let (selection, text) = {
+            let state = buffer.editor.read(cx);
+            (state.selected_range(), state.text().clone())
+        };
+        let enabled = buffer.settings.match_selection && text.len() <= occurrences::MAX_TEXT;
+        let key = (selection.clone(), text.len(), enabled);
+        let marks = &mut buffer.occurrences;
+        if marks.key.as_ref() == Some(&key) {
+            return;
+        }
+        marks.key = Some(key);
+        if !enabled {
+            marks.task = None;
+            if let Some(ranges) = &marks.ranges {
+                ranges.clear(cx);
+            }
+            return;
+        }
+        let editor = buffer.editor.clone();
+        marks.task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let found = cx
+                .background_executor()
+                .spawn(async move { occurrences::highlights(&text.to_string(), &selection) })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(buffer) = this.buffers.iter_mut().find(|buffer| buffer.editor == editor) else {
+                    return;
+                };
+                if found.is_empty() && buffer.occurrences.ranges.is_none() {
+                    return;
+                }
+                let decorations = found.into_iter().map(|range| RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill)).collect();
+                match &buffer.occurrences.ranges {
+                    Some(ranges) => ranges.set(decorations, cx),
+                    None => {
+                        let ranges = editor.update(cx, |state, cx| state.create_range_decorations_collection(decorations, cx));
+                        buffer.occurrences.ranges = Some(ranges);
+                    }
+                }
+            })
+            .ok();
+        }));
     }
 
     /// After an edit, puts every bookmark back on exactly one whole line: the editor moves
@@ -4695,6 +4770,7 @@ impl Nanosub {
                 .filter(|_| settings.detect_indentation);
             settings.apply(&self.buffers[index].editor, detected, window, cx);
             self.buffers[index].settings = settings;
+            self.schedule_occurrences(index, cx);
         }
         cx.notify();
     }

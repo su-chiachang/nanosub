@@ -136,6 +136,7 @@ impl Nanosub {
                     switch("Sidebar on the right", "sidebar_on_right", |s| s.sidebar_on_right, false, ""),
                     switch("Open tabs after the current one", "open_tabs_after_current", |s| s.open_tabs_after_current, true, "Off puts new tabs at the end of the tab bar."),
                     switch("Highlight the current line", "highlight_line", |s| s.highlight_line, true, ""),
+                    switch("Highlight matches of the selection", "match_selection", |s| s.match_selection, true, "Other places where the word at the cursor, or the selected text, appears."),
                     rulers,
                 ]),
             ]),

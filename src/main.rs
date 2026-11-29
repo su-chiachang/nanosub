@@ -78,6 +78,7 @@ actions!(
         CloseBuildOutput,
         GotoSymbol,
         ToggleComment,
+        ColumnEditor,
         ToggleBlockComment,
         DuplicateLine,
         DeleteLine,
@@ -762,6 +763,8 @@ enum PaletteMode {
     Fonts,
     Syntaxes,
     Recent,
+    /// The Column Editor's input: text or a number sequence for each selected line.
+    Column,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -817,6 +820,7 @@ enum PaletteCommand {
     CloseBuildOutput,
     GotoSymbol,
     ToggleComment,
+    ColumnEditor,
     ToggleBlockComment,
     DuplicateLine,
     DeleteLine,
@@ -903,6 +907,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Anything...", "cmd-p", PaletteCommand::GotoAnything),
     ("Goto: Symbol...", "cmd-r", PaletteCommand::GotoSymbol),
     ("Edit: Toggle Comment", "cmd-/", PaletteCommand::ToggleComment),
+    ("Edit: Column Editor...", "", PaletteCommand::ColumnEditor),
     ("Edit: Toggle Block Comment", "cmd-alt-/", PaletteCommand::ToggleBlockComment),
     ("Edit: Duplicate Line", "cmd-shift-d", PaletteCommand::DuplicateLine),
     ("Edit: Delete Line", "ctrl-shift-k", PaletteCommand::DeleteLine),
@@ -1032,6 +1037,8 @@ enum PaletteTarget {
     File(PathBuf, Option<u32>),
     Message,
     ApplyReplace,
+    /// Runs the Column Editor with the palette's text.
+    ColumnInsert,
     Encoding(Encoding),
     Build(build::BuildSystem, PathBuf),
     Command(PaletteCommand),
@@ -1059,6 +1066,8 @@ struct Palette {
     files: Vec<ListedFile>,
     /// For Replace mode: every file whose text would change, with the new text.
     plan: Vec<(PathBuf, String)>,
+    /// For the Column Editor: how many lines it would change, and at which column.
+    column: (usize, usize),
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -3640,6 +3649,13 @@ impl Nanosub {
             PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
             PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
             PaletteCommand::ToggleComment => self.run_text_command(textops::toggle_line_comment, window, cx),
+            PaletteCommand::ColumnEditor => {
+                if self.active_is_huge() {
+                    self.refuse_read_only("Column Editor", window, cx);
+                } else {
+                    self.open_palette(PaletteMode::Column, window, cx);
+                }
+            }
             PaletteCommand::ToggleBlockComment => self.run_text_command(textops::toggle_block_comment, window, cx),
             PaletteCommand::DuplicateLine => self.run_text_command(textops::duplicate_line, window, cx),
             PaletteCommand::DeleteLine => self.run_text_command(textops::delete_line, window, cx),
@@ -4771,7 +4787,8 @@ impl Nanosub {
             | PaletteMode::Themes
             | PaletteMode::Fonts
             | PaletteMode::Syntaxes
-            | PaletteMode::Recent => Vec::new(),
+            | PaletteMode::Recent
+            | PaletteMode::Column => Vec::new(),
             _ => {
                 let mut files = listed_files(&self.project_folders());
                 // Recently used files first (stable, so the rest keep their order).
@@ -4890,7 +4907,7 @@ impl Nanosub {
                     items
                 }
             }
-            PaletteMode::Search | PaletteMode::Replace => Vec::new(),
+            PaletteMode::Search | PaletteMode::Replace | PaletteMode::Column => Vec::new(),
         };
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
@@ -4904,6 +4921,7 @@ impl Nanosub {
             PaletteMode::Recent => "Open a recent file, or add a recent folder",
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
+            PaletteMode::Column => "Text for each line, or num:START,STEP,REPEAT  (num0: pads with zeros; 0x 0o 0b)",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
@@ -4922,6 +4940,15 @@ impl Nanosub {
             }
         });
         input.update(cx, |input, cx| input.focus(window, cx));
+        let column = match (mode, self.active_buffer()) {
+            (PaletteMode::Column, Some(buffer)) => {
+                let state = buffer.editor.read(cx);
+                let text = state.value().to_string();
+                let (span, column) = textops::column_target(&text, &state.selected_range());
+                (text[span].split('\n').count(), column)
+            }
+            _ => (0, 0),
+        };
         let mut palette = Palette {
             mode,
             query: String::new(),
@@ -4930,6 +4957,7 @@ impl Nanosub {
             selected: 0,
             files,
             plan: Vec::new(),
+            column,
             input,
             _subscription: subscription,
         };
@@ -4944,6 +4972,28 @@ impl Nanosub {
     }
 
     fn refilter(palette: &mut Palette) {
+        if palette.mode == PaletteMode::Column {
+            let (rows, column) = palette.column;
+            let item = match textops::parse_column_insert(&palette.query) {
+                Ok(insert) => {
+                    // Every value, so zero padding is the one the whole run gets.
+                    let mut sample: Vec<String> = insert.values(rows).into_iter().take(4).collect();
+                    if rows > 4 {
+                        sample.push("\u{2026}".to_owned());
+                    }
+                    PaletteItem {
+                        label: format!("Insert on {rows} line(s) at column {}  \u{2014} press Enter", column + 1),
+                        hint: sample.join(" "),
+                        target: PaletteTarget::ColumnInsert,
+                    }
+                }
+                Err(message) => PaletteItem { label: message, hint: String::new(), target: PaletteTarget::Message },
+            };
+            palette.items = vec![item];
+            palette.matches = vec![0];
+            palette.selected = 0;
+            return;
+        }
         if palette.mode == PaletteMode::Replace {
             let (items, plan) = match palette.query.as_str() {
                 query if query.chars().count() >= 2 && !palette.files.is_empty() => plan_replace(&palette.files, query),
@@ -5039,6 +5089,12 @@ impl Nanosub {
             Some(PaletteTarget::Encoding(encoding)) => {
                 self.refocus(window, cx);
                 self.reopen_with_encoding(*encoding, window, cx);
+            }
+            Some(PaletteTarget::ColumnInsert) => {
+                self.refocus(window, cx);
+                if let Ok(insert) = textops::parse_column_insert(&palette.query) {
+                    self.run_text_command(|text, selection, _| textops::column_edit(text, selection, &insert), window, cx);
+                }
             }
             Some(PaletteTarget::ApplyReplace) => {
                 self.refocus(window, cx);
@@ -8117,6 +8173,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::toggle_distraction_free))
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.run_palette_command(PaletteCommand::ToggleComment, window, cx)))
+            .on_action(cx.listener(|this, _: &ColumnEditor, window, cx| this.run_palette_command(PaletteCommand::ColumnEditor, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| this.run_palette_command(PaletteCommand::ToggleBlockComment, window, cx)))
             .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| this.run_palette_command(PaletteCommand::DuplicateLine, window, cx)))
             .on_action(cx.listener(|this, _: &DeleteLine, window, cx| this.run_palette_command(PaletteCommand::DeleteLine, window, cx)))

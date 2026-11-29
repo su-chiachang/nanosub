@@ -604,6 +604,138 @@ pub fn expand_to_indentation(text: &str, selection: Range<usize>, _: &str) -> Op
 }
 
 /// Applies an edit to a string (for tests and for callers that want the result).
+/// What the Column Editor puts on each line: the same text, or a number sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColumnInsert {
+    Text(String),
+    Numbers { start: i64, step: i64, repeat: u64, radix: u32, zeros: bool },
+}
+
+/// Parses the Column Editor's input. `num:START[,STEP[,REPEAT]]` inserts numbers (`num0:`
+/// pads them with zeros to the widest one); a `0x`, `0o` or `0b` prefix on START picks hex,
+/// octal or binary, and STEP is read in the same base. STEP defaults to 1 (0 repeats the
+/// number), REPEAT (how many lines share a number) to 1. Anything else is inserted as typed.
+pub fn parse_column_insert(input: &str) -> Result<ColumnInsert, String> {
+    let (spec, zeros) = match (input.strip_prefix("num0:"), input.strip_prefix("num:")) {
+        (Some(spec), _) => (spec, true),
+        (None, Some(spec)) => (spec, false),
+        (None, None) if input.is_empty() => return Err("type the text to insert, or num:1 for numbers".to_owned()),
+        (None, None) => return Ok(ColumnInsert::Text(input.to_owned())),
+    };
+    let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+    if parts.len() > 3 || parts[0].is_empty() {
+        return Err("numbers take num:START[,STEP[,REPEAT]], for example num:1,1".to_owned());
+    }
+    let (negative, first) = match parts[0].strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, parts[0]),
+    };
+    let lower = first.to_ascii_lowercase();
+    let (radix, digits) = match (lower.strip_prefix("0x"), lower.strip_prefix("0o"), lower.strip_prefix("0b")) {
+        (Some(digits), _, _) => (16, digits.to_owned()),
+        (_, Some(digits), _) => (8, digits.to_owned()),
+        (_, _, Some(digits)) => (2, digits.to_owned()),
+        _ => (10, lower.clone()),
+    };
+    let number = |text: &str, what: &str| -> Result<i64, String> {
+        let (sign, body) = match text.strip_prefix('-') {
+            Some(body) => (-1, body),
+            None => (1, text),
+        };
+        i64::from_str_radix(body, radix).map(|value| sign * value).map_err(|_| format!("{what} is not a base-{radix} number: {text}"))
+    };
+    let start = number(&digits, "START")?;
+    let start = if negative { -start } else { start };
+    let step = match parts.get(1).filter(|part| !part.is_empty()) {
+        Some(part) => {
+            // STEP may repeat START's base prefix (num:0x9,0x1).
+            let part = part.to_ascii_lowercase();
+            let (sign, body) = part.strip_prefix('-').map_or(("", part.as_str()), |body| ("-", body));
+            let prefix = match radix {
+                16 => "0x",
+                8 => "0o",
+                2 => "0b",
+                _ => "",
+            };
+            let body = if prefix.is_empty() { body } else { body.strip_prefix(prefix).unwrap_or(body) };
+            number(&format!("{sign}{body}"), "STEP")?
+        }
+        None => 1,
+    };
+    let repeat = match parts.get(2).filter(|part| !part.is_empty()) {
+        Some(part) => part.parse::<u64>().ok().filter(|repeat| *repeat > 0).ok_or_else(|| format!("REPEAT is not a whole number above 0: {part}"))?,
+        None => 1,
+    };
+    Ok(ColumnInsert::Numbers { start, step, repeat, radix, zeros })
+}
+
+impl ColumnInsert {
+    /// The text for each of `rows` lines, top to bottom.
+    pub fn values(&self, rows: usize) -> Vec<String> {
+        match self {
+            ColumnInsert::Text(text) => vec![text.clone(); rows],
+            ColumnInsert::Numbers { start, step, repeat, radix, zeros } => {
+                let numbers: Vec<i64> = (0..rows as u64).map(|row| start.saturating_add(step.saturating_mul((row / repeat) as i64))).collect();
+                let digits = |value: i64| -> String {
+                    let magnitude = value.unsigned_abs();
+                    match radix {
+                        16 => format!("{magnitude:X}"),
+                        8 => format!("{magnitude:o}"),
+                        2 => format!("{magnitude:b}"),
+                        _ => magnitude.to_string(),
+                    }
+                };
+                let width = if *zeros { numbers.iter().map(|value| digits(*value).len()).max().unwrap_or(0) } else { 0 };
+                numbers
+                    .iter()
+                    .map(|value| format!("{}{:0>width$}", if *value < 0 { "-" } else { "" }, digits(*value)))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// The lines the Column Editor works on (see [`column_edit`]) and its column in characters.
+pub fn column_target(text: &str, selection: &Range<usize>) -> (Range<usize>, usize) {
+    let first = line_start(text, selection.start);
+    let column = text[first..selection.start.min(text.len())].chars().count();
+    let span = if selection.is_empty() {
+        let end = text.strip_suffix('\n').map_or(text.len(), str::len).max(first);
+        first..end
+    } else {
+        raw_span(text, selection)
+    };
+    (span, column)
+}
+
+/// Notepad++'s Column Editor on a plain selection: inserts on every line the selection
+/// touches (from the cursor's line to the end of the file when nothing is selected, leaving
+/// out an empty last line) at the selection start's column, counted in characters (a tab is
+/// one). Shorter lines are padded with spaces first. The cursor stays where the selection
+/// started.
+pub fn column_edit(text: &str, selection: Range<usize>, insert: &ColumnInsert) -> Option<Edit> {
+    let (span, column) = column_target(text, &selection);
+    let lines = split_raw(&text[span.clone()]);
+    let values = insert.values(lines.len());
+    let mut bodies = Vec::with_capacity(lines.len());
+    for ((body, _), value) in lines.iter().zip(&values) {
+        let count = body.chars().count();
+        let line = if count >= column {
+            let at = body.char_indices().nth(column).map_or(body.len(), |(at, _)| at);
+            format!("{}{value}{}", &body[..at], &body[at..])
+        } else {
+            format!("{body}{}{value}", " ".repeat(column - count))
+        };
+        bodies.push(line);
+    }
+    let endings: Vec<bool> = lines.iter().map(|(_, cr)| *cr).collect();
+    let new_text = join_raw(&bodies.iter().map(String::as_str).collect::<Vec<_>>(), &endings);
+    if new_text == text[span.clone()] {
+        return None;
+    }
+    Some(Edit { range: span, text: new_text, selection: selection.start..selection.start })
+}
+
 #[cfg(test)]
 pub fn apply(text: &str, edit: &Edit) -> String {
     let mut out = text.to_string();
@@ -796,5 +928,47 @@ mod tests {
         assert_eq!(&code[block], "    x();\n\n    if y {\n        z();\n    }");
         let (_, inner) = run(code, code.find("z()").unwrap()..code.find("z()").unwrap(), expand_to_indentation);
         assert_eq!(&code[inner], "        z();");
+    }
+    #[core::prelude::v1::test]
+    fn column_editor_parses_text_and_number_sequences() {
+        assert_eq!(parse_column_insert("abc"), Ok(ColumnInsert::Text("abc".to_owned())));
+        assert!(parse_column_insert("").is_err());
+        let values = |input: &str, rows: usize| parse_column_insert(input).unwrap().values(rows);
+        assert_eq!(values("num:1", 3), ["1", "2", "3"]);
+        assert_eq!(values("num:10,-5", 4), ["10", "5", "0", "-5"]);
+        assert_eq!(values("num:1,0", 2), ["1", "1"]);
+        assert_eq!(values("num:1,1,2", 5), ["1", "1", "2", "2", "3"]);
+        assert_eq!(values("num0:8", 3), ["08", "09", "10"]);
+        assert_eq!(values("num:0x9,0x1", 3), ["9", "A", "B"]);
+        assert_eq!(values("num0:0b1,1", 3), ["01", "10", "11"]);
+        assert_eq!(values("num:0o7", 2), ["7", "10"]);
+        assert_eq!(values("num:-2", 3), ["-2", "-1", "0"]);
+        assert!(parse_column_insert("num:x").is_err());
+        assert!(parse_column_insert("num:1,1,0").is_err());
+        assert!(parse_column_insert("num:1,2,3,4").is_err());
+        assert!(parse_column_insert("num:").is_err());
+        // Without the prefix a number is text like any other.
+        assert_eq!(values("7", 2), ["7", "7"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn column_editor_inserts_at_the_column_and_pads_short_lines() {
+        let text = "abcdef\r\nab\n\tcdef\nlast\n";
+        // Selection from column 3 of line 1 into line 3: lines 1 to 3.
+        let start = 3;
+        let end = text.find("cdef\nlast").unwrap() + 1;
+        let insert = parse_column_insert("num0:9").unwrap();
+        let edit = column_edit(text, start..end, &insert).unwrap();
+        assert_eq!(apply(text, &edit), "abc09def\r\nab 10\n\tcd11ef\nlast\n");
+        assert_eq!(edit.selection, 3..3);
+        // No selection: from the cursor's line to the end, not the empty line after the
+        // final line break.
+        let cursor = text.find("ab\n").unwrap() + 1;
+        let edit = column_edit(text, cursor..cursor, &ColumnInsert::Text("|".to_owned())).unwrap();
+        assert_eq!(apply(text, &edit), "abcdef\r\na|b\n\t|cdef\nl|ast\n");
+        // Characters, not bytes: an accented letter and a CJK character count once each.
+        let wide = "é中x\nab\n";
+        let edit = column_edit(wide, "é中".len().."é中".len(), &ColumnInsert::Text("|".to_owned())).unwrap();
+        assert_eq!(apply(wide, &edit), "é中|x\nab|\n");
     }
 }

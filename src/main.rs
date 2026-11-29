@@ -16,6 +16,7 @@ mod settings_ui;
 mod sidebar;
 mod column_selftest;
 mod textops;
+mod bookmarks;
 use sidebar::Sidebar;
 
 use std::cell::{Cell, RefCell};
@@ -435,6 +436,14 @@ struct DiffMarks {
     task: Option<Task<()>>,
 }
 
+/// The bookmarks of one tab: marks in the gutter and on the scrollbar. The editor moves
+/// them with the text; `task` tidies them up after an edit (see `tidy_bookmarks`).
+struct BookmarkMarks {
+    gutter: GutterDecorationCollection,
+    ruler: OverviewRulerDecorationCollection,
+    task: Option<Task<()>>,
+}
+
 struct BuildRun {
     title: String,
     /// Where relative file names in the output are taken from.
@@ -478,6 +487,8 @@ struct Buffer {
     /// File: Toggle Monitoring (tail -f): the tab is read-only, reloads when the file
     /// changes and keeps the end of the file in view.
     following: bool,
+    /// Made when the tab gets its first bookmark.
+    bookmarks: Option<BookmarkMarks>,
     _subscription: Subscription,
     _observation: Subscription,
 }
@@ -793,6 +804,8 @@ enum PaletteMode {
     SearchOpen,
     /// Replace in Open Files.
     ReplaceOpen,
+    /// Go to Bookmark: the active tab's bookmarked lines.
+    Bookmarks,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -852,6 +865,11 @@ enum PaletteCommand {
     ToggleComment,
     ColumnEditor,
     ToggleMonitoring,
+    ToggleBookmark,
+    NextBookmark,
+    PreviousBookmark,
+    ClearBookmarks,
+    GotoBookmark,
     ToggleBlockComment,
     DuplicateLine,
     DeleteLine,
@@ -993,6 +1011,11 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("File: Open in Editor Anyway", "", PaletteCommand::OpenInEditorAnyway),
     ("View: Next Change", "ctrl-.", PaletteCommand::NextChange),
     ("View: Previous Change", "ctrl-,", PaletteCommand::PreviousChange),
+    ("Bookmarks: Toggle Bookmark", "cmd-f2", PaletteCommand::ToggleBookmark),
+    ("Bookmarks: Next Bookmark", "f2", PaletteCommand::NextBookmark),
+    ("Bookmarks: Previous Bookmark", "shift-f2", PaletteCommand::PreviousBookmark),
+    ("Bookmarks: Clear Bookmarks", "cmd-shift-f2", PaletteCommand::ClearBookmarks),
+    ("Bookmarks: Go to Bookmark...", "", PaletteCommand::GotoBookmark),
     ("View: Toggle Distraction Free", "ctrl-cmd-shift-f", PaletteCommand::ToggleDistractionFree),
     ("Build: Run", "cmd-b", PaletteCommand::RunBuild),
     ("Build: Choose Build System...", "cmd-shift-b", PaletteCommand::ChooseBuild),
@@ -1038,7 +1061,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Find: Replace...", "cmd-alt-f", PaletteCommand::ReplaceInFile),
 ];
 
-/// Key bindings of the split-pane and font-size commands, taken from the shortcut column of
+/// Key bindings of the split-pane, font-size and bookmark commands, taken from the shortcut column of
 /// `COMMANDS` so the palette shows what is bound. They go through `RunCommand`, as custom bindings do.
 /// Shifted digits are avoided on purpose: macOS reports ctrl-shift-1 as `ctrl-!` on a US
 /// layout (and as something else on others), so Sublime's ctrl-shift-N cannot be matched
@@ -1061,6 +1084,10 @@ fn group_key_bindings() -> Vec<KeyBinding> {
                         | PaletteCommand::IncreaseFontSize
                         | PaletteCommand::DecreaseFontSize
                         | PaletteCommand::ResetFontSize
+                        | PaletteCommand::ToggleBookmark
+                        | PaletteCommand::NextBookmark
+                        | PaletteCommand::PreviousBookmark
+                        | PaletteCommand::ClearBookmarks
                 )
         })
         .map(|(index, (_, keys, _))| KeyBinding::new(keys, RunCommand { index }, None))
@@ -2623,6 +2650,7 @@ impl Nanosub {
                     cx.notify();
                 }
                 this.schedule_diff(index, window, cx);
+                this.tidy_bookmarks(index, window, cx);
             },
         );
         let marks = track_changes.then(|| {
@@ -2659,6 +2687,7 @@ impl Nanosub {
             huge: None,
             syntax: None,
             following: false,
+            bookmarks: None,
             _subscription: subscription,
             _observation: observation,
         }
@@ -2712,6 +2741,7 @@ impl Nanosub {
             huge: Some(view),
             syntax: None,
             following: false,
+            bookmarks: None,
             _subscription: subscription,
             _observation: observation,
         })
@@ -2747,6 +2777,136 @@ impl Nanosub {
             show_error(window, "This tab is being monitored (tail -f)", "It is read-only while monitored. Run File: Toggle Monitoring (tail -f) again to edit it.", cx);
         }
         true
+    }
+
+    /// The bookmarked lines (zero-based) of tab `index`, in order.
+    fn bookmark_lines(&self, index: usize, cx: &App) -> Vec<usize> {
+        let Some(marks) = self.buffers.get(index).and_then(|buffer| buffer.bookmarks.as_ref()) else {
+            return Vec::new();
+        };
+        let ranges = marks.gutter.get_ranges(cx);
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        bookmarks::lines_of(&self.buffers[index].editor.read(cx).value(), &ranges)
+    }
+
+    /// Makes these lines (zero-based) the bookmarks of tab `index`. Lines past the end and
+    /// the empty last line are left out. A viewer tab has no bookmarks.
+    fn set_bookmarks(&mut self, index: usize, lines: &[usize], cx: &mut Context<Self>) {
+        let color = for_mode(hsla(0.6, 0.85, 0.55, 1.0), cx.theme().is_dark());
+        let Some(buffer) = self.buffers.get_mut(index).filter(|buffer| buffer.huge.is_none()) else {
+            return;
+        };
+        if lines.is_empty() && buffer.bookmarks.is_none() {
+            return;
+        }
+        let editor = buffer.editor.clone();
+        let marks = buffer.bookmarks.get_or_insert_with(|| {
+            // Made after the change markers, so a bookmark draws over a change bar.
+            editor.update(cx, |state, cx| BookmarkMarks {
+                gutter: state.create_gutter_decorations_collection(Vec::new(), cx),
+                ruler: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                task: None,
+            })
+        });
+        let ranges = bookmarks::ranges_of(&editor.read(cx).value(), lines);
+        marks.gutter.set(ranges.iter().map(|range| GutterDecoration::new(range.clone()).with_color(color)).collect(), cx);
+        marks.ruler.set(
+            ranges
+                .into_iter()
+                .map(|range| OverviewRulerDecoration::new(range).with_lane(OverviewRulerLane::Right).with_color(color))
+                .collect(),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// After an edit, puts every bookmark back on exactly one whole line: the editor moves
+    /// the marks with the text, but a deleted line leaves an empty mark behind and text
+    /// pasted into a line stretches its mark. Waits for typing to pause.
+    fn tidy_bookmarks(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.get_mut(index) else {
+            return;
+        };
+        let editor = buffer.editor.clone();
+        let Some(marks) = buffer.bookmarks.as_mut() else {
+            return;
+        };
+        if marks.gutter.get_ranges(cx).is_empty() {
+            return;
+        }
+        marks.task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            this.update(cx, |this, cx| {
+                if let Some(index) = this.buffers.iter().position(|buffer| buffer.editor == editor) {
+                    let lines = this.bookmark_lines(index, cx);
+                    this.set_bookmarks(index, &lines, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Notepad++'s Toggle Bookmark: marks the cursor's line, or unmarks it.
+    fn toggle_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        if self.buffers[index].huge.is_some() {
+            show_error(window, "No bookmarks in the large-file viewer", "Bookmarks need the normal editor (File: Open in Editor Anyway).", cx);
+            return;
+        }
+        let line = self.buffers[index].editor.read(cx).cursor_position().line as usize;
+        let mut lines = self.bookmark_lines(index, cx);
+        match lines.binary_search(&line) {
+            Ok(at) => {
+                lines.remove(at);
+            }
+            Err(at) => lines.insert(at, line),
+        }
+        self.set_bookmarks(index, &lines, cx);
+    }
+
+    /// Next/Previous Bookmark: moves the cursor to the next marked line, wrapping around.
+    fn jump_to_bookmark(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let lines = self.bookmark_lines(index, cx);
+        let editor = self.buffers[index].editor.clone();
+        let current = editor.read(cx).cursor_position().line as usize;
+        if let Some(line) = bookmarks::next(&lines, current, forward) {
+            editor.update(cx, |editor, cx| editor.set_cursor_position(CursorPosition::new(line as u32, 0), window, cx));
+        }
+    }
+
+    /// Go to Bookmark: each bookmarked line of the active tab with its text.
+    fn bookmark_items(&self, cx: &App) -> Vec<PaletteItem> {
+        let Some(index) = self.active_index() else {
+            return Vec::new();
+        };
+        let lines = self.bookmark_lines(index, cx);
+        if lines.is_empty() {
+            return vec![PaletteItem {
+                label: "No bookmarks in this tab (Bookmarks: Toggle Bookmark adds one)".to_owned(),
+                hint: String::new(),
+                target: PaletteTarget::Message,
+            }];
+        }
+        let text = self.buffers[index].editor.read(cx).value();
+        let id = self.buffers[index].id;
+        lines
+            .into_iter()
+            .map(|line| {
+                let content = bookmarks::line_range(&text, line).map_or("", |range| text[range].trim());
+                PaletteItem {
+                    label: if content.is_empty() { "(empty line)".to_owned() } else { content.chars().take(160).collect() },
+                    hint: format!(":{}", line + 1),
+                    target: PaletteTarget::Tab(id, line as u32 + 1),
+                }
+            })
+            .collect()
     }
 
     /// Notepad++'s Monitoring (tail -f) for the active tab: makes it read-only, reloads it
@@ -3141,11 +3301,16 @@ impl Nanosub {
         }
         if text != original {
             // set_value does not emit a Change event, so this does not mark the tab dirty.
+            let index = self.buffers.iter().position(|buffer| buffer.editor == editor);
+            let kept = index.map(|index| self.bookmark_lines(index, cx)).unwrap_or_default();
             let cursor = editor.read(cx).cursor_position();
             editor.update(cx, |editor, cx| {
                 editor.set_value(text.clone(), window, cx);
                 editor.set_cursor_position(cursor, window, cx);
             });
+            if let Some(index) = index {
+                self.set_bookmarks(index, &kept, cx);
+            }
         }
         let bytes = match encode(&text, encoding) {
             Ok(bytes) => bytes,
@@ -3550,6 +3715,12 @@ impl Nanosub {
         if let Some(syntax) = &buffer.syntax {
             entry["syntax"] = serde_json::Value::String(syntax.clone());
         }
+        if let Some(marks) = &buffer.bookmarks {
+            let lines = bookmarks::lines_of(&text, &marks.gutter.get_ranges(cx));
+            if !lines.is_empty() {
+                entry["bookmarks"] = serde_json::json!(lines);
+            }
+        }
         if buffer.dirty || buffer.path.is_none() {
             entry["text"] = serde_json::Value::String(text.to_string());
         }
@@ -3630,6 +3801,10 @@ impl Nanosub {
             }
             if let Some(syntax) = entry["syntax"].as_str() {
                 self.set_buffer_syntax(before, syntax.to_owned(), cx);
+            }
+            if let Some(lines) = entry["bookmarks"].as_array() {
+                let lines: Vec<usize> = lines.iter().filter_map(|line| line.as_u64()).map(|line| line as usize).collect();
+                self.set_bookmarks(before, &lines, cx);
             }
             restored_indexes.push((position, before));
         }
@@ -3828,6 +4003,15 @@ impl Nanosub {
             PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
             PaletteCommand::ToggleComment => self.run_text_command(textops::toggle_line_comment, window, cx),
             PaletteCommand::ToggleMonitoring => self.toggle_monitoring(window, cx),
+            PaletteCommand::ToggleBookmark => self.toggle_bookmark(window, cx),
+            PaletteCommand::NextBookmark => self.jump_to_bookmark(true, window, cx),
+            PaletteCommand::PreviousBookmark => self.jump_to_bookmark(false, window, cx),
+            PaletteCommand::ClearBookmarks => {
+                if let Some(index) = self.active_index() {
+                    self.set_bookmarks(index, &[], cx);
+                }
+            }
+            PaletteCommand::GotoBookmark => self.open_palette(PaletteMode::Bookmarks, window, cx),
             PaletteCommand::ColumnEditor => {
                 if self.active_is_huge() {
                     self.refuse_read_only("Column Editor", window, cx);
@@ -4146,11 +4330,14 @@ impl Nanosub {
         let text = if crlf { text.replace('\n', "\r\n") } else { text };
         buffer.line_ending = if crlf { "CRLF" } else { "LF" };
         buffer.dirty = true;
+        let index = self.active_index().unwrap_or_default();
+        let kept = self.bookmark_lines(index, cx);
         let cursor = editor.read(cx).cursor_position();
         editor.update(cx, |editor, cx| {
             editor.set_value(text, window, cx);
             editor.set_cursor_position(cursor, window, cx);
         });
+        self.set_bookmarks(index, &kept, cx);
         self.refocus(window, cx);
     }
 
@@ -4171,11 +4358,14 @@ impl Nanosub {
         let converted = convert_indentation(&text, tab_size, to_tabs);
         if converted != text {
             buffer.dirty = true;
+            let index = self.active_index().unwrap_or_default();
+            let kept = self.bookmark_lines(index, cx);
             let cursor = editor.read(cx).cursor_position();
             editor.update(cx, |editor, cx| {
                 editor.set_value(converted, window, cx);
                 editor.set_cursor_position(cursor, window, cx);
             });
+            self.set_bookmarks(index, &kept, cx);
         }
         self.refocus(window, cx);
     }
@@ -4245,6 +4435,7 @@ impl Nanosub {
             buffer.line_ending = line_ending_label(&text);
             let reloaded = text.clone();
             let following = buffer.following;
+            let kept = self.bookmark_lines(index, cx);
             editor.update(cx, |editor, cx| {
                 editor.set_value(text, window, cx);
                 if following {
@@ -4254,6 +4445,7 @@ impl Nanosub {
                 }
             });
             self.set_base_text(index, &reloaded, window, cx);
+            self.set_bookmarks(index, &kept, cx);
             changed = true;
         }
         if changed {
@@ -4317,8 +4509,10 @@ impl Nanosub {
         buffer.stamp = disk_stamp(&path);
         let editor = buffer.editor.clone();
         let reopened = text.clone();
+        let kept = self.bookmark_lines(index, cx);
         editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
         self.set_base_text(index, &reopened, window, cx);
+        self.set_bookmarks(index, &kept, cx);
         self.refocus(window, cx);
     }
 
@@ -5036,7 +5230,8 @@ impl Nanosub {
             | PaletteMode::Recent
             | PaletteMode::Column
             | PaletteMode::SearchOpen
-            | PaletteMode::ReplaceOpen => Vec::new(),
+            | PaletteMode::ReplaceOpen
+            | PaletteMode::Bookmarks => Vec::new(),
             _ => {
                 let mut files = listed_files(&self.project_folders());
                 // Recently used files first (stable, so the rest keep their order).
@@ -5155,6 +5350,7 @@ impl Nanosub {
                     items
                 }
             }
+            PaletteMode::Bookmarks => self.bookmark_items(cx),
             PaletteMode::Search | PaletteMode::Replace | PaletteMode::Column | PaletteMode::SearchOpen | PaletteMode::ReplaceOpen => Vec::new(),
         };
         let placeholder = match mode {
@@ -5172,6 +5368,7 @@ impl Nanosub {
             PaletteMode::Column => "Text for each line, or num:START,STEP,REPEAT  (num0: pads with zeros; 0x 0o 0b)",
             PaletteMode::SearchOpen => "Find in open files (text; prefixes re: case: word:)",
             PaletteMode::ReplaceOpen => "In open files: find => replacement  (find may start with re: case: word:)",
+            PaletteMode::Bookmarks => "Go to a bookmark in this tab",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {

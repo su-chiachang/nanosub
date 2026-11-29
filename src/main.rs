@@ -81,6 +81,7 @@ actions!(
         GotoSymbol,
         ToggleComment,
         ColumnEditor,
+        ToggleMonitoring,
         ToggleBlockComment,
         DuplicateLine,
         DeleteLine,
@@ -363,6 +364,16 @@ fn line_ending_label(text: &str) -> &'static str {
     }
 }
 
+/// Puts the cursor at the end of the text and scrolls to the bottom, without taking the
+/// focus. The scroll is applied after the next layout and clamped there; scrolling to the
+/// cursor right away would use the layout of the text before a reload. A monitored tab has
+/// no space below its last line, so the bottom is the last line.
+fn follow_end(editor: &mut EditorState, cx: &mut Context<EditorState>) {
+    let end = editor.value().len();
+    editor.set_selected_range(end..end, cx);
+    editor.set_scroll_y_f64(-1.0e12, cx);
+}
+
 type DiskStamp = Option<(std::time::SystemTime, u64)>;
 
 fn disk_stamp(path: &Path) -> DiskStamp {
@@ -464,6 +475,9 @@ struct Buffer {
     /// A syntax chosen with View: Set Syntax (a highlighter language key), kept over the one
     /// the file's extension picks.
     syntax: Option<String>,
+    /// File: Toggle Monitoring (tail -f): the tab is read-only, reloads when the file
+    /// changes and keeps the end of the file in view.
+    following: bool,
     _subscription: Subscription,
     _observation: Subscription,
 }
@@ -837,6 +851,7 @@ enum PaletteCommand {
     GotoSymbol,
     ToggleComment,
     ColumnEditor,
+    ToggleMonitoring,
     ToggleBlockComment,
     DuplicateLine,
     DeleteLine,
@@ -924,6 +939,7 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Goto: Symbol...", "cmd-r", PaletteCommand::GotoSymbol),
     ("Edit: Toggle Comment", "cmd-/", PaletteCommand::ToggleComment),
     ("Edit: Column Editor...", "", PaletteCommand::ColumnEditor),
+    ("File: Toggle Monitoring (tail -f)", "", PaletteCommand::ToggleMonitoring),
     ("Edit: Toggle Block Comment", "cmd-alt-/", PaletteCommand::ToggleBlockComment),
     ("Edit: Duplicate Line", "cmd-shift-d", PaletteCommand::DuplicateLine),
     ("Edit: Delete Line", "ctrl-shift-k", PaletteCommand::DeleteLine),
@@ -2642,6 +2658,7 @@ impl Nanosub {
             dirty: false,
             huge: None,
             syntax: None,
+            following: false,
             _subscription: subscription,
             _observation: observation,
         }
@@ -2694,6 +2711,7 @@ impl Nanosub {
             dirty: false,
             huge: Some(view),
             syntax: None,
+            following: false,
             _subscription: subscription,
             _observation: observation,
         })
@@ -2718,6 +2736,60 @@ impl Nanosub {
             println!("selftest read-only refusal: {operation}");
         }
         show_error(window, &format!("{operation}: read-only large file"), READ_ONLY_MESSAGE, cx);
+    }
+
+    /// Refuses a change to the active tab while it is monitored (tail -f). True if refused.
+    fn refuse_following(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.active_buffer().is_some_and(|buffer| buffer.following) {
+            return false;
+        }
+        if std::env::var_os("NANOSUB_SELFTEST").is_none() {
+            show_error(window, "This tab is being monitored (tail -f)", "It is read-only while monitored. Run File: Toggle Monitoring (tail -f) again to edit it.", cx);
+        }
+        true
+    }
+
+    /// Notepad++'s Monitoring (tail -f) for the active tab: makes it read-only, reloads it
+    /// whenever its file changes (on the two-second check) and puts the cursor at the end so
+    /// new lines stay in view. Run again to stop. Refused for a tab with unsaved changes, one
+    /// without a file, and a large-file viewer tab.
+    fn toggle_monitoring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.active_index() else {
+            return;
+        };
+        let buffer = &self.buffers[index];
+        if buffer.following {
+            self.buffers[index].following = false;
+            let editor = self.buffers[index].editor.clone();
+            // Read-only goes with `following` (see the editor element in `group_editor`).
+            editor.update(cx, |editor, cx| editor.set_scroll_beyond_last_line(None, window, cx));
+            cx.notify();
+            return;
+        }
+        let refusal = if buffer.huge.is_some() {
+            Some("The large-file viewer already shows changes to the file as they happen.")
+        } else if buffer.path.is_none() {
+            Some("Save the tab to a file first.")
+        } else if buffer.dirty {
+            Some("Save or discard the unsaved changes first; monitoring reloads the file from disk.")
+        } else {
+            None
+        };
+        if let Some(detail) = refusal {
+            show_error(window, "Cannot monitor this tab", detail, cx);
+            return;
+        }
+        self.buffers[index].following = true;
+        // Read the file now, even if it has not changed, and jump to its end.
+        self.buffers[index].stamp = None;
+        let editor = self.buffers[index].editor.clone();
+        editor.update(cx, |editor, cx| {
+            // The last line rests on the bottom edge instead of mid-window.
+            editor.set_scroll_beyond_last_line(Some(0), window, cx);
+            follow_end(editor, cx);
+        });
+        self.check_external_changes(window, cx);
+        cx.notify();
     }
 
     fn active_is_huge(&self) -> bool {
@@ -3755,10 +3827,11 @@ impl Nanosub {
             PaletteCommand::ToggleDistractionFree => self.toggle_distraction_free(&ToggleDistractionFree, window, cx),
             PaletteCommand::GotoSymbol => self.goto_symbol(&GotoSymbol, window, cx),
             PaletteCommand::ToggleComment => self.run_text_command(textops::toggle_line_comment, window, cx),
+            PaletteCommand::ToggleMonitoring => self.toggle_monitoring(window, cx),
             PaletteCommand::ColumnEditor => {
                 if self.active_is_huge() {
                     self.refuse_read_only("Column Editor", window, cx);
-                } else {
+                } else if !self.refuse_following(window, cx) {
                     self.open_palette(PaletteMode::Column, window, cx);
                 }
             }
@@ -3975,14 +4048,15 @@ impl Nanosub {
     }
 
     /// The editor tabs' current text for Find and Replace in Open Files, in tab-bar order
-    /// (group by group). Viewer tabs are left out: their text is not in memory. A file tab is
+    /// (group by group). Viewer tabs are left out: their text is not in memory; so are tabs
+    /// being monitored (tail -f) when replacing, as they are read-only. A file tab is
     /// labelled by its path inside a project folder, or its name.
-    fn open_texts(&self, cx: &App) -> Vec<OpenText> {
+    fn open_texts(&self, replacing: bool, cx: &App) -> Vec<OpenText> {
         let folders = self.project_folders();
         let ids = self.groups.groups().iter().flat_map(|group| group.tabs.clone());
         ids.filter_map(|id| self.index_of(id))
             .map(|index| &self.buffers[index])
-            .filter(|buffer| buffer.huge.is_none())
+            .filter(|buffer| buffer.huge.is_none() && !(replacing && buffer.following))
             .map(|buffer| {
                 let label = match &buffer.path {
                     Some(path) => folders
@@ -4002,7 +4076,7 @@ impl Nanosub {
     fn apply_replace_open(&mut self, plan: &[(u64, String)], window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = 0;
         for (id, text) in plan {
-            let Some(index) = self.index_of(*id).filter(|index| self.buffers[*index].huge.is_none()) else {
+            let Some(index) = self.index_of(*id).filter(|index| self.buffers[*index].huge.is_none() && !self.buffers[*index].following) else {
                 continue;
             };
             let editor = self.buffers[index].editor.clone();
@@ -4061,6 +4135,9 @@ impl Nanosub {
             self.refuse_read_only("Convert Line Endings", window, cx);
             return;
         }
+        if self.refuse_following(window, cx) {
+            return;
+        }
         let Some(buffer) = self.active_index().map(|index| &mut self.buffers[index]) else {
             return;
         };
@@ -4080,6 +4157,9 @@ impl Nanosub {
     fn convert_indentation_command(&mut self, to_tabs: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_is_huge() {
             self.refuse_read_only("Convert Indentation", window, cx);
+            return;
+        }
+        if self.refuse_following(window, cx) {
             return;
         }
         let Some(buffer) = self.active_index().map(|index| &mut self.buffers[index]) else {
@@ -4164,9 +4244,14 @@ impl Nanosub {
             buffer.encoding = encoding;
             buffer.line_ending = line_ending_label(&text);
             let reloaded = text.clone();
+            let following = buffer.following;
             editor.update(cx, |editor, cx| {
                 editor.set_value(text, window, cx);
-                editor.set_cursor_position(cursor, window, cx);
+                if following {
+                    follow_end(editor, cx);
+                } else {
+                    editor.set_cursor_position(cursor, window, cx);
+                }
             });
             self.set_base_text(index, &reloaded, window, cx);
             changed = true;
@@ -4745,6 +4830,9 @@ impl Nanosub {
             self.refuse_read_only("This command", window, cx);
             return;
         }
+        if self.refuse_following(window, cx) {
+            return;
+        }
         let Some(buffer) = self.active_buffer() else {
             return;
         };
@@ -5111,7 +5199,7 @@ impl Nanosub {
             }
             _ => (0, 0),
         };
-        let tabs = if matches!(mode, PaletteMode::SearchOpen | PaletteMode::ReplaceOpen) { self.open_texts(cx) } else { Vec::new() };
+        let tabs = if matches!(mode, PaletteMode::SearchOpen | PaletteMode::ReplaceOpen) { self.open_texts(mode == PaletteMode::ReplaceOpen, cx) } else { Vec::new() };
         let mut palette = Palette {
             mode,
             query: String::new(),
@@ -7218,7 +7306,8 @@ impl Nanosub {
         if let Some(view) = &buffer.huge {
             return Some(div().size_full().child(view.clone()).into_any_element());
         }
-        let mut editor = Editor::new(&buffer.editor).h(relative(1.0)).bordered(false);
+        // The element sets the state's read-only flag on every render, so it is given here.
+        let mut editor = Editor::new(&buffer.editor).h(relative(1.0)).bordered(false).readonly(buffer.following);
         if let Some(size) = buffer.settings.font_size {
             editor = editor.text_size(px(size));
         }
@@ -8054,6 +8143,7 @@ impl Render for Nanosub {
                 Some(branch) => format!("{left}    {branch}"),
                 None => left,
             };
+            let left = if buffer.following { format!("{left}    Monitoring (tail -f), read-only") } else { left };
             let left = match self.vi_states.get(&buffer.id).filter(|_| self.vi_enabled) {
                 Some(vi) => format!("{}    {left}", vi.engine.status()),
                 None => left,
@@ -8374,6 +8464,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::goto_symbol))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.run_palette_command(PaletteCommand::ToggleComment, window, cx)))
             .on_action(cx.listener(|this, _: &ColumnEditor, window, cx| this.run_palette_command(PaletteCommand::ColumnEditor, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleMonitoring, window, cx| this.run_palette_command(PaletteCommand::ToggleMonitoring, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| this.run_palette_command(PaletteCommand::ToggleBlockComment, window, cx)))
             .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| this.run_palette_command(PaletteCommand::DuplicateLine, window, cx)))
             .on_action(cx.listener(|this, _: &DeleteLine, window, cx| this.run_palette_command(PaletteCommand::DeleteLine, window, cx)))

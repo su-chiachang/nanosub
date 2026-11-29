@@ -1735,6 +1735,8 @@ struct Settings {
     ensure_newline_at_eof_on_save: bool,
     hot_exit: bool,
     sidebar_on_right: bool,
+    /// New tabs go right after the active one (Sublime's default) rather than at the end.
+    open_tabs_after_current: bool,
     default_line_ending: &'static str,
     detect_indentation: bool,
     mini_diff: bool,
@@ -1764,6 +1766,7 @@ impl Default for Settings {
             ensure_newline_at_eof_on_save: false,
             hot_exit: true,
             sidebar_on_right: false,
+            open_tabs_after_current: true,
             default_line_ending: "LF",
             detect_indentation: true,
             mini_diff: true,
@@ -1824,7 +1827,7 @@ fn step_font_size(current: f32, step: f32) -> f32 {
     (current.round() + step).clamp(6.0, 72.0)
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"open_tabs_after_current\": true,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -1998,6 +2001,7 @@ impl Settings {
             for (key, field) in [
                 ("hot_exit", &mut settings.hot_exit),
                 ("sidebar_on_right", &mut settings.sidebar_on_right),
+                ("open_tabs_after_current", &mut settings.open_tabs_after_current),
                 ("vi_mode", &mut settings.vi_mode),
                 ("minimap", &mut settings.minimap),
             ] {
@@ -2687,7 +2691,7 @@ impl Nanosub {
         if index >= self.buffers.len() {
             return;
         }
-        self.groups.activate(self.buffers[index].id);
+        self.groups.activate_placed(self.buffers[index].id, self.settings.open_tabs_after_current);
         self.branch = self.buffers[index].path.as_deref().and_then(git_branch);
         if let Some(path) = self.buffers[index].path.clone() {
             self.recent_paths.retain(|recent| *recent != path);
@@ -5757,7 +5761,11 @@ impl Nanosub {
                     this.close_tab(&CloseTab, window, cx);
                     check("closing its only tab closes group 3", this.groups.layout() == layout::Layout::Columns(2) && this.groups.focused() == 1, this);
                     this.reopen_closed_tab(&ReopenClosedTab, window, cx);
-                    check("reopen closed tab opens it in the focused group", this.group_titles()[1].last() == Some(&e) && this.groups.focused() == 1, this);
+                    // With `open_tabs_after_current` (the default) it goes right after the active tab
+                    // ("untitled 2"), otherwise at the end.
+                    let titles = this.group_titles()[1].clone();
+                    let placed = if this.settings.open_tabs_after_current { titles.get(1) } else { titles.last() };
+                    check("reopen closed tab opens it in the focused group, placed by open_tabs_after_current", placed == Some(&e) && this.groups.focused() == 1, this);
                 }));
             }
             {
@@ -8645,6 +8653,20 @@ mod tests {
         settings.overlay(&serde_json::json!({"vi_mode": true}), false);
         assert!(settings.vi_mode);
         assert!(COMMANDS.iter().any(|(title, keys, _)| *title == "Preferences: Toggle Vi Mode" && keys.is_empty()), "a palette command with no key");
+    }
+
+    #[core::prelude::v1::test]
+    fn tabs_open_after_the_current_one_unless_the_user_settings_say_otherwise() {
+        assert!(Settings::default().open_tabs_after_current);
+        let defaults: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS_JSON).unwrap();
+        assert_eq!(defaults["open_tabs_after_current"], serde_json::Value::Bool(true), "the default settings file lists it, on");
+        let mut settings = Settings::default();
+        settings.overlay(&serde_json::json!({"open_tabs_after_current": false}), true);
+        assert!(settings.open_tabs_after_current, "a project cannot change a window setting");
+        settings.overlay(&serde_json::json!({"open_tabs_after_current": 0}), false);
+        assert!(settings.open_tabs_after_current, "a wrong type is ignored");
+        settings.overlay(&serde_json::json!({"open_tabs_after_current": false}), false);
+        assert!(!settings.open_tabs_after_current);
     }
 
     #[core::prelude::v1::test]

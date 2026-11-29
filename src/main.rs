@@ -127,7 +127,11 @@ actions!(
         PromptUp,
         PromptDown,
         PromptCancel,
-        Quit
+        Quit,
+        AboutNanosub,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps
     ]
 );
 
@@ -5669,6 +5673,12 @@ impl Nanosub {
         });
     }
 
+    /// The app menu's About nanosub: the version, since gpui has no standard About panel.
+    fn about(&mut self, _: &AboutNanosub, window: &mut Window, cx: &mut Context<Self>) {
+        let message = format!("nanosub {}", env!("CARGO_PKG_VERSION"));
+        drop(window.prompt(PromptLevel::Info, &message, Some("A small Sublime Text-like editor built on gpui-kit."), &["OK"], cx));
+    }
+
     fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         if self.ready_to_exit(window, cx) {
             cx.quit();
@@ -8714,6 +8724,7 @@ impl Render for Nanosub {
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::open_in_editor_anyway))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::about))
             .children(tab_bar.filter(|_| !distraction_free))
             .child(
                 div()
@@ -8979,6 +8990,25 @@ fn request_arg(request: &OpenRequest) -> std::ffi::OsString {
     argument
 }
 
+/// The macOS app menu. The key equivalents shown come from the key bindings of the same
+/// actions, and the menu reaches them even when the input source (Zhuyin, for one) keeps
+/// `cmd-,` from arriving as a key press. Quit goes through the window, so the session is saved.
+fn app_menus() -> Vec<Menu> {
+    vec![Menu::new("nanosub").items([
+        MenuItem::action("About nanosub", AboutNanosub),
+        MenuItem::separator(),
+        MenuItem::action("Settings\u{2026}", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide nanosub", HideApp),
+        MenuItem::action("Hide Others", HideOtherApps),
+        MenuItem::action("Show All", ShowAllApps),
+        MenuItem::separator(),
+        MenuItem::action("Quit nanosub", Quit),
+    ])]
+}
+
 fn main() {
     PROCESS_START.get_or_init(Instant::now);
     let cli = std::env::args_os().next().is_some_and(|arg0| is_cli_name(&arg0));
@@ -9111,8 +9141,14 @@ fn main() {
             KeyBinding::new("ctrl-.", NextChange, None),
             KeyBinding::new("ctrl-,", PreviousChange, None),
             KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-h", HideApp, None),
+            KeyBinding::new("cmd-alt-h", HideOtherApps, None),
             KeyBinding::new("tab", ExpandSnippet, Some("Input")),
         ]);
+        cx.on_action(|_: &HideApp, cx| cx.hide());
+        cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+        cx.set_menus(app_menus());
         cx.bind_keys(group_key_bindings());
         cx.bind_keys(user_key_bindings());
         cx.bind_keys(huge::key_bindings());

@@ -177,13 +177,14 @@ pub fn parse_manifest(text: &str, dir: &Path) -> Result<(Manifest, Vec<String>),
     Ok((Manifest { name, dir: dir.to_path_buf(), argv, commands, events, timeout }, warnings))
 }
 
-/// The plugins folder: `NANOSUB_PLUGINS_DIR`, else the user's Application Support folder.
+/// The plugins folder: `NANOSUB_PLUGINS_DIR`, else `plugins` in the app folder (see
+/// `platform::app_dir_for`).
 /// Never anything inside an opened project.
 pub fn plugins_dir(override_dir: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     if let Some(dir) = override_dir {
         return Some(PathBuf::from(dir));
     }
-    Some(PathBuf::from(home?).join("Library/Application Support/nanosub/plugins"))
+    Some(crate::platform::app_dir_for(Path::new(&home?), std::env::var_os("XDG_CONFIG_HOME")).join("plugins"))
 }
 
 /// Every `<root>/<folder>/plugin.json`, in folder-name order. A missing root means no plugins.
@@ -1087,7 +1088,9 @@ mod tests {
     #[core::prelude::v1::test]
     fn the_plugins_folder_is_the_override_or_application_support() {
         assert_eq!(plugins_dir(Some("/x/p".into()), Some("/Users/u".into())), Some(PathBuf::from("/x/p")));
-        assert_eq!(plugins_dir(None, Some("/Users/u".into())), Some(PathBuf::from("/Users/u/Library/Application Support/nanosub/plugins")));
+        if cfg!(target_os = "macos") {
+            assert_eq!(plugins_dir(None, Some("/Users/u".into())), Some(PathBuf::from("/Users/u/Library/Application Support/nanosub/plugins")));
+        }
         assert_eq!(plugins_dir(None, None), None);
     }
 

@@ -71,6 +71,8 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Never (for this prototype):** an in-process Python plugin host and Sublime's Python API (a small out-of-process plugin protocol was built instead, see the README's Plugins section), Sublime Merge links, tab drag reorder unless gpui-kit adds it.
 
+**Platforms (not in Sublime's list).** Done: CI on macOS and Ubuntu, and a Linux build (app folder, Reveal, Trash; builds and passes the tests in CI, never run on a desktop). Next: a Linux keymap (Ctrl where macOS has Cmd, without clashing with the existing `ctrl-` bindings), then Windows (named pipe or localhost socket instead of the Unix socket, Job Objects instead of process groups, positioned reads in the viewer, Explorer and the Recycle Bin, `%APPDATA%`), then a release workflow that attaches the three builds to a GitHub release on a tag.
+
 ## Performance and measurement plan
 
 After each phase: rerun the startup, memory and scroll benchmarks and the ten-fixture save fidelity check, and record them in the README. The 4200 post highlights multi-cursor editing with very large cursor counts, so before adding more multi-cursor features, time gpui-kit's cursor handling with a few thousand cursors. Sublime numbers in the README's first table have not been re-measured.

@@ -1,5 +1,5 @@
-# Builds and tests nanosub on every push and pull request. macOS only for now; Linux and
-# Windows join the matrix once their platform code is in (see ROADMAP.md).
+# Builds and tests nanosub on every push and pull request, on macOS and Linux. Windows joins
+# the matrix once its platform code is in (see ROADMAP.md).
 name: CI
 
 on:
@@ -21,12 +21,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest]
+        os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # rust-toolchain.toml pins the version; rustup installs it on first use.
+      # gpui's Linux backend: fonts, Wayland and X11 keyboards (Vulkan is loaded at run time).
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan-dev
+
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
@@ -49,4 +57,15 @@ jobs:
         with:
           name: nanosub-macos
           path: nanosub-macos.zip
+          retention-days: 14
+
+      - name: Package the binary
+        if: runner.os == 'Linux'
+        run: tar -czf nanosub-linux-x86_64.tar.gz -C target/release nanosub
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: nanosub-linux-x86_64
+          path: nanosub-linux-x86_64.tar.gz
           retention-days: 14

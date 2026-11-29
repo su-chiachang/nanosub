@@ -18,6 +18,7 @@ mod column_selftest;
 mod textops;
 mod bookmarks;
 mod occurrences;
+mod platform;
 use sidebar::Sidebar;
 
 use std::cell::{Cell, RefCell};
@@ -788,8 +789,7 @@ fn snippets_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SNIPPETS_FILE") {
         return Some(PathBuf::from(path));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/nanosub/snippets.json"))
+    Some(platform::app_dir()?.join("snippets.json"))
 }
 
 const DEFAULT_SNIPPETS_JSON: &str = "[\n  {\"trigger\": \"todo\", \"content\": \"// TODO: ${1:what}$0\"}\n]\n";
@@ -2034,16 +2034,14 @@ fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
         return Some(PathBuf::from(path));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/nanosub/settings.json"))
+    Some(platform::app_dir()?.join("settings.json"))
 }
 
 fn keymap_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_KEYMAP_FILE") {
         return Some(PathBuf::from(path));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/nanosub/keymap.json"))
+    Some(platform::app_dir()?.join("keymap.json"))
 }
 
 /// The plugins found at start, and what was wrong with the others.
@@ -2301,8 +2299,7 @@ fn session_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SESSION_FILE") {
         return Some(PathBuf::from(path));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/nanosub/session.json"))
+    Some(platform::app_dir()?.join("session.json"))
 }
 
 /// Removes spaces and tabs at the end of every line, keeping each line's own ending.
@@ -3616,7 +3613,7 @@ impl Nanosub {
         match command {
             FileCommand::Rename => self.start_file_op(sidebar::FileOp::Rename(path), window, cx),
             FileCommand::RevealInFinder => {
-                std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn().map(drop).ok();
+                platform::reveal(&path);
             }
             FileCommand::CopyPath => cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string())),
             FileCommand::CopyRelativePath => {
@@ -8953,7 +8950,7 @@ fn parse_path_arg(argument: &str) -> OpenRequest {
 fn socket_path() -> Option<PathBuf> {
     let preferred = match std::env::var_os("NANOSUB_SOCKET") {
         Some(path) => PathBuf::from(path),
-        None => PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/nanosub/nanosub.sock"),
+        None => platform::app_dir()?.join("nanosub.sock"),
     };
     if preferred.as_os_str().len() <= 100 {
         return Some(preferred);

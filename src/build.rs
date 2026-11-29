@@ -178,11 +178,16 @@ pub struct Running {
 }
 
 impl Running {
-    /// Stops the command (its direct process; a program it started may live on).
+    /// Stops the command and every program it started: the command runs in its own process
+    /// group, and the whole group is killed. Killing only the shell would leave a program it
+    /// started holding the output pipes, and the build would not end until that program did.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(child) = self.child.lock().ok().as_mut().and_then(|guard| guard.as_mut()) {
-            let _ = child.kill();
+            // SAFETY: killpg only sends a signal; the group id is the child's pid (see spawn).
+            if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
+                let _ = child.kill();
+            }
         }
     }
 }
@@ -216,6 +221,8 @@ pub fn spawn(command: &[String], shell: bool, dir: &Path) -> Running {
         process
     };
     process.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its own process group, so that cancel reaches the programs it starts.
+    std::os::unix::process::CommandExt::process_group(&mut process, 0);
     let started = Instant::now();
     match process.spawn() {
         Err(error) => {
@@ -374,8 +381,12 @@ mod tests {
         assert!(lines[0].starts_with("Could not run"), "{lines:?}");
         assert_eq!(done, "[Could not start]");
 
-        let running = spawn(&["echo started; sleep 30".to_owned()], true, Path::new("/tmp"));
+        // The trailing echo keeps the shell from replacing itself with sleep, so sleep is a
+        // program the shell started, which cancel must stop too.
+        let running = spawn(&["echo started; sleep 30; echo after".to_owned()], true, Path::new("/tmp"));
         assert_eq!(running.events.recv_timeout(Duration::from_secs(10)).unwrap(), Event::Line("started".to_owned()));
+        // Gives the shell time to start sleep: cancelling before that would not show the bug.
+        std::thread::sleep(Duration::from_millis(300));
         let asked = Instant::now();
         running.cancel();
         let (_, done) = collect(&running);

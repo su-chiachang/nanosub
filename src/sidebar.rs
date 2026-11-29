@@ -246,15 +246,12 @@ pub(super) fn rename_path(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::rename(from, to).map_err(|error| error.to_string())
 }
 
-/// Moves to the Trash with macOS's `trash` command (macOS 15 and later), so Finder's Put
-/// Back can restore it.
+/// Moves to the Trash (see `platform::trash_command`).
 pub(super) fn move_to_trash(path: &Path) -> Result<(), String> {
     // `trash` takes no `--`; an absolute path cannot be read as an option.
     let path = &canonical(path);
-    let output = std::process::Command::new("/usr/bin/trash")
-        .arg(path)
-        .output()
-        .map_err(|error| format!("Could not run /usr/bin/trash (needs macOS 15 or later): {error}"))?;
+    let (mut command, name) = crate::platform::trash_command(path);
+    let output = command.output().map_err(|error| format!("Could not run {name}: {error}"))?;
     if output.status.success() && path.symlink_metadata().is_err() {
         Ok(())
     } else {
@@ -376,7 +373,7 @@ impl Nanosub {
                 .item(item("Reveal in Finder", {
                     let path = path.clone();
                     Rc::new(move |_, _, _| {
-                        std::process::Command::new("/usr/bin/open").arg("-R").arg(&path).spawn().map(drop).ok();
+                        crate::platform::reveal(&path);
                     })
                 }))
                 .item(item("Copy Path", {

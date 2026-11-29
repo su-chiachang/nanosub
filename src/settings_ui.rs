@@ -109,6 +109,19 @@ impl Nanosub {
             .description("cmd-= and cmd-- step it; reset goes back to the theme's size.")
         };
 
+        let rulers = {
+            let (read, write) = (read.clone(), write.clone());
+            SettingItem::new(
+                "Rulers",
+                SettingField::input(
+                    move |cx| read(cx).rulers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ").into(),
+                    move |text: SharedString, cx| write("rulers", serde_json::json!(rulers_from_text(&text)), cx),
+                )
+                .default_value(SharedString::default()),
+            )
+            .description("Columns for vertical lines, such as 80, 120. Empty for none.")
+        };
+
         let pages = vec![
             SettingPage::new("Appearance").default_open(true).groups([
                 SettingGroup::new().title("Theme").items([
@@ -122,6 +135,8 @@ impl Nanosub {
                     switch("Minimap", "minimap", |s| s.minimap, false, "View: Toggle Minimap changes it for this session only."),
                     switch("Sidebar on the right", "sidebar_on_right", |s| s.sidebar_on_right, false, ""),
                     switch("Open tabs after the current one", "open_tabs_after_current", |s| s.open_tabs_after_current, true, "Off puts new tabs at the end of the tab bar."),
+                    switch("Highlight the current line", "highlight_line", |s| s.highlight_line, true, ""),
+                    rulers,
                 ]),
             ]),
             SettingPage::new("Editing").default_open(true).groups([

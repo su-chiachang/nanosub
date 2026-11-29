@@ -1879,6 +1879,24 @@ fn git_statuses(root: &Path) -> Option<std::collections::HashMap<PathBuf, GitSta
     Some(parse_porcelain(&output.stdout, prefix.trim()))
 }
 
+/// The columns of a `rulers` setting: whole numbers from 1 to 1000, in order, once each.
+fn parse_rulers(values: &[serde_json::Value]) -> Vec<usize> {
+    let mut rulers: Vec<usize> = values.iter().filter_map(|value| value.as_u64()).filter(|column| (1..=1000).contains(column)).map(|column| column as usize).collect();
+    rulers.sort_unstable();
+    rulers.dedup();
+    rulers
+}
+
+/// `rulers` as typed on the settings screen: "80, 120" (commas or spaces).
+fn rulers_from_text(text: &str) -> Vec<usize> {
+    let values: Vec<serde_json::Value> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|part| part.trim().parse::<u64>().ok())
+        .map(serde_json::Value::from)
+        .collect();
+    parse_rulers(&values)
+}
+
 /// User settings from `settings.json` next to the session file. Unknown keys and values of the
 /// wrong type are ignored, so a half-edited file never stops the editor from starting.
 #[derive(Clone)]
@@ -1909,6 +1927,11 @@ struct Settings {
     vi_mode: bool,
     /// The minimap strip at the right of each editor pane (see `minimap.rs`); off by default.
     minimap: bool,
+    /// Sublime's `highlight_line`: a background on the cursor's line. On by default here, as
+    /// in Notepad++ (Sublime's default is off).
+    highlight_line: bool,
+    /// Sublime's `rulers`: vertical lines at these columns.
+    rulers: Vec<usize>,
 }
 
 impl Default for Settings {
@@ -1936,6 +1959,8 @@ impl Default for Settings {
             large_file_threshold_mb: 16,
             vi_mode: false,
             minimap: false,
+            highlight_line: true,
+            rulers: Vec::new(),
         }
     }
 }
@@ -1987,7 +2012,7 @@ fn step_font_size(current: f32, step: f32) -> f32 {
     (current.round() + step).clamp(6.0, 72.0)
 }
 
-const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"open_tabs_after_current\": true,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false\n}\n";
+const DEFAULT_SETTINGS_JSON: &str = "{\n  \"font_size\": null,\n  \"font_family\": null,\n  \"tab_size\": 4,\n  \"translate_tabs_to_spaces\": true,\n  \"word_wrap\": false,\n  \"line_numbers\": true,\n  \"show_whitespace\": false,\n  \"theme\": \"light\",\n  \"trim_trailing_white_space_on_save\": false,\n  \"ensure_newline_at_eof_on_save\": false,\n  \"hot_exit\": true,\n  \"sidebar_on_right\": false,\n  \"open_tabs_after_current\": true,\n  \"detect_indentation\": true,\n  \"mini_diff\": true,\n  \"auto_complete\": true,\n  \"parallel_parse\": true,\n  \"theme_file\": null,\n  \"default_line_ending\": \"lf\",\n  \"large_file_threshold_mb\": 16,\n  \"vi_mode\": false,\n  \"minimap\": false,\n  \"highlight_line\": true,\n  \"rulers\": []\n}\n";
 
 fn settings_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("NANOSUB_SETTINGS_FILE") {
@@ -2146,6 +2171,9 @@ impl Settings {
                 None => PathBuf::from(path),
             });
         }
+        if let Some(rulers) = value["rulers"].as_array() {
+            settings.rulers = parse_rulers(rulers);
+        }
         match value["default_line_ending"].as_str() {
             Some("crlf") => settings.default_line_ending = "CRLF",
             Some("lf") => settings.default_line_ending = "LF",
@@ -2164,6 +2192,7 @@ impl Settings {
                 ("open_tabs_after_current", &mut settings.open_tabs_after_current),
                 ("vi_mode", &mut settings.vi_mode),
                 ("minimap", &mut settings.minimap),
+                ("highlight_line", &mut settings.highlight_line),
             ] {
                 if let Some(flag) = value[key].as_bool() {
                     *field = flag;
@@ -2208,6 +2237,17 @@ impl Settings {
             _ => ThemeMode::Light,
         };
         Theme::change(mode, Some(window), cx);
+        // The cursor line's background comes from the theme (`editor.active_line.background`);
+        // the built-in light and dark themes have none, so one is made from the foreground.
+        let theme = Theme::global_mut(cx);
+        let mut highlight = (*theme.highlight_theme).clone();
+        highlight.style.editor_active_line = match (self.highlight_line, highlight.style.editor_active_line) {
+            (false, _) => None,
+            (true, Some(color)) => Some(color),
+            (true, None) => Some(theme.foreground.opacity(if theme.mode.is_dark() { 0.07 } else { 0.05 })),
+        };
+        theme.highlight_theme = Arc::new(highlight);
+        window.refresh();
     }
 
     fn apply(
@@ -7522,7 +7562,8 @@ impl Nanosub {
             editor = editor.font_family(family.clone());
         }
         let Some(vi) = self.vi_states.get(&buffer.id).filter(|_| self.vi_enabled) else {
-            return Some(self.with_minimap(buffer, editor.into_any_element(), cx));
+            let element = self.with_rulers(buffer, editor.into_any_element(), cx);
+            return Some(self.with_minimap(buffer, element, cx));
         };
         // Vi mode: after the editor has registered its input handler, an element painted after
         // it registers the vi wrapper, which then wins (gpui keeps the last one registered for
@@ -7545,7 +7586,50 @@ impl Nanosub {
         .absolute()
         .size_full();
         let element = div().relative().size_full().child(editor).child(wrapper).into_any_element();
+        let element = self.with_rulers(buffer, element, cx);
         Some(self.with_minimap(buffer, element, cx))
+    }
+
+    /// Draws the `rulers` columns over the editor of tab `buffer`: a one-pixel line at each
+    /// column, measured with the editor's font from where its text starts, following the
+    /// horizontal scroll. Painted after the editor reads its layout, so it is never a frame behind.
+    fn with_rulers(&self, buffer: &Buffer, element: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let rulers = buffer.settings.rulers.clone();
+        if rulers.is_empty() {
+            return element;
+        }
+        let state = buffer.editor.clone();
+        let theme = cx.theme();
+        let family = buffer.settings.font_family.clone().map(SharedString::from).unwrap_or_else(|| theme.mono_font_family.clone());
+        let font_size = buffer.settings.font_size.unwrap_or(theme.mono_font_size.as_f32());
+        let color = theme.foreground.opacity(0.15);
+        let overlay = canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let state = state.read(cx);
+                let (Some(bounds), Some(offset)) = (state.text_bounds(), state.text_origin_offset()) else {
+                    return;
+                };
+                let text_system = window.text_system();
+                let font_id = text_system.resolve_font(&font(family.clone()));
+                let Ok(advance) = text_system.advance(font_id, px(font_size), 'm') else {
+                    return;
+                };
+                // The text bounds move with the horizontal scroll; the visible area does not.
+                let origin = bounds.origin.x + offset;
+                let visible = bounds.origin.x - state.scroll_offset().x;
+                for column in &rulers {
+                    let x = origin + advance.width * (*column as f32);
+                    if x < visible + offset || x >= visible + bounds.size.width {
+                        continue;
+                    }
+                    window.paint_quad(fill(Bounds::new(point(x, bounds.origin.y), size(px(1.0), bounds.size.height)), color));
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        div().relative().size_full().child(element).child(overlay).into_any_element()
     }
 }
 
@@ -9250,6 +9334,22 @@ mod tests {
         assert!(settings.open_tabs_after_current, "a wrong type is ignored");
         settings.overlay(&serde_json::json!({"open_tabs_after_current": false}), false);
         assert!(!settings.open_tabs_after_current);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_current_line_is_highlighted_and_rulers_come_from_the_settings() {
+        let defaults: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS_JSON).unwrap();
+        assert_eq!(defaults["highlight_line"], serde_json::Value::Bool(true));
+        assert_eq!(defaults["rulers"], serde_json::json!([]));
+        let mut settings = Settings::default();
+        assert!(settings.highlight_line && settings.rulers.is_empty());
+        settings.overlay(&serde_json::json!({"highlight_line": false, "rulers": [120, 80, 0, 80, "x", 5000]}), true);
+        assert!(settings.highlight_line, "a project cannot change the theme's line highlight");
+        assert_eq!(settings.rulers, vec![80, 120], "in order, once each, out-of-range and wrong types dropped; a project may set them");
+        settings.overlay(&serde_json::json!({"highlight_line": false, "rulers": []}), false);
+        assert!(!settings.highlight_line && settings.rulers.is_empty());
+        assert_eq!(rulers_from_text(" 100,80  72 , x"), vec![72, 80, 100]);
+        assert!(rulers_from_text("").is_empty());
     }
 
     #[core::prelude::v1::test]

@@ -61,6 +61,8 @@ actions!(
         ExpandSnippet,
         FindInLargeFile,
         ReplaceInProject,
+        FindInOpenFiles,
+        ReplaceInOpenFiles,
         ReopenClosedTab,
         ConvertLineEndingsLf,
         ConvertLineEndingsCrlf,
@@ -477,6 +479,14 @@ impl Buffer {
         }
     }
 
+    /// The tab's name without its markers: the file name, or "untitled N".
+    fn title_name(&self) -> String {
+        match &self.path {
+            Some(path) => path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()),
+            None => format!("untitled {}", self.untitled_number),
+        }
+    }
+
     fn title(&self) -> String {
         let name = match &self.path {
             Some(path) => path
@@ -765,6 +775,10 @@ enum PaletteMode {
     Recent,
     /// The Column Editor's input: text or a number sequence for each selected line.
     Column,
+    /// Find in Open Files: the tabs' text, saved or not.
+    SearchOpen,
+    /// Replace in Open Files.
+    ReplaceOpen,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -803,6 +817,8 @@ enum PaletteCommand {
     OpenSnippets,
     FindInLargeFile,
     ReplaceInProject,
+    FindInOpenFiles,
+    ReplaceInOpenFiles,
     ReopenClosedTab,
     ConvertLineEndingsLf,
     ConvertLineEndingsCrlf,
@@ -950,6 +966,8 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Selection: Split into Lines", "cmd-shift-l", PaletteCommand::SplitSelectionIntoLines),
     ("Find: In Project...", "cmd-shift-f", PaletteCommand::FindInProject),
     ("Find: Replace in Project...", "cmd-shift-h", PaletteCommand::ReplaceInProject),
+    ("Find: Find in Open Files", "", PaletteCommand::FindInOpenFiles),
+    ("Find: Replace in Open Files", "", PaletteCommand::ReplaceInOpenFiles),
     ("File: Reopen Closed Tab", "cmd-shift-t", PaletteCommand::ReopenClosedTab),
     ("Edit: Convert Line Endings to LF", "", PaletteCommand::ConvertLineEndingsLf),
     ("Edit: Convert Line Endings to CRLF", "", PaletteCommand::ConvertLineEndingsCrlf),
@@ -1035,6 +1053,8 @@ fn group_key_bindings() -> Vec<KeyBinding> {
 
 enum PaletteTarget {
     File(PathBuf, Option<u32>),
+    /// This line (1-based) of the tab with this id.
+    Tab(u64, u32),
     Message,
     ApplyReplace,
     /// Runs the Column Editor with the palette's text.
@@ -1068,6 +1088,10 @@ struct Palette {
     plan: Vec<(PathBuf, String)>,
     /// For the Column Editor: how many lines it would change, and at which column.
     column: (usize, usize),
+    /// For Find and Replace in Open Files: the editor tabs' text when the palette opened.
+    tabs: Vec<OpenText>,
+    /// For Replace in Open Files: every tab whose text would change, with the new text.
+    tab_plan: Vec<(u64, String)>,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -1390,20 +1414,33 @@ fn listed_files(folders: &[PathBuf]) -> Vec<ListedFile> {
     listed
 }
 
+/// Adds a row for every line of `text` that `matcher` matches, labelled `label:line`, until
+/// `results` holds `MAX_SEARCH_RESULTS`. Returns false once it is full.
+fn search_lines(text: &str, matcher: &regex::Regex, label: &str, open: impl Fn(u32) -> PaletteTarget, results: &mut Vec<PaletteItem>) -> bool {
+    for (index, line) in text.lines().enumerate() {
+        if matcher.is_match(line) {
+            let snippet: String = line.trim().chars().take(70).collect();
+            results.push(PaletteItem { label: format!("{label}:{}", index + 1), hint: snippet, target: open(index as u32 + 1) });
+            if results.len() >= MAX_SEARCH_RESULTS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn cannot_search(message: String) -> Vec<PaletteItem> {
+    vec![PaletteItem { label: format!("Cannot search: {message}"), hint: String::new(), target: PaletteTarget::Message }]
+}
+
 fn search_project(files: &[ListedFile], query: &str) -> Vec<PaletteItem> {
     let matcher = match parse_find(query) {
         Ok((regex, _)) => regex,
-        Err(message) => {
-            return vec![PaletteItem {
-                label: format!("Cannot search: {message}"),
-                hint: String::new(),
-                target: PaletteTarget::Message,
-            }];
-        }
+        Err(message) => return cannot_search(message),
     };
     let mut results = Vec::new();
     let mut scanned = 0u64;
-    'files: for file in files {
+    for file in files {
         let path = file.path.clone();
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
@@ -1418,21 +1455,128 @@ fn search_project(files: &[ListedFile], query: &str) -> Vec<PaletteItem> {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        for (index, line) in text.lines().enumerate() {
-            if matcher.is_match(line) {
-                let snippet: String = line.trim().chars().take(70).collect();
-                results.push(PaletteItem {
-                    label: format!("{}:{}", file.label, index + 1),
-                    hint: snippet,
-                    target: PaletteTarget::File(path.clone(), Some(index as u32 + 1)),
-                });
-                if results.len() >= MAX_SEARCH_RESULTS {
-                    break 'files;
-                }
-            }
+        if !search_lines(&text, &matcher, &file.label, |line| PaletteTarget::File(path.clone(), Some(line)), &mut results) {
+            break;
         }
     }
     results
+}
+
+/// An open tab as Find in Open Files sees it: its id, its label in result rows and its
+/// current text (unsaved edits included).
+struct OpenText {
+    id: u64,
+    label: String,
+    text: String,
+}
+
+/// Notepad++'s Find All in All Opened Documents: the same search as Find in Project over the
+/// tabs' text as it is in the editor, saved or not, untitled tabs included.
+fn search_open(tabs: &[OpenText], query: &str) -> Vec<PaletteItem> {
+    let matcher = match parse_find(query) {
+        Ok((regex, _)) => regex,
+        Err(message) => return cannot_search(message),
+    };
+    let mut results = Vec::new();
+    for tab in tabs {
+        if !search_lines(&tab.text, &matcher, &tab.label, |line| PaletteTarget::Tab(tab.id, line), &mut results) {
+            break;
+        }
+    }
+    results
+}
+
+/// The offset in `new` at the same line and column (in bytes, kept inside the line and on a
+/// character boundary) as `offset` in `old`, so a cursor stays put when other lines change.
+fn same_place(old: &str, offset: usize, new: &str) -> usize {
+    let offset = offset.min(old.len());
+    let line = old[..offset].matches('\n').count();
+    let column = offset - old[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let start = new.match_indices('\n').nth(line.wrapping_sub(1)).map_or(if line == 0 { 0 } else { new.len() }, |(at, _)| at + 1);
+    let end = new[start..].find('\n').map_or(new.len(), |at| start + at);
+    let mut at = (start + column).min(end);
+    while !new.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// A parsed `find => replacement` query.
+struct Replacer {
+    regex: regex::Regex,
+    literal: bool,
+    replacement: String,
+}
+
+impl Replacer {
+    /// Parses the query, or gives the message row to show instead.
+    fn parse(query: &str) -> Result<Self, String> {
+        let Some((find, replacement)) = query.split_once(" => ") else {
+            return Err("Type: find => replacement  (find may start with re: case: word:)".to_owned());
+        };
+        if find.is_empty() {
+            return Err("Type what to find before ' => '".to_owned());
+        }
+        let (regex, is_regex) = parse_find(find).map_err(|error| format!("Cannot search: {error}"))?;
+        if regex.is_match("") {
+            return Err("The pattern matches empty text; make it more specific".to_owned());
+        }
+        Ok(Self { regex, literal: !is_regex, replacement: replacement.to_owned() })
+    }
+
+    fn replace_line(&self, line: &str) -> String {
+        if self.literal {
+            self.regex.replace_all(line, regex::NoExpand(&self.replacement)).into_owned()
+        } else {
+            self.regex.replace_all(line, self.replacement.as_str()).into_owned()
+        }
+    }
+
+    /// The text with every match replaced line by line (line endings kept as they are) and
+    /// how many matches there were; None when nothing matched. Adds a preview row per changed
+    /// line to `rows` while it holds fewer than `MAX_SEARCH_RESULTS`.
+    fn replace_text(&self, text: &str, label: &str, open: impl Fn(u32) -> PaletteTarget, rows: &mut Vec<PaletteItem>) -> Option<(String, usize)> {
+        let mut matches = 0usize;
+        let mut new_text = String::with_capacity(text.len());
+        for (index, raw) in text.split_inclusive('\n').enumerate() {
+            let (content, ending) = match raw.strip_suffix("\r\n") {
+                Some(content) => (content, "\r\n"),
+                None => match raw.strip_suffix('\n') {
+                    Some(content) => (content, "\n"),
+                    None => (raw, ""),
+                },
+            };
+            let count = self.regex.find_iter(content).count();
+            if count == 0 {
+                new_text.push_str(raw);
+                continue;
+            }
+            matches += count;
+            let replaced = self.replace_line(content);
+            if rows.len() < MAX_SEARCH_RESULTS {
+                let snippet: String = replaced.trim().chars().take(70).collect();
+                rows.push(PaletteItem { label: format!("{label}:{}", index + 1), hint: snippet, target: open(index as u32 + 1) });
+            }
+            new_text.push_str(&replaced);
+            new_text.push_str(ending);
+        }
+        (matches > 0).then_some((new_text, matches))
+    }
+}
+
+fn message_row(text: String) -> Vec<PaletteItem> {
+    vec![PaletteItem { label: text, hint: String::new(), target: PaletteTarget::Message }]
+}
+
+/// The summary row that applies a replace, followed by the preview rows.
+fn replace_rows(total: usize, places: usize, place: &str, hint: &str, rows: Vec<PaletteItem>) -> Vec<PaletteItem> {
+    let mut items = vec![PaletteItem {
+        label: format!("Replace {total} match(es) in {places} {place}  \u{2014} press Enter to apply"),
+        hint: hint.to_owned(),
+        target: PaletteTarget::ApplyReplace,
+    }];
+    items.extend(rows);
+    items
 }
 
 /// Builds the replace preview. The query is `find => replacement`; `find` may start with `re:`
@@ -1442,36 +1586,9 @@ fn plan_replace(
     files: &[ListedFile],
     query: &str,
 ) -> (Vec<PaletteItem>, Vec<(PathBuf, String)>) {
-    let message = |text: String| {
-        (
-            vec![PaletteItem {
-                label: text,
-                hint: String::new(),
-                target: PaletteTarget::Message,
-            }],
-            Vec::new(),
-        )
-    };
-    let Some((find, replacement)) = query.split_once(" => ") else {
-        return message("Type: find => replacement  (find may start with re: case: word:)".to_owned());
-    };
-    if find.is_empty() {
-        return message("Type what to find before ' => '".to_owned());
-    }
-    let (regex, is_regex) = match parse_find(find) {
-        Ok(parsed) => parsed,
-        Err(error) => return message(format!("Cannot search: {error}")),
-    };
-    let literal = !is_regex;
-    if regex.is_match("") {
-        return message("The pattern matches empty text; make it more specific".to_owned());
-    }
-    let replace_line = |line: &str| -> String {
-        if literal {
-            regex.replace_all(line, regex::NoExpand(replacement)).into_owned()
-        } else {
-            regex.replace_all(line, replacement).into_owned()
-        }
+    let replacer = match Replacer::parse(query) {
+        Ok(replacer) => replacer,
+        Err(message) => return (message_row(message), Vec::new()),
     };
     let mut rows = Vec::new();
     let mut plan = Vec::new();
@@ -1492,51 +1609,38 @@ fn plan_replace(
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let mut changed = false;
-        let mut new_text = String::with_capacity(text.len());
-        for (index, raw) in text.split_inclusive('\n').enumerate() {
-            let (content, ending) = match raw.strip_suffix("\r\n") {
-                Some(content) => (content, "\r\n"),
-                None => match raw.strip_suffix('\n') {
-                    Some(content) => (content, "\n"),
-                    None => (raw, ""),
-                },
-            };
-            let count = regex.find_iter(content).count();
-            if count == 0 {
-                new_text.push_str(raw);
-                continue;
-            }
-            changed = true;
-            total_matches += count;
-            let replaced = replace_line(content);
-            if rows.len() < MAX_SEARCH_RESULTS {
-                let snippet: String = replaced.trim().chars().take(70).collect();
-                rows.push(PaletteItem {
-                    label: format!("{}:{}", file.label, index + 1),
-                    hint: snippet,
-                    target: PaletteTarget::File(path.clone(), Some(index as u32 + 1)),
-                });
-            }
-            new_text.push_str(&replaced);
-            new_text.push_str(ending);
-        }
-        if changed {
+        if let Some((new_text, matches)) = replacer.replace_text(&text, &file.label, |line| PaletteTarget::File(path.clone(), Some(line)), &mut rows) {
+            total_matches += matches;
             plan.push((path, new_text));
         }
     }
     if plan.is_empty() {
-        return message("No matches".to_owned());
+        return (message_row("No matches".to_owned()), plan);
     }
-    let mut items = vec![PaletteItem {
-        label: format!(
-            "Replace {total_matches} match(es) in {} file(s)  \u{2014} press Enter to apply",
-            plan.len()
-        ),
-        hint: "files open in a tab are skipped".to_owned(),
-        target: PaletteTarget::ApplyReplace,
-    }];
-    items.extend(rows);
+    let items = replace_rows(total_matches, plan.len(), "file(s)", "files open in a tab are skipped", rows);
+    (items, plan)
+}
+
+/// Notepad++'s Replace All in All Opened Documents: the replace preview over the tabs' text
+/// as it is in the editor. Applying it edits the tabs (one undo step each) and saves nothing.
+fn plan_replace_open(tabs: &[OpenText], query: &str) -> (Vec<PaletteItem>, Vec<(u64, String)>) {
+    let replacer = match Replacer::parse(query) {
+        Ok(replacer) => replacer,
+        Err(message) => return (message_row(message), Vec::new()),
+    };
+    let mut rows = Vec::new();
+    let mut plan = Vec::new();
+    let mut total_matches = 0usize;
+    for tab in tabs {
+        if let Some((new_text, matches)) = replacer.replace_text(&tab.text, &tab.label, |line| PaletteTarget::Tab(tab.id, line), &mut rows) {
+            total_matches += matches;
+            plan.push((tab.id, new_text));
+        }
+    }
+    if plan.is_empty() {
+        return (message_row("No matches".to_owned()), plan);
+    }
+    let items = replace_rows(total_matches, plan.len(), "tab(s)", "edits the tabs; nothing is saved", rows);
     (items, plan)
 }
 
@@ -3640,6 +3744,8 @@ impl Nanosub {
                 }
             }
             PaletteCommand::ReplaceInProject => self.replace_in_project(&ReplaceInProject, window, cx),
+            PaletteCommand::FindInOpenFiles => self.open_palette(PaletteMode::SearchOpen, window, cx),
+            PaletteCommand::ReplaceInOpenFiles => self.open_palette(PaletteMode::ReplaceOpen, window, cx),
             PaletteCommand::ReopenClosedTab => self.reopen_closed_tab(&ReopenClosedTab, window, cx),
             PaletteCommand::ConvertLineEndingsLf => self.convert_line_endings(false, window, cx),
             PaletteCommand::ConvertLineEndingsCrlf => self.convert_line_endings(true, window, cx),
@@ -3866,6 +3972,58 @@ impl Nanosub {
             }
         }
         self.open_paths(vec![path], window, cx);
+    }
+
+    /// The editor tabs' current text for Find and Replace in Open Files, in tab-bar order
+    /// (group by group). Viewer tabs are left out: their text is not in memory. A file tab is
+    /// labelled by its path inside a project folder, or its name.
+    fn open_texts(&self, cx: &App) -> Vec<OpenText> {
+        let folders = self.project_folders();
+        let ids = self.groups.groups().iter().flat_map(|group| group.tabs.clone());
+        ids.filter_map(|id| self.index_of(id))
+            .map(|index| &self.buffers[index])
+            .filter(|buffer| buffer.huge.is_none())
+            .map(|buffer| {
+                let label = match &buffer.path {
+                    Some(path) => folders
+                        .iter()
+                        .find_map(|folder| path.strip_prefix(folder).ok())
+                        .map_or_else(|| buffer.title_name(), |relative| relative.display().to_string()),
+                    None => buffer.title_name(),
+                };
+                OpenText { id: buffer.id, label, text: buffer.editor.read(cx).value().to_string() }
+            })
+            .collect()
+    }
+
+    /// Puts the planned text into each tab as one undo step (select all, replace), keeping the
+    /// cursor where it was, and marks the tab unsaved. Nothing is written to disk. A tab
+    /// closed or turned into a viewer since the preview is skipped.
+    fn apply_replace_open(&mut self, plan: &[(u64, String)], window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = 0;
+        for (id, text) in plan {
+            let Some(index) = self.index_of(*id).filter(|index| self.buffers[*index].huge.is_none()) else {
+                continue;
+            };
+            let editor = self.buffers[index].editor.clone();
+            editor.update(cx, |state, cx| {
+                let cursor = same_place(&state.value().to_string(), state.selected_range().start, text);
+                let all = state.value().len();
+                state.set_selected_range(0..all, cx);
+                state.replace(text.clone(), window, cx);
+                state.set_selected_range(cursor..cursor, cx);
+            });
+            // `replace` may not report a change for a tab that is not shown, so mark it here.
+            self.buffers[index].dirty = true;
+            self.schedule_diff(index, window, cx);
+            changed += 1;
+        }
+        if let Some(buffer) = self.active_buffer() {
+            window.set_window_title(&buffer.window_title());
+        }
+        let message = format!("Replaced in {changed} tab(s)");
+        drop(window.prompt(PromptLevel::Info, &message, Some("The tabs are changed but not saved; cmd-z undoes each one."), &["OK"], cx));
+        cx.notify();
     }
 
     /// Writes the planned files. Files open in a tab are skipped, so unsaved text is never
@@ -4788,7 +4946,9 @@ impl Nanosub {
             | PaletteMode::Fonts
             | PaletteMode::Syntaxes
             | PaletteMode::Recent
-            | PaletteMode::Column => Vec::new(),
+            | PaletteMode::Column
+            | PaletteMode::SearchOpen
+            | PaletteMode::ReplaceOpen => Vec::new(),
             _ => {
                 let mut files = listed_files(&self.project_folders());
                 // Recently used files first (stable, so the rest keep their order).
@@ -4907,7 +5067,7 @@ impl Nanosub {
                     items
                 }
             }
-            PaletteMode::Search | PaletteMode::Replace | PaletteMode::Column => Vec::new(),
+            PaletteMode::Search | PaletteMode::Replace | PaletteMode::Column | PaletteMode::SearchOpen | PaletteMode::ReplaceOpen => Vec::new(),
         };
         let placeholder = match mode {
             PaletteMode::Files => "Go to file (name or name:line)",
@@ -4922,6 +5082,8 @@ impl Nanosub {
             PaletteMode::Search => "Find in project (text; prefixes re: case: word:)",
             PaletteMode::Replace => "find => replacement  (find may start with re: case: word:)",
             PaletteMode::Column => "Text for each line, or num:START,STEP,REPEAT  (num0: pads with zeros; 0x 0o 0b)",
+            PaletteMode::SearchOpen => "Find in open files (text; prefixes re: case: word:)",
+            PaletteMode::ReplaceOpen => "In open files: find => replacement  (find may start with re: case: word:)",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
@@ -4949,6 +5111,7 @@ impl Nanosub {
             }
             _ => (0, 0),
         };
+        let tabs = if matches!(mode, PaletteMode::SearchOpen | PaletteMode::ReplaceOpen) { self.open_texts(cx) } else { Vec::new() };
         let mut palette = Palette {
             mode,
             query: String::new(),
@@ -4958,6 +5121,8 @@ impl Nanosub {
             files,
             plan: Vec::new(),
             column,
+            tabs,
+            tab_plan: Vec::new(),
             input,
             _subscription: subscription,
         };
@@ -4972,6 +5137,28 @@ impl Nanosub {
     }
 
     fn refilter(palette: &mut Palette) {
+        if palette.mode == PaletteMode::SearchOpen {
+            palette.items = match palette.query.trim() {
+                query if query.chars().count() >= 2 && !palette.tabs.is_empty() => search_open(&palette.tabs, query),
+                _ => Vec::new(),
+            };
+            palette.matches = (0..palette.items.len()).collect();
+            palette.selected = 0;
+            return;
+        }
+        if palette.mode == PaletteMode::ReplaceOpen {
+            let (items, plan) = match palette.query.as_str() {
+                query if query.chars().count() >= 2 && !palette.tabs.is_empty() => plan_replace_open(&palette.tabs, query),
+                _ => (Vec::new(), Vec::new()),
+            };
+            palette.items = items;
+            palette.tab_plan = plan;
+            palette.matches = (0..palette.items.len()).collect();
+            // As in Replace in Project: a stray Enter opens a match, not the apply row.
+            let has_summary = matches!(palette.items.first().map(|item| &item.target), Some(PaletteTarget::ApplyReplace));
+            palette.selected = usize::from(has_summary && palette.items.len() > 1);
+            return;
+        }
         if palette.mode == PaletteMode::Column {
             let (rows, column) = palette.column;
             let item = match textops::parse_column_insert(&palette.query) {
@@ -5096,9 +5283,22 @@ impl Nanosub {
                     self.run_text_command(|text, selection, _| textops::column_edit(text, selection, &insert), window, cx);
                 }
             }
+            Some(PaletteTarget::ApplyReplace) if palette.mode == PaletteMode::ReplaceOpen => {
+                self.refocus(window, cx);
+                self.apply_replace_open(&palette.tab_plan, window, cx);
+            }
             Some(PaletteTarget::ApplyReplace) => {
                 self.refocus(window, cx);
                 self.apply_replace(&palette.plan, window, cx);
+            }
+            Some(PaletteTarget::Tab(id, line)) => {
+                match self.index_of(*id) {
+                    Some(index) => {
+                        self.activate(index, window, cx);
+                        self.jump_to(&line.to_string(), window, cx);
+                    }
+                    None => self.refocus(window, cx),
+                }
             }
             Some(PaletteTarget::Command(command)) => {
                 self.refocus(window, cx);
@@ -8204,6 +8404,8 @@ impl Render for Nanosub {
             .on_action(cx.listener(|this, _: &CloseAll, window, cx| this.run_palette_command(PaletteCommand::CloseAll, window, cx)))
             .on_action(cx.listener(|this, _: &OpenRecent, window, cx| this.run_palette_command(PaletteCommand::OpenRecent, window, cx)))
             .on_action(cx.listener(|this, _: &ClearRecent, window, cx| this.run_palette_command(PaletteCommand::ClearRecent, window, cx)))
+            .on_action(cx.listener(|this, _: &FindInOpenFiles, window, cx| this.run_palette_command(PaletteCommand::FindInOpenFiles, window, cx)))
+            .on_action(cx.listener(|this, _: &ReplaceInOpenFiles, window, cx| this.run_palette_command(PaletteCommand::ReplaceInOpenFiles, window, cx)))
             .on_action(cx.listener(|this, _: &RenameFile, window, cx| this.run_palette_command(PaletteCommand::RenameFile, window, cx)))
             .on_action(cx.listener(|this, _: &RevealInSidebar, window, cx| this.run_palette_command(PaletteCommand::RevealInSidebar, window, cx)))
             .on_action(cx.listener(|this, _: &RevealInFinder, window, cx| this.run_palette_command(PaletteCommand::RevealInFinder, window, cx)))
@@ -8948,6 +9150,41 @@ mod tests {
         let (items, plan) = plan_replace(&files, "re:x* => y");
         assert!(plan.is_empty() && items[0].label.contains("empty"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[core::prelude::v1::test]
+    fn a_cursor_keeps_its_line_and_column_when_other_lines_change() {
+        let old = "pear apple pie\napple three\r\n";
+        let new = "pear kiwi pie\nkiwi three\r\n";
+        assert_eq!(same_place(old, 15, new), 14, "line 2, column 1");
+        assert_eq!(same_place(old, 3, new), 3);
+        assert_eq!(same_place("abcdef", 6, "ab"), 2, "kept inside the line");
+        assert_eq!(same_place("a\nb\nc", 4, "a"), 1, "a line that is gone puts it at the end");
+        assert_eq!(same_place("xx\nab", 4, "xx\né"), 3, "never inside a character");
+    }
+
+    #[core::prelude::v1::test]
+    fn find_and_replace_in_open_files_use_the_tabs_text() {
+        let tabs = vec![
+            OpenText { id: 7, label: "src/a.rs".to_owned(), text: "foo\r\nbar Foo\r\n".to_owned() },
+            OpenText { id: 9, label: "untitled 2".to_owned(), text: "no match\nfoo".to_owned() },
+            OpenText { id: 3, label: "b.txt".to_owned(), text: "nothing".to_owned() },
+        ];
+        let hits = search_open(&tabs, "foo");
+        let rows: Vec<(String, bool)> = hits.iter().map(|hit| (hit.label.clone(), matches!(hit.target, PaletteTarget::Tab(_, _)))).collect();
+        assert_eq!(rows, [("src/a.rs:1".to_owned(), true), ("src/a.rs:2".to_owned(), true), ("untitled 2:2".to_owned(), true)]);
+        assert!(matches!(hits[2].target, PaletteTarget::Tab(9, 2)), "an untitled tab is reached by its id");
+        assert_eq!(search_open(&tabs, "case:Foo").len(), 1);
+        assert!(search_open(&tabs, "re:(").first().is_some_and(|row| row.label.starts_with("Cannot search")));
+        let (items, plan) = plan_replace_open(&tabs, "foo => qux");
+        assert_eq!(plan, [(7, "qux\r\nbar qux\r\n".to_owned()), (9, "no match\nqux".to_owned())], "line endings kept");
+        assert!(matches!(items[0].target, PaletteTarget::ApplyReplace));
+        assert!(items[0].label.contains("3 match(es) in 2 tab(s)"), "{}", items[0].label);
+        assert_eq!(items.len(), 4, "the summary and one row per changed line");
+        let (items, plan) = plan_replace_open(&tabs, "zzz => y");
+        assert!(plan.is_empty() && items[0].label == "No matches");
+        let (items, _) = plan_replace_open(&tabs, "foo");
+        assert!(items[0].label.starts_with("Type: find => replacement"));
     }
 
     #[core::prelude::v1::test]

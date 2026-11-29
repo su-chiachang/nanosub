@@ -357,11 +357,24 @@ impl Groups {
 
     /// Makes `id` the focused group's active tab, adding it at the end of that group when it
     /// is in no group yet; an id that already is in a group just gets the focus there.
+    #[cfg(test)]
     pub fn activate(&mut self, id: u64) {
+        self.activate_placed(id, false);
+    }
+
+    /// [`Groups::activate`], except that with `after_current` a tab new to the groups goes
+    /// right after the focused group's active tab instead of at the end (Sublime's
+    /// `open_tabs_after_current`).
+    pub fn activate_placed(&mut self, id: u64, after_current: bool) {
         if let Some(group) = self.group_of(id) {
             self.focused = group;
         } else {
-            self.groups[self.focused].tabs.push(id);
+            let group = &mut self.groups[self.focused];
+            let at = after_current
+                .then(|| group.tabs.iter().position(|tab| Some(*tab) == group.active))
+                .flatten()
+                .map_or(group.tabs.len(), |active| active + 1);
+            group.tabs.insert(at, id);
         }
         self.groups[self.focused].active = Some(id);
     }
@@ -841,6 +854,24 @@ mod tests {
         assert_eq!(Layout::Columns(2).without_one(), Layout::Single);
         assert_eq!(Layout::Rows(2).without_one(), Layout::Single);
         assert_eq!(Layout::Single.without_one(), Layout::Single);
+    }
+
+    #[test]
+    fn tabs_can_open_after_the_active_one() {
+        let mut groups = Groups::new();
+        groups.activate_placed(1, true);
+        groups.activate_placed(2, true);
+        groups.activate_placed(3, true);
+        assert_eq!(groups.groups()[0], group(&[1, 2, 3], Some(3)));
+        groups.activate(1);
+        groups.activate_placed(4, true);
+        assert_eq!(groups.groups()[0], group(&[1, 4, 2, 3], Some(4)));
+        // A tab already open keeps its place.
+        groups.activate_placed(3, true);
+        assert_eq!(groups.groups()[0], group(&[1, 4, 2, 3], Some(3)));
+        groups.activate(1);
+        groups.activate_placed(5, false);
+        assert_eq!(groups.groups()[0], group(&[1, 4, 2, 3, 5], Some(5)));
     }
 
     #[test]

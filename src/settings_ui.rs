@@ -121,6 +121,7 @@ impl Nanosub {
                     switch("Show white space", "show_whitespace", |s| s.show_whitespace, false, ""),
                     switch("Minimap", "minimap", |s| s.minimap, false, "View: Toggle Minimap changes it for this session only."),
                     switch("Sidebar on the right", "sidebar_on_right", |s| s.sidebar_on_right, false, ""),
+                    switch("Open tabs after the current one", "open_tabs_after_current", |s| s.open_tabs_after_current, true, "Off puts new tabs at the end of the tab bar."),
                 ]),
             ]),
             SettingPage::new("Editing").default_open(true).groups([

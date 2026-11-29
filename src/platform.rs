@@ -216,6 +216,23 @@ pub fn detach(command: &mut Command) {
     }
 }
 
+/// Windows: nanosub is a GUI program, so it gets no console of its own (no black window
+/// behind it when opened from Explorer). Started from a console, it borrows that one, so
+/// `--help`, `--version` and `nsub` messages still print there. Output redirected to a
+/// file or pipe already has its handles and is left alone. Elsewhere this does nothing.
+pub fn attach_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // Fails when there is no parent console (opened from Explorer); nothing to do then.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+}
+
 /// Fills `buffer` from `file` at byte `offset`, without moving a shared cursor on Unix.
 pub fn read_exact_at(file: &std::fs::File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]

@@ -1,3 +1,6 @@
+// Windows: a GUI program, without a console window of its own (see platform::attach_console).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod build;
 mod keymap;
 mod snippet;
@@ -9162,6 +9165,7 @@ fn app_menus() -> Vec<Menu> {
 
 fn main() {
     PROCESS_START.get_or_init(Instant::now);
+    platform::attach_console();
     let cli = std::env::args_os().next().is_some_and(|arg0| is_cli_name(&arg0));
     let mut wait = false;
     let mut requests = Vec::new();

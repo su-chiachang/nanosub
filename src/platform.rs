@@ -233,6 +233,14 @@ pub fn attach_console() {
     }
 }
 
+/// A relative path with `/` between its parts on every platform: project patterns are
+/// written with `/`, and palette labels read the same everywhere (typing `src/a` finds
+/// `src\a.rs` on Windows too). On Unix a backslash is part of a name and is kept.
+pub fn slashed(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
 /// Fills `buffer` from `file` at byte `offset`, without moving a shared cursor on Unix.
 pub fn read_exact_at(file: &std::fs::File, buffer: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]

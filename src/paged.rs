@@ -1193,7 +1193,13 @@ mod tests {
         text.wait_index();
         assert!(text.intact());
         assert!(!text.changed_on_disk());
-        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(10).unwrap();
+        let shrunk = std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(10);
+        // Windows refuses to shrink a file while it is mapped, so there it cannot happen.
+        if cfg!(windows) {
+            assert!(shrunk.is_err());
+            return;
+        }
+        shrunk.unwrap();
         assert!(!text.intact(), "the viewer must remap instead of reading");
         assert!(text.changed_on_disk());
         // Index and search read with pread, so a short file is an error, not SIGBUS.

@@ -359,7 +359,7 @@ mod tests {
     #[cfg(windows)]
     #[core::prelude::v1::test]
     fn output_and_exit_code_are_reported() {
-        let running = spawn(&["echo out& echo err 1>&2& echo two words& exit 3".to_owned()], true, &std::env::temp_dir());
+        let running = spawn(&["echo out& 1>&2 echo err& echo two words& exit 3".to_owned()], true, &std::env::temp_dir());
         let (mut lines, done) = collect(&running);
         lines.sort();
         assert_eq!(lines, vec!["err", "out", "two words"]);

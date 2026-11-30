@@ -1032,7 +1032,8 @@ mod tests {
         let (manifest, warnings) = manifest(r#"{"name":" Word Count ","command":["./run.sh","--fast"],"commands":[{"id":"count","title":"Count Words"}],"events":["on_save","on_load","on_save"]}"#).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(manifest.name, "Word Count");
-        assert_eq!(manifest.argv, vec!["/plugins/demo/./run.sh".to_owned(), "--fast".to_owned()]);
+        let program = Path::new("/plugins/demo").join("./run.sh").to_string_lossy().into_owned();
+        assert_eq!(manifest.argv, vec![program, "--fast".to_owned()]);
         assert_eq!(manifest.events, vec![Event::Save, Event::Load]);
         assert_eq!(manifest.timeout, DEFAULT_TIMEOUT);
         assert_eq!(manifest.full_title(&manifest.commands[0]), "Word Count: Count Words");

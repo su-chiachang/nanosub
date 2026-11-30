@@ -1298,7 +1298,7 @@ fn empty_dirs(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     found.retain(|dir| !with_files.contains(dir.as_path()));
     if let Some(config) = load_project_at(root) {
         found.retain(|dir| {
-            let shown = format!("{}/", dir.to_string_lossy());
+            let shown = format!("{}/", platform::slashed(dir));
             !config.exclude.iter().any(|pattern| file_pattern_matches(pattern, &shown))
         });
     }
@@ -1469,7 +1469,7 @@ fn listed_files(folders: &[PathBuf]) -> Vec<ListedFile> {
                 return listed;
             }
             if seen.insert(path.clone()) {
-                listed.push(ListedFile { label: format!("{prefix}{}", relative.to_string_lossy()), path });
+                listed.push(ListedFile { label: format!("{prefix}{}", platform::slashed(&relative)), path });
             }
         }
     }
@@ -1791,7 +1791,7 @@ fn file_pattern_matches(pattern: &str, relative: &str) -> bool {
 }
 
 fn project_filter(config: &ProjectConfig, relative: &Path) -> bool {
-    let relative = relative.to_string_lossy();
+    let relative = platform::slashed(relative);
     if config.exclude.iter().any(|pattern| file_pattern_matches(pattern, &relative)) {
         return false;
     }

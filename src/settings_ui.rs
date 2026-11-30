@@ -106,7 +106,7 @@ impl Nanosub {
                 )
                 .on_reset(move |cx| reset_read(cx).font_size.is_some(), move |_, cx| reset_write("font_size", serde_json::Value::Null, cx)),
             )
-            .description("cmd-= and cmd-- step it; reset goes back to the theme's size.")
+            .description(format!("{0}-= and {0}-- step it; reset goes back to the theme's size.", keys::PRIMARY))
         };
 
         let rulers = {

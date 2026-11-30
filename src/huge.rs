@@ -49,39 +49,46 @@ actions!(
 
 pub const KEY_CONTEXT: &str = "HugeView";
 
-pub fn key_bindings() -> Vec<KeyBinding> {
+/// The viewer's bindings for `os`, written as on macOS (see `crate::keys`).
+pub fn key_bindings(os: crate::keys::Os) -> Vec<KeyBinding> {
     let context = Some(KEY_CONTEXT);
-    vec![
-        KeyBinding::new("up", LineUp, context),
-        KeyBinding::new("down", LineDown, context),
-        KeyBinding::new("pageup", PageUp, context),
-        KeyBinding::new("pagedown", PageDown, context),
-        KeyBinding::new("home", FileStart, context),
-        KeyBinding::new("end", FileEnd, context),
-        KeyBinding::new("cmd-up", FileStart, context),
-        KeyBinding::new("cmd-down", FileEnd, context),
-        KeyBinding::new("left", ScrollLeft, context),
-        KeyBinding::new("right", ScrollRight, context),
-        KeyBinding::new("cmd-f", Find, context),
-        KeyBinding::new("cmd-g", FindNext, context),
-        KeyBinding::new("f3", FindNext, context),
-        KeyBinding::new("shift-f3", FindPrevious, context),
-        KeyBinding::new("cmd-shift-g", FindPrevious, context),
-        KeyBinding::new("cmd-c", CopySelection, context),
-        KeyBinding::new("shift-left", SelectLeft, context),
-        KeyBinding::new("shift-right", SelectRight, context),
-        KeyBinding::new("shift-up", SelectUp, context),
-        KeyBinding::new("shift-down", SelectDown, context),
-        KeyBinding::new("shift-pageup", SelectPageUp, context),
-        KeyBinding::new("shift-pagedown", SelectPageDown, context),
-        KeyBinding::new("cmd-shift-left", SelectLineStart, context),
-        KeyBinding::new("cmd-shift-right", SelectLineEnd, context),
-        KeyBinding::new("shift-home", SelectFileStart, context),
-        KeyBinding::new("shift-end", SelectFileEnd, context),
-        KeyBinding::new("cmd-shift-up", SelectFileStart, context),
-        KeyBinding::new("cmd-shift-down", SelectFileEnd, context),
-        KeyBinding::new("cmd-a", SelectAll, context),
+    fn bind<A: Action>(os: crate::keys::Os, mac: &'static str, action: A, context: Option<&'static str>) -> Option<KeyBinding> {
+        crate::keys::keys_for(mac, os).map(|keys| KeyBinding::new(keys, action, context))
+    }
+    [
+        bind(os, "up", LineUp, context),
+        bind(os, "down", LineDown, context),
+        bind(os, "pageup", PageUp, context),
+        bind(os, "pagedown", PageDown, context),
+        bind(os, "home", FileStart, context),
+        bind(os, "end", FileEnd, context),
+        bind(os, "cmd-up", FileStart, context),
+        bind(os, "cmd-down", FileEnd, context),
+        bind(os, "left", ScrollLeft, context),
+        bind(os, "right", ScrollRight, context),
+        bind(os, "cmd-f", Find, context),
+        bind(os, "cmd-g", FindNext, context),
+        bind(os, "f3", FindNext, context),
+        bind(os, "shift-f3", FindPrevious, context),
+        bind(os, "cmd-shift-g", FindPrevious, context),
+        bind(os, "cmd-c", CopySelection, context),
+        bind(os, "shift-left", SelectLeft, context),
+        bind(os, "shift-right", SelectRight, context),
+        bind(os, "shift-up", SelectUp, context),
+        bind(os, "shift-down", SelectDown, context),
+        bind(os, "shift-pageup", SelectPageUp, context),
+        bind(os, "shift-pagedown", SelectPageDown, context),
+        bind(os, "cmd-shift-left", SelectLineStart, context),
+        bind(os, "cmd-shift-right", SelectLineEnd, context),
+        bind(os, "shift-home", SelectFileStart, context),
+        bind(os, "shift-end", SelectFileEnd, context),
+        bind(os, "cmd-shift-up", SelectFileStart, context),
+        bind(os, "cmd-shift-down", SelectFileEnd, context),
+        bind(os, "cmd-a", SelectAll, context),
     ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Most bytes cmd-c puts on the clipboard.
@@ -1024,7 +1031,7 @@ impl HugeView {
         if self.ensure_safe(cx) {
             self.selection = Some((0, self.text.len()));
             if self.text.len() > MAX_COPY_BYTES {
-                self.message = Some("Selected the whole file; cmd-c copies its first 16 MB".to_owned());
+                self.message = Some(format!("Selected the whole file; {}-c copies its first 16 MB", crate::keys::PRIMARY));
             }
             cx.notify();
         }

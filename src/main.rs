@@ -21,6 +21,7 @@ mod column_selftest;
 mod textops;
 mod bookmarks;
 mod occurrences;
+mod keys;
 mod platform;
 use sidebar::Sidebar;
 
@@ -1080,12 +1081,98 @@ const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
     ("Find: Replace...", "cmd-alt-f", PaletteCommand::ReplaceInFile),
 ];
 
+/// The built-in bindings for `os`, written as on macOS and translated by `keys::keys_for`.
+fn builtin_key_bindings(os: keys::Os) -> Vec<KeyBinding> {
+    [
+        bind(os, "cmd-s", Save, None),
+        bind(os, "cmd-shift-s", SaveAs, None),
+        bind(os, "cmd-o", Open, None),
+        bind(os, "cmd-n", NewFile, None),
+        bind(os, "cmd-t", NewFile, None),
+        bind(os, "cmd-w", CloseTab, None),
+        bind(os, "ctrl-tab", NextTab, None),
+        bind(os, "ctrl-shift-tab", PreviousTab, None),
+        bind(os, "cmd-shift-]", NextTab, None),
+        bind(os, "cmd-shift-[", PreviousTab, None),
+        bind(os, "ctrl-shift-pageup", MoveTabLeft, None),
+        bind(os, "ctrl-shift-pagedown", MoveTabRight, None),
+        bind(os, "ctrl-g", GotoLine, None),
+        bind(os, "cmd-alt-g", GotoLine, None),
+        bind(os, "up", PromptUp, Some("Prompt > Input")),
+        bind(os, "down", PromptDown, Some("Prompt > Input")),
+        bind(os, "ctrl-p", PromptUp, Some("Prompt > Input")),
+        bind(os, "ctrl-n", PromptDown, Some("Prompt > Input")),
+        bind(os, "escape", PromptCancel, Some("Prompt > Input")),
+        bind(os, "cmd-p", GotoAnything, None),
+        bind(os, "cmd-shift-p", CommandPalette, None),
+        bind(os, "cmd-shift-f", FindInProject, None),
+        // gpui-kit binds cmd-shift-f to its Replace panel inside an editor, which would win
+        // over the global binding; Sublime's keys are cmd-shift-f find in files and
+        // cmd-alt-f replace.
+        bind(os, "cmd-shift-f", FindInProject, Some("Input")),
+        bind(os, "cmd-alt-f", gpui_kit::component::input::Replace, Some("Input")),
+        // Sublime's keyboard column selection; gpui-kit's own cmd-alt-up/down stay.
+        bind(os, "ctrl-shift-up", gpui_kit::base::input::AddCursorAbove, Some("Input")),
+        bind(os, "ctrl-shift-down", gpui_kit::base::input::AddCursorBelow, Some("Input")),
+        bind(os, "cmd-k cmd-b", ToggleSidebar, None),
+        bind(os, "cmd-,", OpenSettings, None),
+        bind(os, "escape", CloseSettings, Some("SettingsScreen")),
+        bind(os, "cmd-shift-h", ReplaceInProject, None),
+        bind(os, "cmd-shift-t", ReopenClosedTab, None),
+        bind(os, "ctrl-cmd-shift-f", ToggleDistractionFree, None),
+        bind(os, "cmd-r", GotoSymbol, None),
+        bind(os, "cmd-/", ToggleComment, None),
+        bind(os, "cmd-alt-/", ToggleBlockComment, None),
+        bind(os, "cmd-shift-d", DuplicateLine, None),
+        bind(os, "ctrl-shift-k", DeleteLine, None),
+        bind(os, "ctrl-cmd-up", SwapLineUp, None),
+        bind(os, "ctrl-cmd-down", SwapLineDown, None),
+        bind(os, "cmd-j", JoinLines, None),
+        bind(os, "f5", SortLines, None),
+        bind(os, "ctrl-f5", SortLinesCaseSensitive, None),
+        bind(os, "cmd-k cmd-u", UpperCase, None),
+        bind(os, "cmd-k cmd-l", LowerCase, None),
+        bind(os, "ctrl-m", JumpToMatchingBracket, None),
+        bind(os, "ctrl-shift-m", ExpandSelectionToBrackets, None),
+        bind(os, "cmd-l", ExpandSelectionToLine, None),
+        bind(os, "cmd-shift-j", ExpandSelectionToIndentation, None),
+        bind(os, "cmd-e", UseSelectionForFind, None),
+        bind(os, "cmd-g", FindNext, None),
+        bind(os, "cmd-shift-g", FindPrevious, None),
+        bind(os, "cmd-i", IncrementalFind, None),
+        bind(os, "cmd-alt-s", SaveAll, None),
+        bind(os, "cmd-d", QuickAddNext, None),
+        bind(os, "cmd-k cmd-d", QuickSkipNext, None),
+        bind(os, "cmd-u", UndoSelection, None),
+        bind(os, "ctrl-cmd-g", SelectAllOccurrences, None),
+        bind(os, "cmd-shift-l", SplitSelectionIntoLines, None),
+        bind(os, "cmd-b", RunBuild, None),
+        bind(os, "cmd-shift-b", ChooseBuild, None),
+        bind(os, "f4", NextBuildError, None),
+        bind(os, "shift-f4", PreviousBuildError, None),
+        bind(os, "ctrl-.", NextChange, None),
+        bind(os, "ctrl-,", PreviousChange, None),
+        bind(os, "cmd-q", Quit, None),
+        bind(os, "cmd-h", HideApp, None),
+        bind(os, "cmd-alt-h", HideOtherApps, None),
+        bind(os, "tab", ExpandSnippet, Some("Input")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// One binding written as on macOS, with its keys on `os`; None when it has none there.
+fn bind<A: Action>(os: keys::Os, mac: &'static str, action: A, context: Option<&'static str>) -> Option<KeyBinding> {
+    keys::keys_for(mac, os).map(|keys| KeyBinding::new(keys, action, context))
+}
+
 /// Key bindings of the split-pane, font-size and bookmark commands, taken from the shortcut column of
 /// `COMMANDS` so the palette shows what is bound. They go through `RunCommand`, as custom bindings do.
 /// Shifted digits are avoided on purpose: macOS reports ctrl-shift-1 as `ctrl-!` on a US
 /// layout (and as something else on others), so Sublime's ctrl-shift-N cannot be matched
 /// reliably; ctrl-alt-N moves a tab instead.
-fn group_key_bindings() -> Vec<KeyBinding> {
+fn group_key_bindings(os: keys::Os) -> Vec<KeyBinding> {
     COMMANDS
         .iter()
         .enumerate()
@@ -1109,7 +1196,7 @@ fn group_key_bindings() -> Vec<KeyBinding> {
                         | PaletteCommand::ClearBookmarks
                 )
         })
-        .map(|(index, (_, keys, _))| KeyBinding::new(keys, RunCommand { index }, None))
+        .filter_map(|(index, (_, mac, _))| keys::keys_for(mac, os).map(|keys| KeyBinding::new(keys, RunCommand { index }, None)))
         .collect()
 }
 
@@ -2097,7 +2184,13 @@ fn plugin_commands() -> Vec<(usize, usize, String)> {
 /// How long a status-bar notice stays.
 const NOTICE_SECONDS: u64 = 8;
 
-const DEFAULT_KEYMAP_JSON: &str = "[\n  // Examples (remove the leading // to use them):\n  // {\"keys\": \"cmd-shift-x\", \"command\": \"File: Save\"},\n  // {\"keys\": \"cmd-s\", \"command\": null}\n]\n";
+/// The keymap file a new user gets. On Windows and Linux `cmd` would mean the Win or Super
+/// key, so the examples there use `ctrl`.
+const DEFAULT_KEYMAP_JSON: &str = if cfg!(target_os = "macos") {
+    "[\n  // Examples (remove the leading // to use them):\n  // {\"keys\": \"cmd-shift-x\", \"command\": \"File: Save\"},\n  // {\"keys\": \"cmd-s\", \"command\": null}\n]\n"
+} else {
+    "[\n  // Examples (remove the leading // to use them):\n  // {\"keys\": \"ctrl-shift-x\", \"command\": \"File: Save\"},\n  // {\"keys\": \"ctrl-s\", \"command\": null}\n]\n"
+};
 
 /// Key bindings from the user's keymap file, added after the built-in ones so they win.
 /// Problems are printed to stderr; the valid bindings still apply.
@@ -4399,7 +4492,7 @@ impl Nanosub {
             window.set_window_title(&buffer.window_title());
         }
         let message = format!("Replaced in {changed} tab(s)");
-        drop(window.prompt(PromptLevel::Info, &message, Some("The tabs are changed but not saved; cmd-z undoes each one."), &["OK"], cx));
+        drop(window.prompt(PromptLevel::Info, &message, Some(&format!("The tabs are changed but not saved; {}-z undoes each one.", keys::PRIMARY)), &["OK"], cx));
         cx.notify();
     }
 
@@ -5367,7 +5460,7 @@ impl Nanosub {
                 .iter()
                 .map(|(label, hint, command)| PaletteItem {
                     label: (*label).to_owned(),
-                    hint: (*hint).to_owned(),
+                    hint: keys::shown(hint),
                     target: PaletteTarget::Command(*command),
                 })
                 .chain(self.plugin_commands.iter().enumerate().map(|(index, (_, _, title))| PaletteItem {
@@ -5929,7 +6022,7 @@ impl Nanosub {
             return None;
         }
         let modifiers = keystroke.modifiers;
-        if modifiers.platform && modifiers.alt && matches!(keystroke.key.as_str(), "up" | "down") {
+        if keys::adds_cursor(keys::CURRENT, &keystroke.key, modifiers.control, modifiers.alt, modifiers.shift, modifiers.platform) {
             // The editor adds a cursor above or below: several cursors, so vi steps aside.
             self.vi_step_aside(cx);
             return None;
@@ -9226,87 +9319,14 @@ fn main() {
             }
         })
         .detach();
-        cx.bind_keys([
-            KeyBinding::new("cmd-s", Save, None),
-            KeyBinding::new("cmd-shift-s", SaveAs, None),
-            KeyBinding::new("cmd-o", Open, None),
-            KeyBinding::new("cmd-n", NewFile, None),
-            KeyBinding::new("cmd-t", NewFile, None),
-            KeyBinding::new("cmd-w", CloseTab, None),
-            KeyBinding::new("ctrl-tab", NextTab, None),
-            KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-            KeyBinding::new("cmd-shift-]", NextTab, None),
-            KeyBinding::new("cmd-shift-[", PreviousTab, None),
-            KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, None),
-            KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, None),
-            KeyBinding::new("ctrl-g", GotoLine, None),
-            KeyBinding::new("cmd-alt-g", GotoLine, None),
-            KeyBinding::new("up", PromptUp, Some("Prompt > Input")),
-            KeyBinding::new("down", PromptDown, Some("Prompt > Input")),
-            KeyBinding::new("ctrl-p", PromptUp, Some("Prompt > Input")),
-            KeyBinding::new("ctrl-n", PromptDown, Some("Prompt > Input")),
-            KeyBinding::new("escape", PromptCancel, Some("Prompt > Input")),
-            KeyBinding::new("cmd-p", GotoAnything, None),
-            KeyBinding::new("cmd-shift-p", CommandPalette, None),
-            KeyBinding::new("cmd-shift-f", FindInProject, None),
-            // gpui-kit binds cmd-shift-f to its Replace panel inside an editor, which would win
-            // over the global binding; Sublime's keys are cmd-shift-f find in files and
-            // cmd-alt-f replace.
-            KeyBinding::new("cmd-shift-f", FindInProject, Some("Input")),
-            KeyBinding::new("cmd-alt-f", gpui_kit::component::input::Replace, Some("Input")),
-            // Sublime's keyboard column selection; gpui-kit's own cmd-alt-up/down stay.
-            KeyBinding::new("ctrl-shift-up", gpui_kit::base::input::AddCursorAbove, Some("Input")),
-            KeyBinding::new("ctrl-shift-down", gpui_kit::base::input::AddCursorBelow, Some("Input")),
-            KeyBinding::new("cmd-k cmd-b", ToggleSidebar, None),
-            KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("escape", CloseSettings, Some("SettingsScreen")),
-            KeyBinding::new("cmd-shift-h", ReplaceInProject, None),
-            KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
-            KeyBinding::new("ctrl-cmd-shift-f", ToggleDistractionFree, None),
-            KeyBinding::new("cmd-r", GotoSymbol, None),
-            KeyBinding::new("cmd-/", ToggleComment, None),
-            KeyBinding::new("cmd-alt-/", ToggleBlockComment, None),
-            KeyBinding::new("cmd-shift-d", DuplicateLine, None),
-            KeyBinding::new("ctrl-shift-k", DeleteLine, None),
-            KeyBinding::new("ctrl-cmd-up", SwapLineUp, None),
-            KeyBinding::new("ctrl-cmd-down", SwapLineDown, None),
-            KeyBinding::new("cmd-j", JoinLines, None),
-            KeyBinding::new("f5", SortLines, None),
-            KeyBinding::new("ctrl-f5", SortLinesCaseSensitive, None),
-            KeyBinding::new("cmd-k cmd-u", UpperCase, None),
-            KeyBinding::new("cmd-k cmd-l", LowerCase, None),
-            KeyBinding::new("ctrl-m", JumpToMatchingBracket, None),
-            KeyBinding::new("ctrl-shift-m", ExpandSelectionToBrackets, None),
-            KeyBinding::new("cmd-l", ExpandSelectionToLine, None),
-            KeyBinding::new("cmd-shift-j", ExpandSelectionToIndentation, None),
-            KeyBinding::new("cmd-e", UseSelectionForFind, None),
-            KeyBinding::new("cmd-g", FindNext, None),
-            KeyBinding::new("cmd-shift-g", FindPrevious, None),
-            KeyBinding::new("cmd-i", IncrementalFind, None),
-            KeyBinding::new("cmd-alt-s", SaveAll, None),
-            KeyBinding::new("cmd-d", QuickAddNext, None),
-            KeyBinding::new("cmd-k cmd-d", QuickSkipNext, None),
-            KeyBinding::new("cmd-u", UndoSelection, None),
-            KeyBinding::new("ctrl-cmd-g", SelectAllOccurrences, None),
-            KeyBinding::new("cmd-shift-l", SplitSelectionIntoLines, None),
-            KeyBinding::new("cmd-b", RunBuild, None),
-            KeyBinding::new("cmd-shift-b", ChooseBuild, None),
-            KeyBinding::new("f4", NextBuildError, None),
-            KeyBinding::new("shift-f4", PreviousBuildError, None),
-            KeyBinding::new("ctrl-.", NextChange, None),
-            KeyBinding::new("ctrl-,", PreviousChange, None),
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-h", HideApp, None),
-            KeyBinding::new("cmd-alt-h", HideOtherApps, None),
-            KeyBinding::new("tab", ExpandSnippet, Some("Input")),
-        ]);
+        cx.bind_keys(builtin_key_bindings(keys::CURRENT));
         cx.on_action(|_: &HideApp, cx| cx.hide());
         cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
         cx.set_menus(app_menus());
-        cx.bind_keys(group_key_bindings());
+        cx.bind_keys(group_key_bindings(keys::CURRENT));
         cx.bind_keys(user_key_bindings());
-        cx.bind_keys(huge::key_bindings());
+        cx.bind_keys(huge::key_bindings(keys::CURRENT));
         gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
             let incoming = incoming.lock().ok().and_then(|mut guard| guard.take());
             cx.new(|cx| Nanosub::new(requests.clone(), wait, incoming, window, cx))
@@ -9739,6 +9759,50 @@ mod tests {
             let expected: Vec<PathBuf> = ["chain", "chain/inner", "empty"].iter().map(PathBuf::from).collect();
             assert_eq!(dirs, expected, "git: {use_git}");
             std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn the_built_in_keys_do_not_collide_on_any_platform() {
+        use gpui_kit::AsKeystroke as _;
+        for os in [keys::Os::Mac, keys::Os::Windows, keys::Os::Linux] {
+            let bindings: Vec<KeyBinding> =
+                builtin_key_bindings(os).into_iter().chain(group_key_bindings(os)).chain(huge::key_bindings(os)).collect();
+            let mut seen: Vec<(Vec<Keystroke>, String, &KeyBinding)> = Vec::new();
+            for binding in &bindings {
+                let strokes: Vec<Keystroke> = binding.keystrokes().iter().map(|stroke| stroke.as_keystroke().clone()).collect();
+                let context = format!("{:?}", binding.predicate());
+                if os != keys::Os::Mac {
+                    assert!(strokes.iter().all(|stroke| !stroke.modifiers.platform), "{os:?}: {strokes:?} uses the Win or Super key");
+                    // gpui reports shift with a sign as the shifted sign there (ctrl-? for
+                    // ctrl-shift-/), which differs per keyboard layout.
+                    assert!(
+                        strokes.iter().all(|stroke| !(stroke.modifiers.shift && stroke.key.chars().count() == 1 && !stroke.key.chars().all(char::is_alphanumeric))),
+                        "{os:?}: {strokes:?} needs shift with a sign"
+                    );
+                }
+                if os == keys::Os::Windows {
+                    assert!(strokes.iter().all(|stroke| !(stroke.modifiers.control && stroke.modifiers.alt)), "{os:?}: {strokes:?} is AltGr");
+                }
+                for (other_strokes, other_context, other) in &seen {
+                    if *other_strokes == strokes && *other_context == context {
+                        assert!(
+                            other.action().partial_eq(binding.action()),
+                            "{os:?}: {strokes:?} in {context} runs both {} and {}",
+                            other.action().name(),
+                            binding.action().name()
+                        );
+                    }
+                }
+                // A global key that the editor binds itself never reaches a focused editor.
+                // ctrl-f is the one meant: Find opens the editor's own find bar there.
+                if os != keys::Os::Mac && binding.predicate().is_none() && strokes.len() == 1 {
+                    let shadowed = keys::EDITOR_KEYS.iter().any(|keys| Keystroke::parse(keys).unwrap() == strokes[0]);
+                    let meant = strokes[0] == Keystroke::parse("ctrl-f").unwrap();
+                    assert!(!shadowed || meant, "{os:?}: {strokes:?} ({}) is taken by the editor", binding.action().name());
+                }
+                seen.push((strokes, context, binding));
+            }
         }
     }
 

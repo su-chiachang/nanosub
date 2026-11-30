@@ -5460,7 +5460,7 @@ impl Nanosub {
                 .iter()
                 .map(|(label, hint, command)| PaletteItem {
                     label: (*label).to_owned(),
-                    hint: keys::shown(hint).to_owned(),
+                    hint: keys::shown(hint),
                     target: PaletteTarget::Command(*command),
                 })
                 .chain(self.plugin_commands.iter().enumerate().map(|(index, (_, _, title))| PaletteItem {
@@ -9774,6 +9774,15 @@ mod tests {
                 let context = format!("{:?}", binding.predicate());
                 if os != keys::Os::Mac {
                     assert!(strokes.iter().all(|stroke| !stroke.modifiers.platform), "{os:?}: {strokes:?} uses the Win or Super key");
+                    // gpui reports shift with a sign as the shifted sign there (ctrl-? for
+                    // ctrl-shift-/), which differs per keyboard layout.
+                    assert!(
+                        strokes.iter().all(|stroke| !(stroke.modifiers.shift && stroke.key.chars().count() == 1 && !stroke.key.chars().all(char::is_alphanumeric))),
+                        "{os:?}: {strokes:?} needs shift with a sign"
+                    );
+                }
+                if os == keys::Os::Windows {
+                    assert!(strokes.iter().all(|stroke| !(stroke.modifiers.control && stroke.modifiers.alt)), "{os:?}: {strokes:?} is AltGr");
                 }
                 for (other_strokes, other_context, other) in &seen {
                     if *other_strokes == strokes && *other_context == context {

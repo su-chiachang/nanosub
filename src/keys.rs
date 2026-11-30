@@ -4,6 +4,8 @@
 //! with gpui's own editor keys there, or with AltGr (Ctrl+Alt) on Windows keyboards.
 //! `keymap.json` is not translated: what the user writes is what is bound.
 
+use std::borrow::Cow;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
     Mac,
@@ -43,13 +45,14 @@ const OTHER_KEYS: &[(&str, Option<&str>)] = &[
     ("ctrl-,", Some("ctrl-k ctrl-,")),
     // The editor's own Replace key there.
     ("cmd-alt-f", Some("ctrl-h")),
-    ("cmd-alt-/", Some("ctrl-shift-/")),
     ("cmd-shift-]", Some("ctrl-pagedown")),
     ("cmd-shift-[", Some("ctrl-pageup")),
     // Ctrl+Alt is AltGr on many Windows keyboards, which types characters; these stay in
     // the palette. Layouts and moving tabs between groups too: shifted digits are reported
     // differently per keyboard layout.
     ("cmd-alt-s", None),
+    // Shift with a sign arrives as the shifted sign (ctrl-? for ctrl-shift-/), per layout.
+    ("cmd-alt-/", None),
     ("cmd-alt-1", None),
     ("cmd-alt-2", None),
     ("cmd-alt-3", None),
@@ -75,24 +78,39 @@ const OTHER_KEYS: &[(&str, Option<&str>)] = &[
 ];
 
 /// The keys on `os` of a binding written for macOS; None when it has none there.
-pub fn keys_for(mac: &'static str, os: Os) -> Option<&'static str> {
+fn translate(mac: &'static str, os: Os) -> Option<Cow<'static, str>> {
     if os == Os::Mac {
-        return Some(mac);
+        return Some(Cow::Borrowed(mac));
     }
     if let Some((_, other)) = OTHER_KEYS.iter().find(|(keys, _)| *keys == mac) {
-        return *other;
+        return other.map(Cow::Borrowed);
     }
     if !mac.contains("cmd") {
-        return Some(mac);
+        return Some(Cow::Borrowed(mac));
     }
-    let swapped: Vec<String> = mac.split(' ').map(|stroke| stroke.split('-').map(|part| if part == "cmd" { "ctrl" } else { part }).collect::<Vec<_>>().join("-")).collect();
-    // Built once at start-up; gpui keeps key strings for the life of the app.
-    Some(Box::leak(swapped.join(" ").into_boxed_str()))
+    let swapped: Vec<String> = mac
+        .split(' ')
+        .map(|stroke| {
+            let parts: Vec<&str> = stroke.split('-').collect();
+            assert!(!(parts.contains(&"cmd") && parts.contains(&"ctrl")), "{mac} holds both ctrl and cmd: list it in OTHER_KEYS");
+            parts.iter().map(|part| if *part == "cmd" { "ctrl" } else { part }).collect::<Vec<_>>().join("-")
+        })
+        .collect();
+    Some(Cow::Owned(swapped.join(" ")))
+}
+
+/// The keys for a binding on `os`, as gpui wants them: 'static. Called once per binding at
+/// start-up, so the few translated strings it leaks live as long as the app does anyway.
+pub fn keys_for(mac: &'static str, os: Os) -> Option<&'static str> {
+    translate(mac, os).map(|keys| match keys {
+        Cow::Borrowed(keys) => keys,
+        Cow::Owned(keys) => &*Box::leak(keys.into_boxed_str()),
+    })
 }
 
 /// The keys to show next to a command in the palette on this platform.
-pub fn shown(mac: &'static str) -> &'static str {
-    if mac.is_empty() { "" } else { keys_for(mac, CURRENT).unwrap_or("") }
+pub fn shown(mac: &'static str) -> String {
+    if mac.is_empty() { String::new() } else { translate(mac, CURRENT).map(Cow::into_owned).unwrap_or_default() }
 }
 
 /// Whether this keystroke is the editor's "add a cursor above or below" on `os` (gpui's own

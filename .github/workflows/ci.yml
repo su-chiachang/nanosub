@@ -1,5 +1,4 @@
-# Builds and tests nanosub on every push and pull request, on macOS and Linux. Windows joins
-# the matrix once its platform code is in (see ROADMAP.md).
+# Builds and tests nanosub on every push and pull request, on macOS, Linux and Windows.
 name: CI
 
 on:
@@ -21,9 +20,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
+      # Keep the files byte for byte as committed (Windows checkouts turn LF into CRLF).
+      - name: No line-ending conversion
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v5
 
       # rust-toolchain.toml pins the version; rustup installs it on first use.
@@ -68,4 +74,15 @@ jobs:
         with:
           name: nanosub-linux-x86_64
           path: nanosub-linux-x86_64.tar.gz
+          retention-days: 14
+
+      - name: Package the program
+        if: runner.os == 'Windows'
+        run: 7z a nanosub-windows-x86_64.zip ./target/release/nanosub.exe
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: nanosub-windows-x86_64
+          path: nanosub-windows-x86_64.zip
           retention-days: 14

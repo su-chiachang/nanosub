@@ -71,7 +71,7 @@ Each phase ends with real-input checks where the tool allows them, and a README 
 
 **Never (for this prototype):** an in-process Python plugin host and Sublime's Python API (a small out-of-process plugin protocol was built instead, see the README's Plugins section), Sublime Merge links, tab drag reorder unless gpui-kit adds it.
 
-**Platforms (not in Sublime's list).** Done: CI on macOS and Ubuntu, and a Linux build (app folder, Reveal, Trash; builds and passes the tests in CI, never run on a desktop). Next: a Linux keymap (Ctrl where macOS has Cmd, without clashing with the existing `ctrl-` bindings), then Windows (named pipe or localhost socket instead of the Unix socket, Job Objects instead of process groups, positioned reads in the viewer, Explorer and the Recycle Bin, `%APPDATA%`), then a release workflow that attaches the three builds to a GitHub release on a tag.
+**Platforms (not in Sublime's list).** Done: CI on macOS and Ubuntu, and a Linux build (app folder, Reveal, Trash; builds and passes the tests in CI, never run on a desktop). In progress: Windows (localhost socket with a token instead of the Unix socket, process groups ended with `taskkill /T`, positioned reads in the viewer, Explorer and the Recycle Bin, `%APPDATA%`, GUI subsystem attaching to a parent console); builds and passes the tests in CI, never run on a desktop. Next: a Linux and Windows keymap (Ctrl where macOS has Cmd, without clashing with the existing `ctrl-` bindings), then a release workflow that attaches the three builds to a GitHub release on a tag.
 
 ## Performance and measurement plan
 

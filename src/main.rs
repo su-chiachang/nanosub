@@ -1,3 +1,6 @@
+// Windows: a GUI program, without a console window of its own (see platform::attach_console).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod build;
 mod keymap;
 mod snippet;
@@ -595,7 +598,7 @@ struct Nanosub {
     /// Folders added to the window, most recent first, for File: Open Recent.
     recent_folders: Vec<PathBuf>,
     /// `--wait` clients: the files they wait for and the connection to close afterwards.
-    waiters: Vec<(std::collections::HashSet<PathBuf>, std::os::unix::net::UnixStream)>,
+    waiters: Vec<(std::collections::HashSet<PathBuf>, platform::ipc::Stream)>,
     settings: Settings,
     /// False under the self-test and the scroll benchmark, which must not read or write the real session.
     session_enabled: bool,
@@ -1295,7 +1298,7 @@ fn empty_dirs(root: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     found.retain(|dir| !with_files.contains(dir.as_path()));
     if let Some(config) = load_project_at(root) {
         found.retain(|dir| {
-            let shown = format!("{}/", dir.to_string_lossy());
+            let shown = format!("{}/", platform::slashed(dir));
             !config.exclude.iter().any(|pattern| file_pattern_matches(pattern, &shown))
         });
     }
@@ -1466,7 +1469,7 @@ fn listed_files(folders: &[PathBuf]) -> Vec<ListedFile> {
                 return listed;
             }
             if seen.insert(path.clone()) {
-                listed.push(ListedFile { label: format!("{prefix}{}", relative.to_string_lossy()), path });
+                listed.push(ListedFile { label: format!("{prefix}{}", platform::slashed(&relative)), path });
             }
         }
     }
@@ -1788,7 +1791,7 @@ fn file_pattern_matches(pattern: &str, relative: &str) -> bool {
 }
 
 fn project_filter(config: &ProjectConfig, relative: &Path) -> bool {
-    let relative = relative.to_string_lossy();
+    let relative = platform::slashed(relative);
     if config.exclude.iter().any(|pattern| file_pattern_matches(pattern, &relative)) {
         return false;
     }
@@ -2065,7 +2068,7 @@ fn load_plugins(dir: Option<PathBuf>) {
         if automation_running() && std::env::var_os("NANOSUB_PLUGINS_DIR").is_none() {
             return None;
         }
-        plugin::plugins_dir(std::env::var_os("NANOSUB_PLUGINS_DIR"), std::env::var_os("HOME"))
+        plugin::plugins_dir(std::env::var_os("NANOSUB_PLUGINS_DIR"), platform::app_dir())
     });
     let set = match dir {
         Some(dir) => {
@@ -7052,7 +7055,6 @@ done
 /// Writes the scratch folder for `NANOSUB_SELFTEST_PLUGINS` and points every file nanosub
 /// reads at start (settings, snippets, session, keymap) into it. Returns the plugins folder.
 fn plugin_self_test_setup() -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("nanosub-selftest-plugins-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let plugins = root.join("plugins");
@@ -7062,7 +7064,8 @@ fn plugin_self_test_setup() -> std::io::Result<PathBuf> {
         std::fs::write(dir.join("plugin.json"), manifest)?;
         if !file.is_empty() {
             std::fs::write(dir.join(file), body)?;
-            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o755))?;
+            #[cfg(unix)]
+            std::fs::set_permissions(dir.join(file), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         }
         Ok(())
     };
@@ -7107,17 +7110,17 @@ fn finish_plugin_self_test() {
     let Some(root) = PLUGIN_SELFTEST_ROOT.get() else {
         return;
     };
-    let pids: Vec<i32> = std::fs::read_to_string(root.join("pids.txt"))
+    let pids: Vec<u32> = std::fs::read_to_string(root.join("pids.txt"))
         .unwrap_or_default()
         .lines()
         .filter_map(|line| line.trim().parse().ok())
         .collect();
-    let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0; // SAFETY: signal 0 only checks
+    let alive = |pid: u32| platform::process_alive(pid);
     let deadline = Instant::now() + Duration::from_secs(2);
     while pids.iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let left: Vec<i32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
+    let left: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
     let ok = !pids.is_empty() && left.is_empty();
     if !ok {
         PLUGIN_SELFTEST_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -8968,7 +8971,7 @@ fn single_instance_enabled() -> bool {
 /// `--wait` request has been closed.
 struct Incoming {
     files: Vec<OpenRequest>,
-    waiter: Option<std::os::unix::net::UnixStream>,
+    waiter: Option<platform::ipc::Stream>,
 }
 
 fn forward_to_running_instance(files: &[OpenRequest], wait: bool) -> bool {
@@ -8976,7 +8979,7 @@ fn forward_to_running_instance(files: &[OpenRequest], wait: bool) -> bool {
     let Some(path) = socket_path() else {
         return false;
     };
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else {
+    let Some(mut stream) = platform::ipc::connect(&path) else {
         return false;
     };
     let message = serde_json::json!({
@@ -8999,23 +9002,17 @@ fn forward_to_running_instance(files: &[OpenRequest], wait: bool) -> bool {
 }
 
 fn start_listener() -> Option<std::sync::mpsc::Receiver<Incoming>> {
-    use std::io::{BufRead, BufReader};
     let path = socket_path()?;
     std::fs::create_dir_all(path.parent()?).ok()?;
-    let _ = std::fs::remove_file(&path); // a stale socket from a crashed run
-    let listener = std::os::unix::net::UnixListener::bind(&path).ok()?;
+    let listener = platform::ipc::bind(&path)?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        while let Some(stream) = listener.accept() {
             let sender = sender.clone();
             std::thread::spawn(move || {
-                let mut line = String::new();
-                let Ok(clone) = stream.try_clone() else {
+                let Some(line) = platform::ipc::read_line(&stream) else {
                     return;
                 };
-                if BufReader::new(clone).read_line(&mut line).is_err() {
-                    return;
-                }
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
                     return;
                 };
@@ -9045,7 +9042,7 @@ fn start_listener() -> Option<std::sync::mpsc::Receiver<Incoming>> {
 /// Whether the program was started under the name of the command-line client (`nsub`, a
 /// symlink to this binary), which hands files to nanosub and never becomes the editor itself.
 fn is_cli_name(arg0: &std::ffi::OsStr) -> bool {
-    Path::new(arg0).file_name().is_some_and(|name| name == "nsub")
+    Path::new(arg0).file_stem().is_some_and(|name| name == "nsub")
 }
 
 /// The `.app` bundle an executable at `exe` (symlinks resolved) lives in, if it is the
@@ -9101,7 +9098,6 @@ fn run_cli(requests: &[OpenRequest], wait: bool) -> i32 {
 /// inside `nanosub.app` (so it gets its Dock icon), otherwise the binary itself in a new
 /// process group. `NANOSUB_*` variables (test paths such as `NANOSUB_SOCKET`) go along.
 fn launch_gui(requests: &[OpenRequest]) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt as _;
     let exe = std::env::current_exe()?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let quiet = |command: &mut std::process::Command| {
@@ -9128,7 +9124,8 @@ fn launch_gui(requests: &[OpenRequest]) -> std::io::Result<()> {
         }
         None => {
             let mut command = std::process::Command::new(exe);
-            command.args(requests.iter().map(request_arg)).process_group(0);
+            command.args(requests.iter().map(request_arg));
+            platform::detach(&mut command);
             quiet(&mut command);
             command.spawn().map(|_| ())
         }
@@ -9168,6 +9165,7 @@ fn app_menus() -> Vec<Menu> {
 
 fn main() {
     PROCESS_START.get_or_init(Instant::now);
+    platform::attach_console();
     let cli = std::env::args_os().next().is_some_and(|arg0| is_cli_name(&arg0));
     let mut wait = false;
     let mut requests = Vec::new();

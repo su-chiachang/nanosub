@@ -25,7 +25,6 @@
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -157,17 +156,20 @@ impl PagedText {
         if let Some(map) = &map {
             // The viewer jumps around and reads a few kilobytes at a time: no read-ahead, so a
             // jump does not pull in (and keep resident) the pages around it. Only a hint.
+            #[cfg(unix)]
             let _ = map.advise(memmap2::Advice::Random);
+            #[cfg(not(unix))]
+            let _ = map;
         }
         let mut head = [0u8; 2];
-        let encoding = match file.read_exact_at(&mut head, 0) {
+        let encoding = match crate::platform::read_exact_at(&file, &mut head, 0) {
             Ok(()) if head == [0xff, 0xfe] => Encoding::Utf16Le,
             Ok(()) if head == [0xfe, 0xff] => Encoding::Utf16Be,
             _ => Encoding::Utf8,
         };
         let sample_len = len.min(SAMPLE_BYTES) as usize;
         let mut sample = vec![0u8; sample_len];
-        let density = match file.read_exact_at(&mut sample, 0) {
+        let density = match crate::platform::read_exact_at(&file, &mut sample, 0) {
             Ok(()) if sample_len > 0 => memchr::memchr_iter(b'\n', &sample).count() as f64 / sample_len as f64,
             _ => 0.0,
         };
@@ -512,7 +514,7 @@ fn build_index(file: &File, len: u64, task_bytes: u64, threads: usize, build: &I
                     let mut at = start;
                     while at < end {
                         let want = ((end - at) as usize).min(buffer.len());
-                        if let Err(error) = file.read_exact_at(&mut buffer[..want], at) {
+                        if let Err(error) = crate::platform::read_exact_at(&file, &mut buffer[..want], at) {
                             let message = if error.kind() == io::ErrorKind::UnexpectedEof {
                                 "the file got shorter while it was being indexed".to_owned()
                             } else {
@@ -561,7 +563,7 @@ fn build_index(file: &File, len: u64, task_bytes: u64, threads: usize, build: &I
         return Err("the line index is incomplete".to_owned());
     }
     let mut last = [0u8; 1];
-    let ends_with_newline = len > 0 && file.read_exact_at(&mut last, len - 1).is_ok() && last[0] == b'\n';
+    let ends_with_newline = len > 0 && crate::platform::read_exact_at(&file, &mut last, len - 1).is_ok() && last[0] == b'\n';
     Ok(LineIndex { blocks, ends_with_newline })
 }
 
@@ -727,7 +729,7 @@ fn search(
             let chunk_starts_end = (chunk_start + chunk as u64).min(starts.end);
             let read_end = (chunk_starts_end + overlap as u64).min(len);
             let want = (read_end - chunk_start) as usize;
-            file.read_exact_at(&mut buffer[..want], chunk_start).map_err(|error| {
+            crate::platform::read_exact_at(&file, &mut buffer[..want], chunk_start).map_err(|error| {
                 if error.kind() == io::ErrorKind::UnexpectedEof {
                     "the file got shorter during the search".to_owned()
                 } else {
@@ -1191,7 +1193,13 @@ mod tests {
         text.wait_index();
         assert!(text.intact());
         assert!(!text.changed_on_disk());
-        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(10).unwrap();
+        let shrunk = std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(10);
+        // Windows refuses to shrink a file while it is mapped, so there it cannot happen.
+        if cfg!(windows) {
+            assert!(shrunk.is_err());
+            return;
+        }
+        shrunk.unwrap();
         assert!(!text.intact(), "the viewer must remap instead of reading");
         assert!(text.changed_on_disk());
         // Index and search read with pread, so a short file is an error, not SIGBUS.

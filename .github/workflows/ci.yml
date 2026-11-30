@@ -1,9 +1,12 @@
 # Builds and tests nanosub on every push and pull request, on macOS, Linux and Windows.
+# A pushed tag such as v0.2.0 also makes a draft GitHub release with the three builds
+# (the release job at the end); publishing the draft stays a manual step.
 name: CI
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -86,3 +89,50 @@ jobs:
           name: nanosub-windows-x86_64
           path: nanosub-windows-x86_64.zip
           retention-days: 14
+
+  release:
+    name: draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      # The tag must name the version being built, so the release and `nanosub --version` agree.
+      - name: Tag matches Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+
+      - name: Name the files and their checksums
+        run: |
+          v=${{ steps.version.outputs.version }}
+          mkdir out
+          mv built/nanosub-macos/nanosub-macos.zip "out/nanosub-${v}-macos-arm64.zip"
+          mv built/nanosub-linux-x86_64/nanosub-linux-x86_64.tar.gz "out/nanosub-${v}-linux-x86_64.tar.gz"
+          mv built/nanosub-windows-x86_64/nanosub-windows-x86_64.zip "out/nanosub-${v}-windows-x86_64.zip"
+          cd out
+          for file in *; do sha256sum "$file" > "$file.sha256"; done
+          ls -l
+
+      # A draft: nothing is public until someone reviews the notes and publishes it.
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" out/* --draft --verify-tag \
+            --title "nanosub ${{ steps.version.outputs.version }}" --generate-notes
